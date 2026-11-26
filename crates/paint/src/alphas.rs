@@ -197,19 +197,19 @@ fn fill(d: f32) -> f32 {
     (0.5 - d / AA).clamp(0.0, 1.0)
 }
 
-fn len(x: f32, y: f32) -> f32 {
+pub(crate) fn len(x: f32, y: f32) -> f32 {
     (x * x + y * y).sqrt()
 }
 
 /// Distance from (px, py) to segment a–b, and the position 0..1 of the closest point along it.
-fn seg(px: f32, py: f32, a: [f32; 2], b: [f32; 2]) -> (f32, f32) {
+pub(crate) fn seg(px: f32, py: f32, a: [f32; 2], b: [f32; 2]) -> (f32, f32) {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
     let t = (((px - a[0]) * dx + (py - a[1]) * dy) / (dx * dx + dy * dy).max(1e-12)).clamp(0.0, 1.0);
     (len(px - a[0] - dx * t, py - a[1] - dy * t), t)
 }
 
 /// Signed distance to a regular `n`-gon with apothem `a`, its first edge normal at `phase`.
-fn ngon(x: f32, y: f32, n: u32, a: f32, phase: f32) -> f32 {
+pub(crate) fn ngon(x: f32, y: f32, n: u32, a: f32, phase: f32) -> f32 {
     (0..n).map(|k| phase + k as f32 * TAU / n as f32).map(|t| x * t.cos() + y * t.sin()).fold(f32::MIN, f32::max) - a
 }
 

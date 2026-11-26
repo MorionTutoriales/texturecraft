@@ -6,8 +6,9 @@
 //! see ([`EyeDepth`]); [`commit`] blends the finished stroke into layer pixels. Clone and smudge
 //! strokes carry channel values ([`pickup`]) instead of painting the tool's material.
 //! [`path`] samples the Path tool's curves and lasso coverage; [`particles`] runs the particle
-//! brush; [`alphas`] is the built-in library of procedural brush alphas and [`presets`] the built-in
-//! brush presets; [`text`] draws text for text alphas and decals.
+//! brush; [`alphas`] is the built-in library of procedural brush alphas, [`normal_maps`] the
+//! library of procedural normal maps and [`presets`] the built-in brush presets; [`text`] draws
+//! text for text alphas and decals.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -15,6 +16,7 @@ pub mod alpha_params;
 pub mod alphas;
 pub mod brush;
 pub mod commit;
+pub mod normal_maps;
 pub mod particles;
 pub mod path;
 pub mod pickup;
