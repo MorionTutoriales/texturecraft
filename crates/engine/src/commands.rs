@@ -149,6 +149,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(crate::smart_masks::specs());
         v.extend(crate::filter_lib::specs());
         v.extend(crate::decal_cmds::specs());
+        v.extend(crate::normal_map_cmds::specs());
         v.extend(crate::warp_cmds::specs());
         v.extend(crate::text_cmds::specs());
         v

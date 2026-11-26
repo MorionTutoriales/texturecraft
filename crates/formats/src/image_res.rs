@@ -173,6 +173,29 @@ pub fn gray16_resource(width: u32, height: u32, values: impl Iterator<Item = f32
     Ok((png, DecodedImage { width, height, rgba, srgb: true }))
 }
 
+/// 16-bit RGBA PNG bytes of `pixels` (0..1 per component, `width × height`, top row first), stored as given: a map with transparency whose values must keep their precision.
+pub fn rgba16_png(width: u32, height: u32, pixels: impl Iterator<Item = [f32; 4]>) -> Result<Vec<u8>> {
+    let texels = u64::from(width) * u64::from(height);
+    if width == 0 || height == 0 || width > MAX_IMAGE_SIZE || height > MAX_IMAGE_SIZE || texels > MAX_RESOURCE_TEXELS {
+        return Err(FormatError::TooLarge(format!("image is {width}x{height} (limit {MAX_RESOURCE_TEXELS} texels)")));
+    }
+
+    let expected = usize::try_from(texels).map_err(|_| FormatError::TooLarge(format!("image is {width}x{height}")))?;
+    let mut data = Vec::new();
+    let bytes = expected.checked_mul(4 * size_of::<u16>()).ok_or_else(|| FormatError::TooLarge(format!("image is {width}x{height}")))?;
+    data.try_reserve_exact(bytes).map_err(|error| FormatError::TooLarge(error.to_string()))?;
+    for pixel in pixels.take(expected) {
+        for value in pixel {
+            let sample = if value.is_finite() { (value.clamp(0.0, 1.0) * f32::from(u16::MAX)).round() as u16 } else { 0 };
+            data.extend_from_slice(&sample.to_ne_bytes());
+        }
+    }
+
+    let image = Image::from_raw(width, height, ChannelLayout::Rgba, SampleType::U16, data)
+        .map_err(|_| FormatError::Invalid(format!("pixel count does not match {width}x{height}")))?;
+    encode_resource_png(&image)
+}
+
 fn encode_resource_png(image: &Image) -> Result<Vec<u8>> {
     let options = EncodeOptions { png_compression: PngCompression::Fast, ..EncodeOptions::default() };
     craft_image_codecs::encode(image, Format::Png, &options).map_err(|error| FormatError::Invalid(error.to_string()))

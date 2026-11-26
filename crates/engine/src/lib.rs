@@ -55,6 +55,7 @@ pub mod meshmap_cmds;
 mod meshmap_file_name;
 pub mod meshmap_import_cmds;
 pub mod micro_params;
+pub mod normal_map_cmds;
 mod orb_camera;
 pub mod orb_preview;
 pub mod painting;

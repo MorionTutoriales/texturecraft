@@ -581,6 +581,18 @@ V swaps top and bottom). `symmetryOffset` moves the mirror plane along the axis,
 `session.inspect` shows the setting as `decal.symmetry` (`{axis: 0|1|2, flip, offset?}`, absent without
 a copy).
 
+## Library normal maps
+
+TextureCraft makes its own normal maps of hard surface details in code. `resource.normalMaps` lists them
+(`{id, label, category}`). `resource.normalMap {map}` adds one to the project as an image resource and
+returns its `name`: OpenGL normals, transparent around the shape. Adding a map the project already has
+returns the same resource without an undo step.
+
+`layer.add.decal {normalMap, position?, normal?, ...}` adds the map and places it on the Normal channel
+in one undo step; the surface around its shape keeps its normals. A fill layer with a UV projection reads
+an image's colour and not its transparency, so a map used there also covers the surface around the shape
+(`layer.blend` with `Normal map detail` keeps the direction of the normals below).
+
 ## Camera bookmarks
 
 Saved cameras (`Project.cameras`, stored in the `.tcraft` file) are the camera bookmarks.
