@@ -647,7 +647,7 @@ ordinary colour edit (`layer.fill.set {color}`).
 
 ## A fill's whole material
 
-A fill layer or content fill effect can hold one built-in plain material whole (the Material side of
+A fill layer or content fill effect can hold one built-in plain material whole (the material card of
 its Material section). `layer.fill.material {layer? | effect?, material}` sets every channel the
 material writes from it, turns those channels on and the others off, and keeps the fill's projection;
 `material: null` returns the channels to their defaults (a content fill effect keeps the channels it

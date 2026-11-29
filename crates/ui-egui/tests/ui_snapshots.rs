@@ -1348,7 +1348,7 @@ fn fill_color_picker_snapshots() {
     }
 }
 
-/// Screen 04: a fill's Material section in Channels (a procedural base colour with its Attributes open, a uniform metallic, a normal image, a signed height), its source list open with a hover, the picker on the base colour, the Material side of a plain fill (no material, its material list open with a hover, Copper picked; Copper also in the dark and light themes) and of a linked material; the linked one also in the dark and light themes
+/// Screen 04: a fill's Material section with its channel cards (a procedural base colour with its Attributes open, a uniform metallic, a normal image, a signed height), its source list open with a hover, the picker on the base colour, the material card of a plain fill (no material, its material list open with a hover, Copper picked; Copper also in the dark and light themes) and of a linked material; the linked one also in the dark and light themes
 #[test]
 #[ignore]
 fn fill_material_snapshots() {
@@ -2325,7 +2325,7 @@ fn filter_card_snapshots() {
 }
 
 #[test]
-#[ignore = "writes the material picker (Material mode) to TC_UI_SNAPSHOTS; run with --ignored"]
+#[ignore = "writes the material picker to TC_UI_SNAPSHOTS; run with --ignored"]
 /// A whole-material fill's card opens the material picker: grouped under its categories, Copper chosen and Brass hovered, then a search
 fn material_picker_snapshots() {
     use serde_json::json;
@@ -2344,10 +2344,6 @@ fn material_picker_snapshots() {
     harness.run_steps(4);
     harness.get_by_role_and_label(egui::Role::Tab, "Material").click();
     harness.run_steps(4);
-    if harness.query_by_role_and_label(egui::Role::ComboBox, "Copper").is_none() {
-        harness.get_by_role_and_label(egui::Role::RadioButton, "Material").click();
-        harness.run_steps(4);
-    }
     harness.get_by_role_and_label(egui::Role::ComboBox, "Copper").click();
     harness.run_steps(30);
     let brass = harness.get_by_role_and_label(egui::Role::ListBoxOption, "Brass").rect().center();

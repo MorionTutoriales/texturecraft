@@ -831,7 +831,7 @@ pub fn apply_at(s: &mut Session, id: &str, place: Place) -> Result<LayerId> {
         let top = if layers.len() == 1 {
             let mut layer = layers.into_iter().next().ok_or_else(|| EngineError::Other("empty material".into()))?;
 
-            // A plain material's fill remembers it, so its Material side names it
+            // A plain material's fill remembers it, so its material card names it
             if !material.smart
                 && let LayerKind::Fill(fill) = &mut layer.kind
             {
