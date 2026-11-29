@@ -1130,6 +1130,8 @@ impl Session {
 
             // Reuse the last affordable chunk size for heavy stacks
             let mut chunk = if budget_ms.is_finite() && cache.chunk > 0 { cache.chunk } else { initial_chunk_size };
+            // The visible tiles still waiting, found once: a priority pass takes in no new tiles, so each chunk only drains them
+            let mut wanted: Option<BTreeSet<(u32, u32)>> = priority.map(|preferred| preferred.intersection(&cache.dirty).copied().collect());
             loop {
                 if cache.dirty.is_empty() {
                     if priority.is_some() {
@@ -1145,16 +1147,15 @@ impl Session {
                 let chunk_started = clock();
                 // The tiles that follow this chunk in its own order: the ones a neighbourhood filter looks ahead over
                 let mut upcoming = None;
-                let tiles = if let Some(preferred) = priority {
-                    let mut wanted: BTreeSet<(u32, u32)> = preferred.intersection(&cache.dirty).copied().collect();
+                let tiles = if let Some(wanted) = &mut wanted {
                     if wanted.is_empty() {
                         break;
                     }
-                    let selected = next_chunk(&mut wanted, chunk);
+                    let selected = next_chunk(wanted, chunk);
                     for tile in &selected {
                         cache.dirty.remove(tile);
                     }
-                    upcoming = Some(wanted);
+                    upcoming = Some(&*wanted);
                     selected
                 } else {
                     next_chunk(&mut cache.dirty, chunk)
@@ -1178,7 +1179,7 @@ impl Session {
                 };
 
                 // Look ahead so sliced updates filter a run of tiles once
-                cache.below.ahead = if budget_ms.is_finite() { tiles_ahead(upcoming.as_ref().unwrap_or(&cache.dirty), &tiles) } else { Vec::new() };
+                cache.below.ahead = if budget_ms.is_finite() { tiles_ahead(upcoming.unwrap_or(&cache.dirty), &tiles) } else { Vec::new() };
                 texturecraft_compose::composite_tiles_with_projectors(
                     &inputs,
                     &self.mesh,
