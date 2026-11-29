@@ -93,6 +93,8 @@ pub enum Asset {
     Alpha(&'static str),
     Library(String),
     Texture(String),
+    /// A library normal map, by id
+    NormalMap(&'static str),
 }
 
 impl Asset {
@@ -103,7 +105,7 @@ impl Asset {
 
     /// Assets a 3D view drop puts on the texture set under the pointer
     pub fn goes_onto_set(&self) -> bool {
-        self.is_material() || matches!(self, Asset::Texture(_))
+        self.is_material() || matches!(self, Asset::Texture(_) | Asset::NormalMap(_))
     }
 }
 
@@ -118,7 +120,7 @@ pub struct ShelfDrag {
 
 /// Apply `asset` the way a shelf click does: a simple material becomes the brush's material (no
 /// layer), a smart material does nothing (its tile is highlighted), a smart mask on the selected layer, a filter on the selection (its mask when the mask is selected), an alpha
-/// on the brush, a texture as an image fill.
+/// on the brush, a texture as an image fill, a library normal map as a decal at the view's center.
 pub fn apply(app: &mut TextureCraftApp, asset: &Asset) {
     let (cmd, params) = match asset {
         Asset::Material(id) if texturecraft_engine::materials::brush_values(id).is_some() => ("tool.material", json!({"material": id})),
@@ -141,6 +143,7 @@ pub fn apply(app: &mut TextureCraftApp, asset: &Asset) {
         }
         Asset::Alpha(id) => ("tool.brush", json!({"alpha": {"library": id}})),
         Asset::Texture(name) => ("layer.add.image", json!({"name": name})),
+        Asset::NormalMap(id) => ("layer.add.decal", json!({"normalMap": id})),
     };
 
     app.run(cmd, params);
@@ -181,7 +184,7 @@ pub enum DropZone {
     Brush,
     /// The 2D view: alphas and materials.
     View2d,
-    /// The 3D view: alphas, materials (on the texture set they drop on) and textures (decals where they drop, on that set)
+    /// The 3D view: alphas, materials (on the texture set they drop on) and textures and library normal maps (decals where they drop, on that set)
     View3d,
 }
 
@@ -214,7 +217,7 @@ pub fn drop_target(app: &mut TextureCraftApp, ui: &Ui, response: &egui::Response
     let accepts = |drag: &ShelfDrag| match drag.asset {
         Asset::Alpha(_) => true,
         Asset::Material(_) | Asset::Library(_) => zone != DropZone::Brush,
-        Asset::Texture(_) => zone == DropZone::View3d,
+        Asset::Texture(_) | Asset::NormalMap(_) => zone == DropZone::View3d,
         Asset::SmartMask(_) | Asset::SavedMask(_) | Asset::Filter(_) => false,
     };
     let onto_set = |asset: &Asset| zone == DropZone::View3d && asset.goes_onto_set();
@@ -244,6 +247,16 @@ pub fn drop_target(app: &mut TextureCraftApp, ui: &Ui, response: &egui::Response
                 screen_position: position,
             };
             drop.open(ui);
+        }
+        // A library normal map has one channel to go to, so it asks nothing
+        (Asset::NormalMap(id), Some(position)) => {
+            if set_under_pointer(app, ui, response).is_none() {
+                return;
+            }
+
+            let view_position = position - response.rect.min;
+            let view_size = response.rect.size();
+            app.run("layer.add.decal", json!({"normalMap": id, "x": view_position.x, "y": view_position.y, "viewport": [view_size.x, view_size.y]}));
         }
         (asset, _) if onto_set(asset) => {
             let Some(ts) = set_under_pointer(app, ui, response) else { return };

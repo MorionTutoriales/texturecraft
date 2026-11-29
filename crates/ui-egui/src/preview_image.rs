@@ -5,6 +5,7 @@ use texturecraft_engine::compose::ImageRes;
 use texturecraft_engine::core::ProceduralKind;
 use texturecraft_engine::geom::glam::Vec3;
 use texturecraft_engine::paint::alphas::{self, LibraryAlpha};
+use texturecraft_engine::paint::normal_maps::{self, LibraryNormalMap};
 use texturecraft_engine::paint::{BrushSettings, Shape};
 use texturecraft_engine::preview::{self, Sample};
 use texturecraft_engine::texel::linear_to_srgb;
@@ -13,6 +14,8 @@ use texturecraft_engine::texel::linear_to_srgb;
 const PROCEDURAL_SCALE: f32 = 3.0;
 /// Samples per pixel along each axis of the alpha swatches
 const ALPHA_SUPERSAMPLE: usize = 2;
+/// Samples per pixel side of a library normal map's preview
+const NORMAL_MAP_SUPERSAMPLE: usize = 2;
 /// Normal tilt per height step, relative to the shape's radius in pixels
 const BUMP_PER_RADIUS: f32 = 0.75;
 /// Exposure of the shaded previews before tone mapping
@@ -132,6 +135,23 @@ pub fn procedural_image(kind: ProceduralKind, size: usize) -> ColorImage {
 pub fn alpha_image(alpha: &LibraryAlpha, size: usize) -> ColorImage {
     let pixels = alpha.render(size, ALPHA_SUPERSAMPLE).into_iter().map(|v| Color32::from_gray((v * 255.0 + 0.5) as u8)).collect();
     ColorImage::new([size, size], pixels)
+}
+
+/// A library normal map in its normal colors, laid over a flat surface's color
+pub fn normal_map_image(map: &LibraryNormalMap, size: usize) -> ColorImage {
+    let rendered = map.render(size, NORMAL_MAP_SUPERSAMPLE);
+    let side = rendered.len().isqrt();
+    let pixels = rendered
+        .into_iter()
+        .map(|texel| {
+            let [red, green, blue] = std::array::from_fn(|axis| {
+                let color = normal_maps::FLAT[axis] + (texel.normal[axis] - normal_maps::FLAT[axis]) * texel.coverage;
+                ((color * 0.5 + 0.5) * 255.0 + 0.5) as u8
+            });
+            Color32::from_rgb(red, green, blue)
+        })
+        .collect();
+    ColorImage::new([side, side], pixels)
 }
 
 /// Letterbox into a `size²` square, compositing transparency over black

@@ -9,6 +9,7 @@ use texturecraft_engine::core::project::ENVIRONMENTS;
 use texturecraft_engine::filter_lib::{FILTERS, FilterDef};
 use texturecraft_engine::materials::{MATERIALS, SmartMaterial};
 use texturecraft_engine::paint::alphas::{self, LibraryAlpha};
+use texturecraft_engine::paint::normal_maps::{self, LibraryNormalMap};
 use texturecraft_engine::paint::presets::{BrushPreset, PRESETS};
 use texturecraft_engine::smart_masks::{SMART_MASKS, SmartMask};
 
@@ -45,6 +46,7 @@ pub(crate) enum ShelfEntry {
     },
     Alpha(&'static LibraryAlpha),
     Procedural(ProceduralKind),
+    NormalMap(&'static LibraryNormalMap),
     /// A built-in lighting environment, by name
     Environment(&'static str),
     /// An image resource of the project, by name
@@ -62,6 +64,7 @@ impl ShelfEntry {
             .chain(PRESETS.iter().map(ShelfEntry::Brush))
             .chain(alphas::library().iter().map(ShelfEntry::Alpha))
             .chain(ProceduralKind::ALL.into_iter().map(ShelfEntry::Procedural))
+            .chain(normal_maps::library().iter().map(ShelfEntry::NormalMap))
             .chain(ENVIRONMENTS.into_iter().map(ShelfEntry::Environment));
         let saved = app.session.brush_presets.list.iter().enumerate().map(|(index, preset)| ShelfEntry::SavedBrush {
             path: preset.file.clone(),
@@ -81,7 +84,7 @@ impl ShelfEntry {
             ShelfEntry::Filter(_) => Tab::Filters,
             ShelfEntry::Brush(_) | ShelfEntry::SavedBrush { .. } => Tab::Brushes,
             ShelfEntry::Alpha(_) => Tab::Alphas,
-            ShelfEntry::Procedural(_) => Tab::Textures,
+            ShelfEntry::Procedural(_) | ShelfEntry::NormalMap(_) => Tab::Textures,
             ShelfEntry::Environment(_) => Tab::Environments,
             ShelfEntry::Image(_) => Tab::Textures,
         }
@@ -97,6 +100,7 @@ impl ShelfEntry {
             ShelfEntry::SavedBrush { path, name, .. } => ("saved-brush", path.as_ref().and_then(|path| path.to_str()).unwrap_or(name)),
             ShelfEntry::Alpha(alpha) => ("alpha", &alpha.id),
             ShelfEntry::Procedural(kind) => ("procedural", kind.label()),
+            ShelfEntry::NormalMap(map) => ("normal-map", map.id),
             ShelfEntry::Environment(name) => ("environment", name),
             ShelfEntry::Image(name) => ("image", name),
         }
@@ -113,6 +117,7 @@ impl ShelfEntry {
             ShelfEntry::SavedBrush { .. } => (USER, "Brushes", None),
             ShelfEntry::Alpha(alpha) => (STARTER, "Alphas", Some(alpha.category)),
             ShelfEntry::Procedural(_) => (STARTER, "Procedurals", None),
+            ShelfEntry::NormalMap(map) => (STARTER, n_("Normal maps"), Some(map.category)),
             ShelfEntry::Environment(_) => (STARTER, "Environments", None),
             ShelfEntry::Image(_) => (PROJECT, "Textures", None),
         };
@@ -135,6 +140,7 @@ impl ShelfEntry {
             ShelfEntry::Brush(_) | ShelfEntry::SavedBrush { .. } => n_("brush"),
             ShelfEntry::Alpha(_) => n_("alpha"),
             ShelfEntry::Procedural(_) => n_("procedural"),
+            ShelfEntry::NormalMap(_) => n_("normal map"),
             ShelfEntry::Environment(_) => n_("environment"),
             ShelfEntry::Image(_) => n_("texture"),
         }
@@ -150,6 +156,7 @@ impl ShelfEntry {
             ShelfEntry::Brush(preset) => preset.label,
             ShelfEntry::Alpha(alpha) => &alpha.label,
             ShelfEntry::Procedural(kind) => tr(kind.label()),
+            ShelfEntry::NormalMap(map) => tr(map.label),
             ShelfEntry::Environment(name) => name,
             ShelfEntry::Image(name) => name,
         }
@@ -165,6 +172,7 @@ impl ShelfEntry {
             ShelfEntry::Brush(preset) => &[preset.label, preset.category, preset.id],
             ShelfEntry::Alpha(alpha) => &[&alpha.label, alpha.category, &alpha.id],
             ShelfEntry::Procedural(kind) => &[kind.label(), tr(kind.label())],
+            ShelfEntry::NormalMap(map) => &[map.label, map.category, map.id, tr(map.label), tr(map.category), tr("Normal maps")],
             ShelfEntry::Environment(name) => &[name],
             ShelfEntry::Image(name) => &[name],
         };
@@ -185,6 +193,7 @@ impl ShelfEntry {
             }
             ShelfEntry::Alpha(alpha) => thumbs.alpha(ctx, alpha),
             ShelfEntry::Procedural(kind) => thumbs.procedural(ctx, *kind),
+            ShelfEntry::NormalMap(map) => thumbs.normal_map(ctx, map),
             ShelfEntry::Environment(name) => thumbs.environment(ctx, name),
             ShelfEntry::Image(name) => {
                 let image = session.images.get(name)?;
@@ -207,6 +216,7 @@ impl ShelfEntry {
             }
             ShelfEntry::Alpha(alpha) => ShelfPreview::Alpha(alpha),
             ShelfEntry::Procedural(kind) => ShelfPreview::Procedural(*kind),
+            ShelfEntry::NormalMap(map) => ShelfPreview::NormalMap(map),
             ShelfEntry::Environment(name) => ShelfPreview::Environment(name),
             ShelfEntry::Image(name) => ShelfPreview::Image(name.clone(), session.images.get(name).cloned()?),
         })
@@ -220,6 +230,7 @@ impl ShelfEntry {
             ShelfEntry::Filter(filter) => Some(Asset::Filter(filter.id)),
             ShelfEntry::Alpha(alpha) => Some(Asset::Alpha(&alpha.id)),
             ShelfEntry::Image(name) => Some(Asset::Texture(name.clone())),
+            ShelfEntry::NormalMap(map) => Some(Asset::NormalMap(map.id)),
             ShelfEntry::Brush(_) | ShelfEntry::SavedBrush { .. } | ShelfEntry::Procedural(_) | ShelfEntry::Environment(_) => None,
         }
     }

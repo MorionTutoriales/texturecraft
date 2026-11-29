@@ -140,10 +140,15 @@ pub(crate) fn show(app: &mut TextureCraftApp, response: &Response, entry: &Shelf
             crate::shelf_favorite::toggle(&mut app.ui.shelf_favorites, entry);
             ui.close();
         }
-        if let ShelfEntry::Image(name) = entry {
+        let decal = match entry {
+            ShelfEntry::Image(name) => Some(json!({"image": name})),
+            ShelfEntry::NormalMap(map) => Some(json!({"normalMap": map.id})),
+            _ => None,
+        };
+        if let Some(params) = decal {
             separator(ui, &tokens);
             if row(ui, width, tr("Add as decal (view center)"), true, &tokens).clicked() {
-                app.run("layer.add.decal", json!({"image": name}));
+                app.run("layer.add.decal", params);
                 ui.close();
             }
         }
@@ -206,6 +211,7 @@ fn row_labels(entry: &ShelfEntry) -> Vec<&'static str> {
     ];
     match entry {
         ShelfEntry::Image(_) => labels.extend([tr("Reload"), tr("Delete"), tr("Add as decal (view center)")]),
+        ShelfEntry::NormalMap(_) => labels.push(tr("Add as decal (view center)")),
         ShelfEntry::SavedBrush { .. } => labels.extend([tr("Replace with the current brush"), tr("Delete")]),
         _ => {}
     }

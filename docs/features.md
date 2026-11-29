@@ -27,6 +27,9 @@ Everything TextureCraft does today, by area. What's still missing is in [`ROADMA
 - **Geometry decals:** drop an image on the surface, then move, scale and turn its frame, keep the image's proportions
   while sizing it or flip it; it stays an editable fill layer. Mirror across X, Y or Z (optionally flipping the copy's image in U or V)
   to place a copy on the opposite side of the mesh (move the mirror plane with Axis position); it follows the decal.
+- **Library normal maps:** ten raised and recessed shapes (domes, buttons, plates, a washer rivet),
+  generated in code, in the shelf's Textures tab. Click one, or drop it on the surface, to place it as
+  a decal on the Normal channel.
 - **Text** in any installed font (or the built-in ones), shaped for every script with kerning and
   ligatures, one or more lines: stamp it with the brush as its alpha, or place it as a decal in the
   tool's base color (Properties › Alpha › Text).

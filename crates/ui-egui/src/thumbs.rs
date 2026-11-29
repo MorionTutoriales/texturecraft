@@ -10,6 +10,7 @@ use egui::{Color32, ColorImage, Painter, Pos2, Rect, TextureHandle, TextureOptio
 use texturecraft_engine::Session;
 use texturecraft_engine::compose::{ImageRes, ImageStore};
 use texturecraft_engine::core::{BakedMap, GeneratorKind, ProceduralKind};
+use texturecraft_engine::paint::normal_maps::LibraryNormalMap;
 use texturecraft_engine::paint::presets::BrushPreset;
 use texturecraft_engine::paint::{BrushAlpha, BrushSettings, alphas};
 use texturecraft_engine::texel::linear_to_srgb;
@@ -414,6 +415,11 @@ impl Thumbs {
     /// White-on-black swatch of library alpha `alpha`
     pub fn alpha(&mut self, ctx: &egui::Context, alpha: &'static alphas::LibraryAlpha) -> Option<TextureHandle> {
         self.shelf(ctx, ShelfPreview::Alpha(alpha), SWATCH_PX)
+    }
+
+    /// Library normal map `map` in its normal colors
+    pub fn normal_map(&mut self, ctx: &egui::Context, map: &'static LibraryNormalMap) -> Option<TextureHandle> {
+        self.shelf(ctx, ShelfPreview::NormalMap(map), SWATCH_PX)
     }
 
     /// A lighting environment's panorama

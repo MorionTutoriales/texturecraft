@@ -10,10 +10,11 @@ use texturecraft_engine::core::{CurvatureMode, Generator, GeneratorKind, Procedu
 use texturecraft_engine::materials;
 use texturecraft_engine::paint::BrushSettings;
 use texturecraft_engine::paint::alphas::LibraryAlpha;
+use texturecraft_engine::paint::normal_maps::LibraryNormalMap;
 use texturecraft_engine::paint::presets::BrushPreset;
 use texturecraft_engine::preview;
 
-use crate::preview_image::{alpha_image, environment_image, image_preview, procedural_image, sphere_image, stroke_preview};
+use crate::preview_image::{alpha_image, environment_image, image_preview, normal_map_image, procedural_image, sphere_image, stroke_preview};
 
 /// Larger brush preset files aren't read (the `brush.preset.load` command's limit)
 #[cfg(not(target_arch = "wasm32"))]
@@ -40,6 +41,8 @@ pub enum ShelfPreview {
     Procedural(ProceduralKind),
     /// A library brush alpha, white on black
     Alpha(&'static LibraryAlpha),
+    /// A library normal map in its normal colors
+    NormalMap(&'static LibraryNormalMap),
     /// A brush preset's stroke along an S curve
     Brush(&'static BrushPreset),
     /// A brush preset file the user saved, its stroke along an S curve
@@ -113,6 +116,7 @@ impl ShelfPreview {
             ShelfPreview::Procedural(kind) => format!("proc:{kind:?}"),
             ShelfPreview::Alpha(alpha) => format!("alpha:{}", alpha.id),
             ShelfPreview::Brush(preset) => format!("brush:{}", preset.id),
+            ShelfPreview::NormalMap(map) => format!("normal-map:{}", map.id),
             ShelfPreview::SavedBrush { path, .. } => format!("saved-brush:{}", path.display()),
             ShelfPreview::Image(name, _) => format!("image:{name}"),
             ShelfPreview::Environment(name) => format!("environment:{name}"),
@@ -132,6 +136,7 @@ impl ShelfPreview {
             ShelfPreview::Filter(id) => Some(sphere_image(size, &preview::filter(id, size)?)),
             ShelfPreview::Procedural(kind) => Some(procedural_image(*kind, size)),
             ShelfPreview::Alpha(alpha) => Some(alpha_image(alpha, size)),
+            ShelfPreview::NormalMap(map) => Some(normal_map_image(map, size)),
             ShelfPreview::Brush(preset) => Some(stroke_preview(&preset.applied(&BrushSettings::default()), size, None)),
             ShelfPreview::SavedBrush { settings, image, .. } => {
                 let settings = settings.as_ref()?;

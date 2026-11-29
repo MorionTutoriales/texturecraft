@@ -759,7 +759,7 @@ fn layer_row(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, depth: usize
             app.run("layer.select", json!({"layer": layer.id.0}));
             app.run("effect.add.filter", json!({"layer": layer.id.0, "filter": filter, "target": "content"}));
         }
-        Some(Asset::Alpha(_) | Asset::Texture(_)) | None => {}
+        Some(Asset::Alpha(_) | Asset::Texture(_) | Asset::NormalMap(_)) | None => {}
     }
     row.context_menu(|ui| layer_context_menu(app, ui, layer, false));
 }

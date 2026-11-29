@@ -55,12 +55,13 @@ fn a_built_in_tile_menu_says_what_the_asset_is_and_where_it_lives() {
     assert!(harness.query_by_label("Usages material").is_none(), "Close closes the menu");
 }
 
+// An imported image is named to keep its tile in view at the beginning of the sorted grid
 #[test]
 fn export_resource_writes_the_image_as_imported() {
     let mut harness = shelf(TEXTURES_TYPE);
     let mut bytes = Vec::new();
     image::RgbaImage::from_pixel(4, 4, image::Rgba([180, 90, 40, 255])).write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
-    let name = harness.state_mut().session.import_resource_bytes("plate.png", bytes.clone()).unwrap();
+    let name = harness.state_mut().session.import_resource_bytes("aa plate.png", bytes.clone()).unwrap();
     harness.run_steps(3);
     let dir = super::temp_dir::TempDir::new("shelf-export-resource");
     let target = dir.join("exported.png");
@@ -130,7 +131,7 @@ fn delete_removes_a_project_image() {
     let mut harness = shelf(TEXTURES_TYPE);
     let mut bytes = Vec::new();
     image::RgbaImage::from_pixel(4, 4, image::Rgba([180, 90, 40, 255])).write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
-    let name = harness.state_mut().session.import_resource_bytes("plate.png", bytes).unwrap();
+    let name = harness.state_mut().session.import_resource_bytes("aa plate.png", bytes).unwrap();
     harness.run_steps(3);
 
     right_click(&mut harness, &name);
@@ -145,7 +146,7 @@ fn a_project_image_menu_renames_it_keeping_its_star_and_greys_reload_without_a_f
     let mut harness = shelf(TEXTURES_TYPE);
     let mut bytes = Vec::new();
     image::RgbaImage::from_pixel(4, 4, image::Rgba([180, 90, 40, 255])).write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
-    let name = harness.state_mut().session.import_resource_bytes("plate.png", bytes).unwrap();
+    let name = harness.state_mut().session.import_resource_bytes("aa plate.png", bytes).unwrap();
     harness.run_steps(3);
     pick_from_menu(&mut harness, &name, "Add to favorites");
 
