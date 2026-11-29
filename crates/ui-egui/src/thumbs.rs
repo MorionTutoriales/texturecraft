@@ -2,7 +2,7 @@
 //! Small synchronous renders are limited per frame
 //! Smart masks, smart materials and hover previews use [`PreviewWorker`]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
@@ -348,19 +348,26 @@ impl Thumbs {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn scan_user_materials(&mut self, files: &[std::path::PathBuf]) {
         let versions: HashMap<std::path::PathBuf, FileVersion> = files.iter().map(|file| (file.clone(), file_version(file))).collect();
-        let outdated: Vec<std::path::PathBuf> =
-            self.user_material_versions.iter().filter(|(file, version)| versions.get(*file) != Some(*version)).map(|(file, _)| file.clone()).collect();
-        for file in outdated {
-            *self.user_material_generations.entry(file.clone()).or_insert(0) += 1;
+        let mut outdated = HashSet::new();
+        for (file, version) in &self.user_material_versions {
+            if versions.get(file) != Some(version) {
+                *self.user_material_generations.entry(file.clone()).or_insert(0) += 1;
+                outdated.insert(ShelfPreview::UserMaterial(file.clone()).key());
+            }
+        }
 
-            // Worker keys are the preview key, a size and a generation: `key@size#generation`
-            let key = ShelfPreview::UserMaterial(file).key();
-            let is_outdated = |worker_key: &String| {
-                let size =
-                    worker_key.strip_prefix(&key).and_then(|rest| rest.strip_prefix('@')).map(|rest| rest.split_once('#').map_or(rest, |(size, _)| size));
-                size.is_some_and(|size| size.bytes().all(|digit| digit.is_ascii_digit()))
-            };
-            self.rendered.retain(|worker_key, _| !is_outdated(worker_key));
+        if !outdated.is_empty() {
+            // Worker keys are `key@size#generation`: the last `@` ends the preview key, as a path may hold one too
+            let is_outdated = |worker_key: &str| worker_key.rsplit_once('@').is_some_and(|(key, _)| outdated.contains(key));
+
+            // Renders still queued are cancelled, so new requests do not wait behind results nothing will show
+            self.rendered.retain(|worker_key, _| {
+                let current = !is_outdated(worker_key);
+                if !current {
+                    self.worker.cancel(worker_key);
+                }
+                current
+            });
             self.big_shown.retain(|worker_key| !is_outdated(worker_key));
         }
 
@@ -719,6 +726,37 @@ mod user_material_tests {
         frame.textures_delta.clear();
         thumbs.receive(&ctx);
         assert!(matches!(thumbs.rendered.get(&new_key), Some(WorkerPreview::Rendering)), "the replacement still waits for its own result");
+
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn saving_a_user_smart_material_again_cancels_only_its_queued_renders() {
+        let folder = std::env::temp_dir().join(format!("tc-thumbs-queued-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        // The second name holds the separator of the worker keys
+        let (steel, rust) = (folder.join("steel@2.tcmat"), folder.join("rust.tcmat"));
+        std::fs::write(&steel, b"first").unwrap();
+        std::fs::write(&rust, b"first").unwrap();
+
+        // A worker that never takes a request, so both stay queued
+        let (requests, _paused_worker) = std::sync::mpsc::channel();
+        let (_sender, results) = std::sync::mpsc::channel();
+        let mut thumbs = Thumbs { worker: PreviewWorker::Running { requests, pending: Default::default(), results }, ..Thumbs::default() };
+        thumbs.scan_user_materials(&[steel.clone(), rust.clone()]);
+        let ctx = egui::Context::default();
+        thumbs.user_material(&ctx, &steel);
+        thumbs.user_material(&ctx, &rust);
+        let (steel_key, rust_key) = (key(&steel, SPHERE_PX), key(&rust, SPHERE_PX));
+
+        std::fs::write(&steel, b"saved again with more contents").unwrap();
+        thumbs.scan_user_materials(&[steel, rust]);
+
+        let PreviewWorker::Running { pending, .. } = &thumbs.worker else { panic!("the worker takes requests") };
+        let pending = pending.lock().unwrap();
+        assert!(!pending.contains_key(&steel_key), "the render of the old file is cancelled");
+        assert!(pending.contains_key(&rust_key), "the other file's render stays queued");
 
         std::fs::remove_dir_all(&folder).unwrap();
     }
