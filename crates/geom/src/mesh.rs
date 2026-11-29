@@ -58,6 +58,9 @@ const QUAD_SECOND_MARK: u8 = 0b001;
 
 /// Hard cap on mesh size accepted from files (triangles).
 pub const MAX_TRIANGLES: usize = 20_000_000;
+/// Largest UV coordinate a mesh may carry (UDIM tiles stop at 10 columns; this is far beyond any
+/// real layout). Texel lookups turn UVs into integers, which a UV like 1e30 would overflow.
+pub const MAX_UV: f32 = 1.0e6;
 
 impl Mesh {
     pub fn triangle_count(&self) -> usize {
@@ -220,6 +223,12 @@ impl Mesh {
         if self.positions.iter().any(|p| !p.is_finite()) {
             return Err(GeomError::Invalid("mesh has non-finite positions".into()));
         }
+        if self.normals.iter().any(|n| !n.is_finite()) {
+            return Err(GeomError::Invalid("mesh has non-finite normals".into()));
+        }
+        if self.uvs.iter().any(|uv| !uv.is_finite() || uv.x.abs() > MAX_UV || uv.y.abs() > MAX_UV) {
+            return Err(GeomError::Invalid(format!("mesh has non-finite UVs or UVs beyond ±{MAX_UV}")));
+        }
         for s in &self.submeshes {
             if s.start as usize + s.count as usize > self.indices.len() || s.material >= self.materials.len().max(1) {
                 return Err(GeomError::Invalid(format!("submesh {} is out of range", s.name)));
@@ -243,6 +252,27 @@ impl Mesh {
         }
 
         self.normals = normals.into_iter().map(|v| v.try_normalize().unwrap_or(Vec3::Y)).collect();
+    }
+
+    /// Area-weighted smooth normals over welded positions, so UV and material seams do not split shading.
+    pub fn smooth_normals(&self) -> Vec<Vec3> {
+        let welded_vertices = crate::unwrap::weld_ids(&self.positions);
+        let mut normals = vec![Vec3::ZERO; self.positions.len()];
+        for triangle in self.indices.as_chunks::<3>().0 {
+            let p = |i: u32| self.positions.get(i as usize).copied().unwrap_or_default();
+            let face = (p(triangle[1]) - p(triangle[0])).cross(p(triangle[2]) - p(triangle[0]));
+            for v in triangle {
+                if let Some(accumulated) = welded_vertices.get(*v as usize).and_then(|welded| normals.get_mut(*welded as usize)) {
+                    *accumulated += face;
+                }
+            }
+        }
+        welded_vertices.iter().map(|welded| normals.get(*welded as usize).and_then(|normal| normal.try_normalize()).unwrap_or(Vec3::Y)).collect()
+    }
+
+    /// Replace normals with [`Mesh::smooth_normals`] on this mesh.
+    pub fn compute_smooth_normals(&mut self) {
+        self.normals = self.smooth_normals();
     }
 
     /// The faces MikkTSpace sees: each importer quad (a fan pair marked in [`Mesh::diagonals`])
@@ -315,8 +345,11 @@ impl Mesh {
         if self.uvs.len() != self.positions.len() {
             self.uvs = vec![Vec2::ZERO; self.positions.len()];
         }
-        // mikktspace crashes (out-of-bounds) when every triangle is degenerate; skip it then.
-        if crate::unwrap::all_triangles_degenerate(self) {
+        // mikktspace crashes (out-of-bounds) when every triangle is degenerate; skip it then. Its
+        // callbacks read a missing vertex as the origin, which the degenerate check cannot see, so
+        // an index past the last vertex skips it too.
+        let n = self.positions.len();
+        if !self.indices.iter().all(|&i| (i as usize) < n) || crate::unwrap::all_triangles_degenerate(self) {
             self.simple_tangents();
         } else {
             let faces = self.tangent_faces();
@@ -497,6 +530,9 @@ impl Mesh {
 
     /// A single-material mesh from raw attributes; computes missing normals and tangents.
     pub fn from_parts(positions: Vec<Vec3>, normals: Option<Vec<Vec3>>, uvs: Vec<Vec2>, indices: Vec<u32>, material: &str) -> Result<Mesh> {
+        if let Some(bad) = indices.iter().find(|&&i| i as usize >= positions.len()) {
+            return Err(GeomError::Invalid(format!("index {bad} out of range ({} vertices)", positions.len())));
+        }
         let count = indices.len() as u32;
         let mut m = Mesh {
             normals: normals.unwrap_or_default(),
@@ -868,6 +904,27 @@ mod tests {
         assert!(m.validate().is_err());
     }
 
+    /// Validation rejects non-finite normals and non-finite or beyond-limit UVs, but accepts UDIM-style UVs.
+    #[test]
+    fn validate_refuses_non_finite_normals_and_absurd_uvs() {
+        assert!(quad().validate().is_ok());
+        for bad in [f32::NAN, f32::INFINITY, -f32::INFINITY, 1.0e30, -2.0e6] {
+            let mut m = quad();
+            m.uvs[1].x = bad;
+            assert!(m.validate().is_err(), "uv {bad}");
+            let mut m = quad();
+            m.uvs[2].y = bad;
+            assert!(m.validate().is_err(), "uv {bad}");
+        }
+        let mut m = quad();
+        m.normals[0].z = f32::NAN;
+        assert!(m.validate().is_err());
+        // Large but real UDIM-style layouts stay valid.
+        let mut m = quad();
+        m.uvs[0] = Vec2::new(1009.5, 0.5);
+        assert!(m.validate().is_ok());
+    }
+
     #[test]
     fn append_offsets_indices_and_materials() {
         let mut a = quad();
@@ -909,5 +966,31 @@ mod tests {
         }
         assert_eq!(m.uv_tiles(1).into_iter().collect::<Vec<_>>(), vec![(1, 0)]);
         assert_eq!(m.uv_tiles(0).into_iter().collect::<Vec<_>>(), vec![(0, 0)]);
+    }
+
+    /// An index past the last vertex reads as the origin in MikkTSpace's callbacks. With two
+    /// positions at the origin and one missing, the degenerate-mesh guard (which sees the missing
+    /// vertex as different) let it through while MikkTSpace saw every triangle as degenerate and
+    /// underflowed: a panic in debug builds, an out-of-bounds walk in release.
+    #[test]
+    fn from_parts_refuses_an_out_of_range_index_without_crashing() {
+        let positions = vec![Vec3::ZERO, Vec3::X];
+        let uvs = vec![Vec2::ZERO, Vec2::X];
+        let e = Mesh::from_parts(positions, None, uvs, vec![0, 1, 2], "M").unwrap_err();
+        assert!(e.to_string().contains("out of range"), "{e}");
+    }
+
+    #[test]
+    fn tangents_of_a_mesh_with_an_out_of_range_index_fall_back_without_crashing() {
+        for indices in [vec![0, 1, 2], vec![0, 0, 2], vec![0, 1, 5, 0, 1, 1]] {
+            let mut m = Mesh::from_parts(vec![Vec3::ZERO, Vec3::X, Vec3::Y], None, vec![Vec2::ZERO, Vec2::X, Vec2::Y], vec![0, 1, 2], "M").unwrap();
+            m.positions.truncate(2);
+            m.normals.truncate(2);
+            m.uvs.truncate(2);
+            m.indices = indices;
+            m.compute_tangents();
+            assert_eq!(m.tangents.len(), 2);
+            assert!(m.tangents.iter().all(|t| t.is_finite()), "{:?}", m.tangents);
+        }
     }
 }

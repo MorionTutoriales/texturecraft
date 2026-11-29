@@ -1,9 +1,16 @@
 //! Layer clipboard (copy, cut, paste across texture sets), flatten, and resampling of painted
 //! pixels when a texture set changes size.
 
+use std::collections::BTreeSet;
+
 use serde_json::{Value, json};
-use texturecraft_core::{Channel, ChannelKind, LayerId, LayerKind};
-use texturecraft_texel::TileImage;
+use texturecraft_compose::FlattenFolderError;
+use texturecraft_compose::eval::FlatTile;
+use texturecraft_core::{
+    Channel, ChannelKind, ContentsOffset, Effect, EffectKind, Fill, Filtering, Layer, LayerId, LayerKind, Mask, MaskBackground, Project, Sampling, Source,
+};
+use texturecraft_formats::DecodedImage;
+use texturecraft_texel::{TILE, TileImage, from_u16, from_u16_signed, linear_to_srgb, to_u16};
 
 use crate::commands::{CommandSpec, boolp, has_layer, layer_param};
 use crate::session::{Document, StackTarget};
@@ -19,7 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Flatten layer",
             ["Layers"],
             Some("Ctrl+M"),
-            "{layer?} — a fill or masked paint layer becomes a plain paint layer",
+            "{layer?} — a fill or masked paint layer becomes a plain paint layer; a folder becomes a new fill layer above it holding one image per channel (its mask baked into a painted mask) and is hidden",
             has_layer,
             flatten
         ),
@@ -197,36 +204,222 @@ fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     let id = layer_param(s, "layer.flatten", p)?;
     let (ts, _, _) = s.doc.project.locate(id).ok_or_else(|| EngineError::Other("layer not in a stack".into()))?;
     let layer = s.doc.project.layer(id)?.clone();
-    // An instance flattens what it draws into a plain layer of its own.
+
+    // An instance flattens what it draws into a plain layer of its own
     let content = s.doc.project.content_layer(id).cloned().ok_or_else(|| EngineError::Other("the instance's source is missing".into()))?;
     if content.is_group() {
-        return Err(EngineError::Other("flattening a folder is not supported yet; flatten its layers".into()));
+        return flatten_folder(s, ts, &layer, &content);
     }
+
     s.update();
     let size = s.caches.get(ts).ok_or_else(|| EngineError::Other("texture set not ready".into()))?.size;
     let flat = s.flatten(ts, id).ok_or_else(|| EngineError::Other("nothing to flatten".into()))?;
     s.edit("Flatten layer", |s| {
-        for c in Channel::ALL {
-            s.doc.pixels.layers.remove(&(id, c));
+        for channel in Channel::ALL {
+            s.doc.pixels.layers.remove(&(id, channel));
         }
-        let effects: Vec<LayerId> = layer.mask.iter().flat_map(|m| m.effects.iter()).chain(layer.content_effects.iter()).map(|e| e.id).collect();
-        s.doc.pixels.masks.retain(|e, _| !effects.contains(e));
-        s.doc.pixels.layers.retain(|(e, _), _| !effects.contains(e));
-        for (c, (tx, ty), data) in flat {
-            let img = s.doc.pixels.layer_mut(id, c, size);
-            img.set_tile(tx, ty, Some(std::sync::Arc::new(data)));
+        let effects: Vec<LayerId> =
+            layer.mask.iter().flat_map(|mask| mask.effects.iter()).chain(layer.content_effects.iter()).map(|effect| effect.id).collect();
+        s.doc.pixels.masks.retain(|effect, _| !effects.contains(effect));
+        s.doc.pixels.layers.retain(|(effect, _), _| !effects.contains(effect));
+
+        for (channel, (tx, ty), data) in flat {
+            let image = s.doc.pixels.layer_mut(id, channel, size);
+            image.set_tile(tx, ty, Some(std::sync::Arc::new(data)));
         }
+
         let channels = s.doc.project.texture_set(ts)?.channel_list();
-        let l = s.doc.project.layer_mut(id)?;
-        l.kind = LayerKind::Paint;
-        l.mask = None;
-        l.content_effects.clear();
-        l.height_mask = Default::default();
-        l.channels = content.channels.into_iter().filter(|(c, _)| channels.contains(c)).collect();
+        let flattened = s.doc.project.layer_mut(id)?;
+        flattened.kind = LayerKind::Paint;
+        flattened.mask = None;
+        flattened.content_effects.clear();
+        flattened.height_mask = Default::default();
+        flattened.channels = content.channels.into_iter().filter(|(channel, _)| channels.contains(channel)).collect();
         s.target = StackTarget::Content;
         Ok(())
     })?;
     Ok(json!({ "layer": id.0 }))
+}
+
+/// Flatten `folder` (drawing `drawn`: itself, or an instance's source) of texture set `ts` into a new fill layer above it, reading one image per channel it lays down, with its mask baked into a painted mask; the folder is hidden and kept, and the new layer shows only if the folder did
+fn flatten_folder(s: &mut Session, ts: usize, folder: &Layer, drawn: &Layer) -> Result<Value> {
+    // A single fill image would repeat on each UV tile
+    if s.doc.project.texture_set(ts)?.uv_tiles.len() > 1 {
+        return Err(EngineError::Other("flattening a folder of a texture set with several UV tiles is not supported yet".into()));
+    }
+
+    // Protect visible readers that would lose an anchor
+    if folder.visible && anchor_read_outside(&s.doc.project, folder.id) {
+        return Err(EngineError::Other("a layer outside the folder reads one of its anchor points: flattening would change it".into()));
+    }
+
+    s.update();
+    let size = s.caches.get(ts).ok_or_else(|| EngineError::Other("texture set not ready".into()))?.size;
+    let tiles: Vec<(u32, u32)> = s.caches.get(ts).map(|cache| cache.covered_tiles.iter().copied().collect()).unwrap_or_default();
+    let flattened = s
+        .with_inputs(ts, |inputs| Some(texturecraft_compose::flatten_folder(inputs, folder.id, &tiles)))
+        .ok_or_else(|| EngineError::Other("texture set not ready".into()))?;
+    let (content, mask) = flattened.map_err(|error| {
+        EngineError::Other(match error {
+            FlattenFolderError::NotAFolder => "nothing to flatten".into(),
+            FlattenFolderError::ValueOutOfRange => "the folder's layers go past what an image holds: flattening would clip them".into(),
+        })
+    })?;
+    let images = channel_images(content, size)?;
+    if images.is_empty() {
+        return Err(EngineError::Other("the folder shows nothing to flatten".into()));
+    }
+
+    let (flat, decoded_images) = s.edit("Flatten folder", |s| {
+        let mut decoded_images = Vec::with_capacity(images.len());
+        let mut fill = Fill { sampling: Sampling { filtering: Filtering::Nearest, alpha_coverage: true, ..Sampling::default() }, ..Fill::default() };
+        for (channel, png, image) in images {
+            let file_name = format!("{} flattened {}.png", folder.name, channel.id());
+            let name = s.add_image_resource_bytes(&file_name, png)?;
+            fill.sources.insert(channel, Source::image(name.clone()));
+            decoded_images.push((name, crate::resource_cmds::decoded(image)));
+        }
+
+        // Cancel ancestor transforms so baked texels stay in place
+        let around = s.doc.project.contents_around(folder.id);
+        fill.projection = ContentsOffset::new(around.scale.recip(), -around.rotation).apply(&fill.projection);
+
+        // Enabling a channel without an image would cover the stack with its default
+        let channels: Vec<Channel> = fill.sources.keys().copied().collect();
+        let mut layer = Layer::new(s.doc.project.alloc_id(), format!("{} (flattened)", folder.name), LayerKind::Fill(fill), &channels);
+        layer.visible = folder.visible;
+        for (channel, blend) in &mut layer.channels {
+            blend.opacity = drawn.blend(*channel).map_or(1.0, |folder_blend| folder_blend.opacity);
+        }
+        if !mask.is_empty() {
+            let paint = s.doc.project.alloc_id();
+            let mut baked = Mask::new(MaskBackground::Black);
+            baked.effects.push(Effect::new(paint, EffectKind::Paint));
+            layer.mask = Some(baked);
+            let image = s.doc.pixels.mask_mut(paint, size);
+            for ((tx, ty), data) in mask {
+                image.set_tile(tx, ty, Some(std::sync::Arc::new(data)));
+            }
+        }
+
+        let flat = s.doc.project.insert_layer(ts, layer, Some(folder.id), false)?;
+        s.doc.project.layer_mut(folder.id)?.visible = false;
+        s.select_one(ts, flat);
+        s.target = StackTarget::Content;
+        Ok((flat, decoded_images))
+    })?;
+
+    // Cache decoded images only after the undoable document edit succeeds
+    s.images.extend(decoded_images);
+
+    Ok(json!({ "layer": flat.0 }))
+}
+
+/// Whether a layer staying on screen reads an anchor point that hiding folder `folder` (or folder instance) takes away
+fn anchor_read_outside(project: &Project, folder: LayerId) -> bool {
+    // Hiding the folder does not hide an instance's source row elsewhere
+    let mut hidden = BTreeSet::new();
+    let mut unvisited = vec![folder];
+    while let Some(id) = unvisited.pop() {
+        if hidden.insert(id) {
+            unvisited.extend(project.layers.get(&id).into_iter().flat_map(|layer| layer.children().iter().copied()));
+        }
+    }
+
+    // Track masks and content still drawn through outside instances
+    let drawn_again: Vec<_> = project
+        .locate(folder)
+        .into_iter()
+        .flat_map(|(ts, _, _)| project.walk(ts))
+        .filter(|(id, _)| !hidden.contains(id) && project.layers.get(id).is_some_and(|layer| layer.instance_source().is_some()))
+        .map(|(id, _)| mask_and_content_owners(project, id))
+        .collect();
+
+    let anchors = project.render_tree(&[folder]).into_iter().filter_map(|id| project.layers.get(&id)).flat_map(|layer| {
+        let effects = layer.mask.iter().flat_map(|mask| mask.effects.iter()).chain(layer.content_effects.iter());
+        effects.filter(|effect| matches!(effect.kind, EffectKind::Anchor)).map(|effect| (layer.id, effect.id))
+    });
+
+    anchors.into_iter().any(|(owner, anchor)| {
+        project.anchor_readers(anchor).into_iter().any(|(reader, reading)| {
+            !hidden.contains(&reader) || drawn_again.iter().any(|drawn| draws(project, drawn, reader, reading) && !draws(project, drawn, owner, Some(anchor)))
+        })
+    })
+}
+
+/// The layers whose masks and the layers whose content drawing layer `root` reads: an instance's own mask stands in for its source's
+fn mask_and_content_owners(project: &Project, root: LayerId) -> (BTreeSet<LayerId>, BTreeSet<LayerId>) {
+    let (mut masks, mut contents, mut visited) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let mut unvisited = vec![root];
+    while let Some(id) = unvisited.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+
+        masks.insert(project.mask_owner(id));
+        if let Some(content) = project.content_layer(id) {
+            contents.insert(content.id);
+            unvisited.extend(content.children().iter().copied());
+        }
+    }
+    (masks, contents)
+}
+
+/// Whether a draw reading `owners` (see [`mask_and_content_owners`]) includes `effect` of layer `layer`, or the layer's own fill when None
+fn draws(project: &Project, (masks, contents): &(BTreeSet<LayerId>, BTreeSet<LayerId>), layer: LayerId, effect: Option<LayerId>) -> bool {
+    let mask = project.layers.get(&layer).and_then(|layer| layer.mask.as_ref());
+    let in_mask = mask.is_some_and(|mask| mask.effects.iter().any(|other| Some(other.id) == effect));
+    if in_mask { masks.contains(&layer) } else { contents.contains(&layer) }
+}
+
+/// One flattened tile of a channel: (tile, value + coverage data)
+type ChannelTile = ((u32, u32), Vec<u16>);
+
+/// Flattened tiles as one 16-bit RGBA PNG per channel and its decoded pixels (straight values as a fill reads them, coverage in the alpha), in channel order
+fn channel_images(tiles: Vec<FlatTile>, size: (u32, u32)) -> Result<Vec<(Channel, Vec<u8>, DecodedImage)>> {
+    let (width, height) = size;
+    let mut by_channel: std::collections::BTreeMap<Channel, Vec<ChannelTile>> = Default::default();
+    for (channel, tile, data) in tiles {
+        by_channel.entry(channel).or_default().push((tile, data));
+    }
+
+    by_channel
+        .into_iter()
+        .map(|(channel, tiles)| {
+            let comps = channel.components();
+            let mut rgba = vec![0u16; width as usize * height as usize * 4];
+            for ((tx, ty), data) in tiles {
+                for (offset, texel) in data.chunks_exact(comps + 1).enumerate() {
+                    let (x, y) = (tx * TILE + offset as u32 % TILE, ty * TILE + offset as u32 / TILE);
+                    let coverage = texel.get(comps).copied().map_or(0.0, from_u16);
+                    if x >= width || y >= height || coverage <= 0.0 {
+                        continue;
+                    }
+
+                    let straight = |i: usize| {
+                        let premultiplied = texel.get(i).copied().unwrap_or(0);
+                        let value = if channel.kind() == ChannelKind::Signed { from_u16_signed(premultiplied) } else { from_u16(premultiplied) };
+                        value / coverage
+                    };
+                    let rgb = match channel.kind() {
+                        ChannelKind::Color => [0, 1, 2].map(|i| linear_to_srgb(straight(i))),
+                        ChannelKind::NormalMap => [0, 1, 2].map(straight),
+                        ChannelKind::Scalar => [straight(0); 3],
+
+                        // A fill reads a signed channel's image gray as -1..1
+                        ChannelKind::Signed => [(straight(0) + 1.0) * 0.5; 3],
+                    };
+                    let start = (y as usize * width as usize + x as usize) * 4;
+                    if let Some(pixel) = rgba.get_mut(start..start + 4) {
+                        pixel.copy_from_slice(&[to_u16(rgb[0]), to_u16(rgb[1]), to_u16(rgb[2]), to_u16(coverage)]);
+                    }
+                }
+            }
+            let (png, image) = texturecraft_formats::rgba16_resource(width, height, &rgba)
+                .map_err(|error| EngineError::Other(format!("flattened {}: {error}", channel.id())))?;
+            Ok((channel, png, image))
+        })
+        .collect()
 }
 
 impl Session {

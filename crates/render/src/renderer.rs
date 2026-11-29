@@ -25,6 +25,7 @@ use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
 use texturecraft_compose::{DisplayKind, ImageRes};
+use texturecraft_core::project::LEGACY_DIELECTRIC_F0_SCALE;
 use texturecraft_core::{Channel, DisplaySettings, EnvAlignment, Project, ToneMapping};
 use texturecraft_geom::glam::{Mat4, Vec3};
 use texturecraft_geom::{Mesh, OrbitCamera};
@@ -110,6 +111,7 @@ struct GlobalsRaw {
     bake_neutral: [f32; 4],
     bake_bent_normal: [f32; 4],
     uv_rotation: [f32; 4],
+    height_slope: [f32; 4],
 }
 
 /// The post pass uniform (see `Post` in post.wgsl).
@@ -157,6 +159,12 @@ pub struct Shade {
     pub env_opacity: f32,
     pub ao_intensity: f32,
     pub height_strength: f32,
+    /// How much more the height slope tilts down the texture than across it ([`texturecraft_core::TextureSet::atlas_height_y_factor`])
+    pub height_y_factor: f32,
+    /// The height slope joins the shaded normal (normal mixing Combine; Replace leaves it out)
+    pub height_in_normal: bool,
+    /// How the height becomes normal slopes
+    pub height_to_normal: texturecraft_core::HeightToNormalMethod,
     /// -1 for DirectX normal maps in the normal channel, 1 for OpenGL.
     pub normal_y: f32,
     /// 0 material, 1 channel, 2 mesh map (aux texture), 3 UV checker.
@@ -212,6 +220,8 @@ pub struct Shade {
     pub scatter: [f32; 3],
     /// Index of refraction of the Transmission channel.
     pub ior: f32,
+    /// Multiplier for Specular Level when shading a dielectric in Metallic/Roughness.
+    pub dielectric_f0_scale: f32,
     /// Depth of field (3D material view): focus depth along the view axis (0: the orbit
     /// target) and lens radius as a fraction of the mesh's bounding radius.
     pub dof: Option<[f32; 2]>,
@@ -248,6 +258,7 @@ impl Shade {
             env_blur: d.env_blur,
             env_opacity: d.env_opacity,
             ao_intensity: d.ao_intensity,
+
             // The key light (on with shadows), in environment space
             light: if d.shadows { [0.5, 0.8, 0.4, 2.5] } else { [0.0; 4] },
             shadows: d.shadows,
@@ -264,6 +275,7 @@ impl Shade {
             taa: d.taa,
             scatter: scatter_wrap(d),
             ior: d.ior,
+            dielectric_f0_scale: d.dielectric_f0_scale(),
             dof: d.dof.enabled.then_some([d.dof.focus_distance, d.dof.aperture]),
             displacement: d.displacement,
             solo_lit: !d.solo_unlit,
@@ -295,6 +307,9 @@ impl Default for Shade {
             env_opacity: 0.0,
             ao_intensity: 0.75,
             height_strength: 1.0,
+            height_y_factor: 1.0,
+            height_in_normal: true,
+            height_to_normal: texturecraft_core::HeightToNormalMethod::Smooth,
             normal_y: 1.0,
             view_mode: 0,
             channel: 0,
@@ -320,6 +335,7 @@ impl Default for Shade {
             taa: false,
             scatter: scatter_wrap(&DisplaySettings::default()),
             ior: 1.5,
+            dielectric_f0_scale: LEGACY_DIELECTRIC_F0_SCALE,
             dof: None,
             sss_blur: None,
             refraction: false,
@@ -393,6 +409,20 @@ pub fn aux_size(size: (u32, u32)) -> u32 {
 
 impl Tex {
     fn new(device: &wgpu::Device, label: &str, w: u32, h: u32, format: wgpu::TextureFormat, mips: u32) -> Tex {
+        // COPY_SRC: the GPU path tracer copies the display textures into its arrays.
+        let usage =
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+        Self::with_usage(device, label, w, h, format, mips, usage)
+    }
+
+    /// The environment map, uploaded from the CPU and sampled, never drawn into. As a render target
+    /// it would need float color buffers, which GLES and WebGL2 may lack (see [`hdr_renderable`]).
+    fn environment(device: &wgpu::Device, w: u32, h: u32) -> Tex {
+        let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        Self::with_usage(device, "tc_env", w, h, wgpu::TextureFormat::Rgba16Float, ENV_LEVELS, usage)
+    }
+
+    fn with_usage(device: &wgpu::Device, label: &str, w: u32, h: u32, format: wgpu::TextureFormat, mips: u32, usage: wgpu::TextureUsages) -> Tex {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -400,11 +430,7 @@ impl Tex {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            // COPY_SRC: the GPU path tracer copies the display textures into its arrays.
-            usage: wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::COPY_SRC,
+            usage,
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1240,7 +1266,7 @@ impl Renderer {
             layout: &refraction_bind_group_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&black) }],
         });
-        let env = Tex::new(device, "tc_env", PLACEHOLDER_ENV_SIZE[0], PLACEHOLDER_ENV_SIZE[1], wgpu::TextureFormat::Rgba16Float, ENV_LEVELS);
+        let env = Tex::environment(device, PLACEHOLDER_ENV_SIZE[0], PLACEHOLDER_ENV_SIZE[1]);
 
         let mut renderer = Renderer {
             target_format,
@@ -1331,7 +1357,7 @@ impl Renderer {
 
         let levels = ibl::prefilter(&img, ENV_LEVELS);
         if self.env.texture.width() != img.width || self.env.texture.height() != img.height {
-            self.env = Tex::new(device, "tc_env", img.width, img.height, wgpu::TextureFormat::Rgba16Float, ENV_LEVELS);
+            self.env = Tex::environment(device, img.width, img.height);
         }
         for (l, lv) in levels.iter().enumerate() {
             let bytes: Vec<u8> = lv.data.iter().flat_map(|c| [c[0], c[1], c[2], 1.0]).flat_map(|v| half::f16::from_f32(v).to_le_bytes()).collect();
@@ -2117,9 +2143,15 @@ impl Renderer {
             mode: [s.view_mode as f32, s.channel as f32, s.height_strength, s.normal_y],
             bg: [s.env_opacity, s.env_blur * (ENV_LEVELS - 1) as f32, uv_view, s.wireframe_opacity.clamp(0.0, 1.0)],
             uv_xform,
-            uv_rotation,
+            uv_rotation: [
+                uv_rotation[0],
+                uv_rotation[1],
+                uv_rotation[2],
+                f32::from(u8::from(s.height_to_normal == texturecraft_core::HeightToNormalMethod::Smooth)),
+            ],
             light: [light.x, light.y, light.z, lw],
             light_vp: shadow_vp.unwrap_or(Mat4::IDENTITY).to_cols_array_2d(),
+
             // Offset by 1.5 shadow texels to avoid self-shadowing
             shadow: [
                 if shadow_vp.is_some() { 1.0 } else { 0.0 },
@@ -2130,8 +2162,9 @@ impl Renderer {
             material: [if s.spec_gloss { 1.0 } else { 0.0 }, if s.parallax { 1.0 } else { 0.0 }, sample as f32, s.ior],
             scatter: [s.scatter[0], s.scatter[1], s.scatter[2], if sss.is_some() { 1.0 } else { 0.0 }],
             fwd: [fwd.x, fwd.y, fwd.z, 0.0],
-            disp,
-            refr: [if refraction { 1.0 } else { 0.0 }, (BEHIND_LEVELS - 1) as f32, REFRACTION_DEPTH * radius, 0.0],
+            disp: [disp[0], disp[1], disp[2], if s.height_in_normal { 1.0 } else { 0.0 }],
+            height_slope: [1.0, s.height_y_factor, 0.0, 0.0],
+            refr: [if refraction { 1.0 } else { 0.0 }, (BEHIND_LEVELS - 1) as f32, REFRACTION_DEPTH * radius, s.dielectric_f0_scale],
             highlight: highlight_globals(s.highlight, HIGHLIGHT_OPACITY, s, data),
             highlight_shift: highlight_shift(frame.size),
             set_hover: highlight_globals(s.set_hover, SET_HOVER_OPACITY, s, data),
@@ -2633,6 +2666,23 @@ mod tests {
 
     fn base_width(h: &Headless) -> u32 {
         h.renderer.display_textures()[0][0].width()
+    }
+
+    /// The environment map is only uploaded and sampled. A render target usage would ask for float
+    /// color buffers, which GLES and WebGL2 adapters may not have.
+    #[test]
+    fn the_environment_map_is_not_a_render_target() {
+        let Ok(mut h) = Headless::new() else {
+            eprintln!("skipping: no GPU adapter");
+            return;
+        };
+        let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        assert_eq!(h.renderer.env.texture.usage(), usage, "the built-in environment");
+        // An imported image of another size makes a new texture.
+        let image = ImageRes::new(256, 128, vec![[0.5, 0.5, 0.5, 1.0]; 256 * 128], false);
+        h.renderer.set_environment(&h.device, &h.queue, "resource:grey", Some(&image));
+        assert_eq!(h.renderer.env.texture.width(), 256);
+        assert_eq!(h.renderer.env.texture.usage(), usage, "an imported environment");
     }
 
     fn prepare(h: &mut Headless) {

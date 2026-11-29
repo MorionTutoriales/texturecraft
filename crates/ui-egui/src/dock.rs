@@ -6,23 +6,23 @@ use egui_phosphor::regular as ic;
 use serde_json::{Value, json};
 use texturecraft_engine::compose::ThumbTarget;
 use texturecraft_engine::core::{
-    BakedMap, BlendMode, Channel, ChannelBlend, Effect, EffectKind, Layer, LayerId, LayerKind, LinkParam, Projection, Sampling, Source,
+    BakedMap, BlendMode, Channel, ChannelBlend, Effect, EffectKind, Layer, LayerId, LayerKind, LinkParam, Project, Projection, Sampling, Source,
 };
-use texturecraft_engine::paint::alpha_params::MAX_ALPHA_CONTRAST;
-use texturecraft_engine::paint::{BrushAlpha, BrushSettings, alphas};
+use texturecraft_engine::texel::linear_to_srgb;
 use texturecraft_engine::{CloneFrom, StackTarget, Tool};
 
 use crate::TextureCraftApp;
+use crate::brush_stroke_preview::BrushStrokePreview;
 use crate::i18n::{n_, tr, trf};
 use crate::layer_panel::{effect_preview_size, effect_row_height, layer_preview_size, layer_row_height};
+use crate::paint_section::PaintSection;
 use crate::past_end::PastEnd;
 use crate::property_sheet::{PropertySheet, SectionScope};
 use crate::shelf::{Asset, ShelfDrag};
 use crate::source_choice::SourceChoice;
-use crate::state::PropsTab;
+use crate::tabbed_page::TabbedPage;
 use crate::theme::{Tokens, caption};
-use crate::toolbar::{MAX_BRUSH_SIZE, MIN_BRUSH_SIZE};
-use crate::widgets::{chip, color_swatch, combo, dnd_release, elided, icon_button, press_edit, section, section_with_reset, slider, slider_edit};
+use crate::widgets::{chip, color_swatch, combo, dnd_release, elided, icon_button, press_edit, section, slider, slider_edit};
 
 const TAG_COLORS: [Color32; 8] = [
     Color32::from_rgb(0xc0, 0x40, 0x40),
@@ -36,100 +36,7 @@ const TAG_COLORS: [Color32; 8] = [
 ];
 
 pub(crate) fn texture_set_list(app: &mut TextureCraftApp, ui: &mut Ui) {
-    // The empty state lists nothing
-    if !app.session.project_open {
-        return;
-    }
-
-    let tk = Tokens::get(ui.ctx());
-    let sets: Vec<(String, String, bool)> = app
-        .session
-        .doc
-        .project
-        .texture_sets
-        .iter()
-        .map(|t| {
-            let res = t.resolution;
-            let size = match t.uv_tiles.len() {
-                0 => format!("{res}x{res}"),
-                n => format!("{res}x{res}, {n} UDIM"),
-            };
-            (t.name.clone(), size, t.visible)
-        })
-        .collect();
-    let active = app.session.ts();
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        ui.menu_button(RichText::new(ic::EYE).size(14.0), |ui| {
-            for (label, mode) in [(tr("Show all"), "showAll"), (tr("Hide all"), "hideAll"), (tr("Invert show/hide"), "invert")] {
-                if ui.button(label).clicked() {
-                    app.run("textureSet.visibility", json!({ "mode": mode }));
-                    ui.close();
-                }
-            }
-        })
-        .response
-        .on_hover_text(tr("Show or hide texture sets"));
-        let solo = sets.iter().enumerate().all(|(i, s)| s.2 == (i == active));
-        if icon_button(ui, ic::FRAME_CORNERS, tr("Focus: show only the active texture set"), solo && sets.len() > 1, 22.0).clicked() {
-            app.run("textureSet.visibility", json!({ "mode": "solo" }));
-        }
-    });
-    egui::ScrollArea::vertical().id_salt("ts_scroll").show(ui, |ui| {
-        for (i, (name, size, visible)) in sets.into_iter().enumerate() {
-            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ListItem, ui.is_enabled(), &name));
-            ui.ctx().accesskit_node_builder(resp.id, |node| node.set_selected(i == active));
-
-            let p = ui.painter();
-            let bg = if i == active {
-                tk.row_selected
-            } else if resp.hovered() {
-                tk.row_hover
-            } else {
-                tk.panel
-            };
-            p.rect_filled(rect, 2.0, bg);
-            if i == active {
-                p.rect_stroke(rect, 2.0, Stroke::new(1.0, tk.accent), egui::StrokeKind::Inside);
-            }
-            if resp.has_focus() {
-                p.rect_stroke(rect.shrink(2.0), 2.0, Stroke::new(1.0, tk.text_strong), egui::StrokeKind::Inside);
-            }
-
-            let eye = Rect::from_min_size(rect.min + vec2(4.0, 3.0), vec2(16.0, 16.0));
-            let eye_resp = ui.interact(eye, ui.scope_id().with(("ts_eye", i)), Sense::click()).on_hover_text(tr("Show or hide the texture set"));
-            p.text(eye.center(), egui::Align2::CENTER_CENTER, if visible { ic::EYE } else { ic::EYE_SLASH }, egui::FontId::proportional(13.0), tk.text);
-
-            if ui.is_enabled() && (resp.contains_pointer() || eye_resp.contains_pointer()) {
-                app.next_hovered_texture_set = Some((app.session.project_id, i));
-            }
-
-            // Narrow panels drop the shader label, then the resolution, before cutting the name
-            let cy = rect.center().y;
-            let mut right = rect.right() - 6.0;
-            if rect.width() >= 260.0 {
-                let g = p.layout_no_wrap(tr("Main shader").into(), egui::FontId::proportional(11.0), tk.text_dim);
-                right -= g.size().x;
-                p.galley(pos2(right, cy - g.size().y * 0.5), g, tk.text_dim);
-                right -= 10.0;
-            }
-            if rect.width() >= 170.0 {
-                let g = p.layout_no_wrap(size, egui::FontId::proportional(11.0), tk.text_dim);
-                let x = (rect.left() + rect.width() * 0.48).min(right - g.size().x);
-                p.galley(pos2(x, cy - g.size().y * 0.5), g, tk.text_dim);
-                right = x - 8.0;
-            }
-            let color = if i == active { tk.text_strong } else { tk.text };
-            let g = elided(p, name, 12.0, color, right - rect.left() - 26.0);
-            p.galley(pos2(rect.left() + 26.0, cy - g.size().y * 0.5), g, color);
-            if eye_resp.clicked() {
-                app.run("textureSet.visible", json!({"ts": i}));
-            } else if resp.clicked() {
-                app.run("textureSet.select", json!({"ts": i}));
-            }
-        }
-    });
+    crate::texture_set_list::show(app, ui);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -157,6 +64,13 @@ pub(crate) fn layers(app: &mut TextureCraftApp, ui: &mut Ui) {
         app.session.doc.project.texture_sets.get(set).map(|texture_set| texture_set.stack.iter().rev().copied().collect()).unwrap_or_default();
     let now = ui.input(|input| input.time);
     app.layer_panel.begin(&app.session, now);
+    let selected_stack = app.session.selected_layer().map(|layer| (layer, !targets_content(app)));
+    if matches!(app.session.target, StackTarget::Effect(_)) {
+        app.layer_panel.expanded_effects = selected_stack;
+    } else if app.layer_panel.expanded_effects != selected_stack {
+        app.layer_panel.expanded_effects = None;
+    }
+
     egui::ScrollArea::vertical().id_salt("layers_scroll").auto_shrink([false, false]).show(ui, |ui| {
         let mut count = 0;
         for id in stack {
@@ -187,9 +101,28 @@ pub(crate) fn layers(app: &mut TextureCraftApp, ui: &mut Ui) {
         let material = response.dnd_hover_payload::<ShelfDrag>().is_some_and(|drag| drag.asset.is_material());
         if response.dnd_hover_payload::<u64>().is_some() || material {
             ui.painter().line_segment([rect.left_top(), rect.right_top()], Stroke::new(DROP_STROKE, tokens.accent));
+            crate::shelf_drag_ghost::accept(ui.ctx());
         }
     });
     select_all_layers(app, ui);
+}
+
+/// Close the name editor when its effect leaves the open stack, even while the panel is hidden.
+pub(crate) fn finish_hidden_effect_rename(app: &mut TextureCraftApp) {
+    if let Some((id, _)) = &app.ui.rename
+        && !app.session.doc.project.layers.contains_key(&LayerId(*id))
+        && app.layer_panel.expanded_effects.is_none_or(|(layer, in_mask)| {
+            let project = &app.session.doc.project;
+            let effects = if in_mask {
+                mask_effects(project, layer)
+            } else {
+                project.layers.get(&layer).map(|layer| layer.content_effects.as_slice()).unwrap_or_default()
+            };
+            !effects.iter().any(|effect| effect.id.0 == *id)
+        })
+    {
+        finish_effect_rename(app);
+    }
 }
 
 /// Ctrl+A (Cmd+A on macOS) with the pointer over the Layers panel selects every row shown in the
@@ -197,7 +130,7 @@ pub(crate) fn layers(app: &mut TextureCraftApp, ui: &mut Ui) {
 /// rename, a number field) keeps the key for itself, and the key is left alone over other panels.
 fn select_all_layers(app: &mut TextureCraftApp, ui: &Ui) {
     let ctx = ui.ctx();
-    if ctx.egui_wants_keyboard_input() || !ui.ui_contains_pointer() {
+    if crate::framework::widget_has_keyboard(ctx) || !ui.ui_contains_pointer() {
         return;
     }
 
@@ -282,10 +215,13 @@ const SELECTED_LAYER_TINT: f32 = 0.3;
 const EYE_CHIP_INSET: f32 = 1.0;
 const EYE_CHIP_ROUNDING: f32 = 4.0;
 /// An effect thumbnail's corner rounding and border, the strike across a hidden effect's, and the line marking where a drag drops.
-const THUMBNAIL_ROUNDING: f32 = 2.0;
+pub(crate) const THUMBNAIL_ROUNDING: f32 = 2.0;
 const THUMBNAIL_BORDER_WIDTH: f32 = 1.0;
 const HIDDEN_STRIKE_WIDTH: f32 = 1.5;
 const DROP_LINE_WIDTH: f32 = 2.0;
+/// The effect disclosure's square and glyph sizes in points.
+const EFFECT_DISCLOSURE_SIZE: f32 = 13.0;
+const EFFECT_DISCLOSURE_FONT_SIZE: f32 = 10.0;
 /// The eye's size and the column it sits in (the eye and a gap before the thumbnail).
 const EYE_SIZE: f32 = 16.0;
 const EYE_COLUMN_WIDTH: f32 = 22.0;
@@ -344,15 +280,8 @@ const EFFECT_ROW_SHADES: [f32; 2] = [0.2, 0.5];
 /// Width of the blend mode and opacity pair at the right of an effect row (a gap between them), and of its opacity part.
 const EFFECT_BLEND_WIDTH: f32 = 82.0;
 const EFFECT_OPACITY_WIDTH: f32 = 36.0;
-/// Height of the "Content effects" / "Mask effects" header rows.
-const GROUP_HEADER_H: f32 = 20.0;
-
-// Group header spacing leaves room for the label and effect count
-const GROUP_HEADER_CARET_OFFSET: f32 = 15.0;
-const GROUP_HEADER_LABEL_GAP: f32 = 10.0;
-const GROUP_HEADER_LABEL_RESERVE: f32 = 28.0;
-const GROUP_HEADER_COUNT_PADDING: f32 = 8.0;
-const GROUP_HEADER_LABEL_FONT_SIZE: f32 = 10.5;
+/// Width of the column at an effect row's right end holding its remove cross
+const EFFECT_REMOVE_WIDTH: f32 = 17.0;
 /// Hover tint of alternating layer rows
 const ALTERNATE_LAYER_SHADE: f32 = 0.45;
 /// Maximum layer-tree nesting shown by the dock
@@ -362,8 +291,6 @@ const MAX_LAYER_TREE_DEPTH: usize = 12;
 const DROP_STROKE: f32 = 2.0;
 /// Checkerboard cells along each thumbnail edge
 const THUMB_CHECKER_CELLS: usize = 4;
-/// Keep the group label and count readable when the panel is narrow
-const GROUP_HEADER_MIN_REMAINING_WIDTH: f32 = 90.0;
 
 /// Keep both thumbnail targets inside the row before spending space on indentation
 fn layer_thumbnail_layout(width: f32, depth: usize, folder: bool, preferred_size: f32) -> (f32, f32) {
@@ -382,19 +309,20 @@ fn layer_name_layout(rect: Rect, left: f32) -> (Rect, bool) {
     (Rect::from_min_max(pos2(left, rect.top() + 4.0), pos2(name_right.max(left), rect.bottom() - 4.0)), show_blend)
 }
 
-/// Whether `text` at font `size` is wider than `width`, so a row shows it shortened.
-fn text_is_cut(painter: &egui::Painter, text: &str, size: f32, width: f32) -> bool {
-    painter.layout_no_wrap(text.to_owned(), egui::FontId::proportional(size), Color32::WHITE).size().x > width
-}
-
 /// Preserve the effect eye, preview and a readable name before spending space on nesting.
 fn effect_row_indent(width: f32, level: usize, preview: f32) -> f32 {
-    (level as f32 * INDENT).min((width - ROW_LEFT_PADDING - EYE_COLUMN_WIDTH - preview - THUMBNAIL_GAP - MIN_NAME_WIDTH - ROW_RIGHT_PADDING).max(0.0))
+    let remove_column = ROW_CONTROL_GAP + EFFECT_REMOVE_WIDTH + ROW_RIGHT_PADDING;
+    (level as f32 * INDENT).min((width - ROW_LEFT_PADDING - EYE_COLUMN_WIDTH - preview - THUMBNAIL_GAP - MIN_NAME_WIDTH - remove_column).max(0.0))
 }
 
 /// X of the centre of the eye column at indent `level` in a row spanning from `left`.
 fn level_x(left: f32, level: usize) -> f32 {
     left + ROW_LEFT_PADDING + level as f32 * INDENT + EYE_SIZE * 0.5
+}
+
+/// The effects of the mask the layer draws with, including a mask inherited from its source.
+fn mask_effects(project: &Project, layer: LayerId) -> &[Effect] {
+    project.layers.get(&project.mask_owner(layer)).and_then(|owner| owner.mask.as_ref()).map_or(&[], |mask| mask.effects.as_slice())
 }
 
 fn layer_tree(app: &mut TextureCraftApp, ui: &mut Ui, id: LayerId, depth: usize, count: &mut usize) {
@@ -403,12 +331,22 @@ fn layer_tree(app: &mut TextureCraftApp, ui: &mut Ui, id: LayerId, depth: usize,
     let index = *count;
     *count += 1;
     layer_row(app, ui, &layer, depth, index);
-    let mask_effects = layer.mask.as_ref().map_or(0, |mask| mask.effects.len());
-    if !layer.content_effects.is_empty() {
-        effect_group(app, ui, &layer, depth, false, mask_effects > 0);
-    }
-    if mask_effects > 0 {
-        effect_group(app, ui, &layer, depth, true, false);
+
+    if let Some((open_layer, in_mask)) = app.layer_panel.expanded_effects
+        && open_layer == id
+    {
+        // Read the mask after the layer row has handled its controls
+        let mask_snapshot;
+        let stack: &[Effect] = if in_mask {
+            mask_snapshot = mask_effects(&app.session.doc.project, id).to_vec();
+            &mask_snapshot
+        } else {
+            &layer.content_effects
+        };
+
+        for (index, effect) in stack.iter().rev().enumerate() {
+            effect_row(app, ui, &layer, stack, effect, index, depth + 2, index + 1 == stack.len(), in_mask);
+        }
     }
 
     // A line under the layer and its effects separates it from the next layer
@@ -425,13 +363,17 @@ fn layer_tree(app: &mut TextureCraftApp, ui: &mut Ui, id: LayerId, depth: usize,
     }
 }
 
-/// The picture for `target` inside `rect` (drawn over the well), whether there is one yet.
-fn thumb_box(ui: &Ui, app: &mut TextureCraftApp, rect: Rect, target: ThumbTarget, dim: bool) -> bool {
+/// Draw a visible thumbnail over its well, using the fallback until its picture arrives.
+fn draw_thumbnail(ui: &Ui, app: &mut TextureCraftApp, rect: Rect, target: ThumbTarget, dim: bool, fallback: impl FnOnce()) {
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+
     let tokens = Tokens::get(ui.ctx());
     let painter = ui.painter();
     painter.rect_filled(rect, THUMBNAIL_ROUNDING, tokens.field);
 
-    // A checkerboard shows through where the layer has nothing (transparent texels).
+    // The checkerboard shows through transparent texels
     let cell_size = rect.width() / THUMB_CHECKER_CELLS as f32;
     let check = tokens.field.lerp_to_gamma(tokens.row_hover, 0.6);
     for y in 0..THUMB_CHECKER_CELLS {
@@ -440,16 +382,12 @@ fn thumb_box(ui: &Ui, app: &mut TextureCraftApp, rect: Rect, target: ThumbTarget
         }
     }
 
-    // Only rows on screen ask for a picture.
-    if ui.is_rect_visible(rect)
-        && let Some(texture) = app.layer_panel.texture(ui.ctx(), &app.session, target)
-    {
+    if let Some(texture) = app.layer_panel.texture(ui.ctx(), &app.session, target) {
         let tint = if dim { Color32::WHITE.gamma_multiply(0.4) } else { Color32::WHITE };
         painter.image(texture, rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
-        return true;
+    } else {
+        fallback();
     }
-
-    false
 }
 
 /// The row of `layer` at folder depth `depth`, the `index`th row of the stack (rows alternate shades).
@@ -462,8 +400,13 @@ fn layer_row(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, depth: usize
     let content_target = selected && targets_content(app);
     let preferred_size = layer_preview_size(app);
     let row_height = layer_row_height(preferred_size);
-    let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), row_height), Sense::click_and_drag());
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), row_height));
+    let row = ui.interact(rect, ui.scope_id().with(("layer_row", layer.id.0)), Sense::click_and_drag());
     row.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, highlighted, &layer.name));
+    if app.layer_panel.reveal == Some(layer.id) {
+        app.layer_panel.reveal = None;
+        row.scroll_to_me(None);
+    }
 
     let painter = ui.painter().clone();
 
@@ -504,7 +447,6 @@ fn layer_row(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, depth: usize
         painter.rect_stroke(rect.shrink(SOLO_OUTLINE_WIDTH * 0.5), 0.0, Stroke::new(SOLO_OUTLINE_WIDTH, tokens.warning), egui::StrokeKind::Inside);
     }
 
-    // The eye
     let content_left = rect.left() + ROW_LEFT_PADDING + indent;
     let eye = Rect::from_center_size(pos2(content_left + EYE_SIZE * 0.5, rect.center().y), vec2(LAYER_EYE_SIZE, LAYER_EYE_SIZE));
     let eye_response = ui.interact(eye, ui.scope_id().with(("eye", layer.id.0)), Sense::click()).on_hover_ui(|ui| {
@@ -557,16 +499,21 @@ fn layer_row(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, depth: usize
     // Content thumbnail: the layer's own result in the displayed channel
     let channel = app.ui.layer_channel;
     let thumbnail = Rect::from_min_size(pos2(x, rect.center().y - thumbnail_size * 0.5), vec2(thumbnail_size, thumbnail_size));
-    if !thumb_box(ui, app, thumbnail, ThumbTarget::Content { layer: layer.id, channel }, !layer.visible) {
-        content_glyph(&painter, &tokens, thumbnail, layer);
-    }
+    draw_thumbnail(ui, app, thumbnail, ThumbTarget::Content { layer: layer.id, channel }, !layer.visible, || {
+        content_glyph(&painter, &tokens, thumbnail, layer)
+    });
 
     let content_label = tr("Select the layer content");
     let content_response = ui.interact(thumbnail, ui.scope_id().with(("content", layer.id.0)), Sense::click()).on_hover_text(content_label);
     painter.rect_stroke(thumbnail, THUMBNAIL_ROUNDING, target_stroke(&tokens, content_target), egui::StrokeKind::Outside);
+    let content_stack = (!layer.content_effects.is_empty()).then_some((layer.id, false));
     if content_response.clicked() {
         let modifiers = ui.input(|input| input.modifiers);
         click_layer(app, modifiers, layer.id.0, Some("content"));
+
+        if !modifiers.shift && !modifiers.command {
+            app.layer_panel.toggle_effects(content_stack);
+        }
 
         if !modifiers.alt && matches!(app.session.view, texturecraft_engine::ViewMode::Mask(_)) {
             app.run("viewport.view", json!({"mode": "material"}));
@@ -574,6 +521,7 @@ fn layer_row(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, depth: usize
     }
 
     thumbnail_context_menu(ui, &content_response, content_label, &layer.name, content_target, |ui| layer_context_menu(app, ui, layer, true));
+    effect_stack_thumbnail(app, &painter, &tokens, &content_response, content_stack);
 
     x = thumbnail.right() + THUMBNAIL_SPACING;
 
@@ -596,6 +544,7 @@ fn layer_row(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, depth: usize
         mask_rect = Rect::from_min_size(pos2(x, rect.center().y - thumbnail_size * 0.5), vec2(thumbnail_size, thumbnail_size));
         let mask_label = tr("Select the mask (Alt+click: show it in the viewport, Shift+click: switch it on or off)");
         let mask_response = ui.interact(mask_rect, ui.scope_id().with(("mask", layer.id.0)), Sense::click()).on_hover_text(mask_label);
+        let mask_stack = (mask_effect_count > 0).then_some((layer.id, true));
         if mask_response.clicked() {
             let modifiers = ui.input(|input| input.modifiers);
             if modifiers.shift && !modifiers.alt {
@@ -610,11 +559,13 @@ fn layer_row(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, depth: usize
                     let showing = app.session.view == texturecraft_engine::ViewMode::Mask(layer.id);
                     let view = if showing { json!({"mode": "material"}) } else { json!({"mode": "mask", "layer": layer.id.0}) };
                     app.run("viewport.view", view);
+                } else {
+                    app.layer_panel.toggle_effects(mask_stack);
                 }
             }
         }
 
-        if !thumb_box(ui, app, mask_rect, ThumbTarget::Mask { layer: layer.id }, !layer.visible || !mask_enabled) {
+        draw_thumbnail(ui, app, mask_rect, ThumbTarget::Mask { layer: layer.id }, !layer.visible || !mask_enabled, || {
             let white = mask_background == texturecraft_engine::core::MaskBackground::White;
             painter.rect_filled(mask_rect, THUMBNAIL_ROUNDING, Color32::from_gray(if white { WHITE_MASK_GRAY } else { BLACK_MASK_GRAY }));
             if mask_effect_count > 0 {
@@ -626,13 +577,13 @@ fn layer_row(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, depth: usize
                     tokens.text_dim,
                 );
             }
-        }
+        });
         painter.rect_stroke(mask_rect, THUMBNAIL_ROUNDING, target_stroke(&tokens, mask_target), egui::StrokeKind::Outside);
         if !mask_enabled {
             painter.line_segment([mask_rect.left_top(), mask_rect.right_bottom()], Stroke::new(HIDDEN_STRIKE_WIDTH, tokens.danger));
         }
-
         thumbnail_context_menu(ui, &mask_response, mask_label, &layer.name, mask_target, |ui| mask_management_menu(app, ui, layer, true));
+        effect_stack_thumbnail(app, &painter, &tokens, &mask_response, mask_stack);
         ui.ctx().accesskit_node_builder(mask_response.id, |node| node.set_description(if mask_enabled { tr("Mask on") } else { tr("Mask off") }));
 
         if app.session.view == texturecraft_engine::ViewMode::Mask(layer.id) {
@@ -693,6 +644,7 @@ fn layer_row(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, depth: usize
     } else if show_name {
         let name_color = if layer.visible { tokens.text_strong } else { tokens.text_dim };
         let galley = elided(&painter, layer.name.clone(), LAYER_NAME_FONT_SIZE, name_color, name_rect.width());
+        let name_elided = galley.elided;
         painter.galley(pos2(name_rect.left(), rect.center().y - NAME_LINE_GAP - galley.size().y), galley, tokens.text);
         let kind = tr(match &layer.kind {
             LayerKind::Paint => "Paint layer",
@@ -707,14 +659,12 @@ fn layer_row(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, depth: usize
             (None, 1) => format!("{kind} · {}", tr("1 effect")),
             (None, count) => format!("{kind} · {}", trf("{count} effects", &[("count", &count)])),
         };
+        let subtitle = elided(&painter, subtitle, LAYER_SUBTITLE_FONT_SIZE, tokens.text_dim, name_rect.width());
 
         // A name or subtitle cut short by a narrow panel is shown in full on hover
-        if text_is_cut(&painter, &layer.name, LAYER_NAME_FONT_SIZE, name_rect.width())
-            || text_is_cut(&painter, &subtitle, LAYER_SUBTITLE_FONT_SIZE, name_rect.width())
-        {
-            row.clone().on_hover_text(format!("{}\n{subtitle}", layer.name));
+        if name_elided || subtitle.elided {
+            row.clone().on_hover_text(format!("{}\n{}", layer.name, subtitle.text()));
         }
-        let subtitle = elided(&painter, subtitle, LAYER_SUBTITLE_FONT_SIZE, tokens.text_dim, name_rect.width());
         painter.galley(pos2(name_rect.left(), rect.center().y + NAME_LINE_GAP), subtitle, tokens.text_dim);
     }
 
@@ -751,12 +701,14 @@ fn layer_row(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, depth: usize
     let modifiers = ui.input(|input| input.modifiers);
     if row.clicked() && !on_control && !renaming {
         click_layer(app, modifiers, layer.id.0, None);
+        app.layer_panel.expanded_effects = None;
     }
     if row.double_clicked() && !on_control && !renaming && show_name && !modifiers.shift && !modifiers.command {
         app.ui.rename = Some((layer.id.0, layer.name.clone()));
     }
     if row.drag_started() && !renaming {
         row.dnd_set_drag_payload(layer.id.0);
+        crate::shelf_drag_ghost::start_layer(ui.ctx(), &layer.name);
     }
 
     // A folder midpoint accepts child drops; a smart mask replaces the current mask
@@ -771,6 +723,11 @@ fn layer_row(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, depth: usize
     let moving = row.dnd_hover_payload::<u64>().is_some_and(|dragged| !in_drag(app, *dragged));
     let drop_stroke = Stroke::new(DROP_LINE_WIDTH, tokens.accent);
     let shelf_material = shelf.as_ref().is_some_and(Asset::is_material);
+    let shelf_mask = matches!(shelf, Some(Asset::SmartMask(_) | Asset::SavedMask(_)));
+    let shelf_filter = matches!(shelf, Some(Asset::Filter(_))) && !layer.is_group();
+    if moving || shelf_material || shelf_mask || shelf_filter {
+        crate::shelf_drag_ghost::accept(&row.ctx);
+    }
     if moving || shelf_material {
         if inside {
             painter.rect_stroke(rect, THUMBNAIL_ROUNDING, drop_stroke, egui::StrokeKind::Inside);
@@ -779,9 +736,9 @@ fn layer_row(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, depth: usize
         } else {
             painter.line_segment([rect.left_top(), rect.right_top()], drop_stroke);
         }
-    } else if matches!(shelf, Some(Asset::SmartMask(_) | Asset::SavedMask(_))) {
+    } else if shelf_mask {
         painter.rect_stroke(mask_rect.expand(HIGHLIGHT_OUTSET), THUMBNAIL_ROUNDING, drop_stroke, egui::StrokeKind::Outside);
-    } else if matches!(shelf, Some(Asset::Filter(_))) && !layer.is_group() {
+    } else if shelf_filter {
         painter.rect_stroke(rect, THUMBNAIL_ROUNDING, drop_stroke, egui::StrokeKind::Inside);
     }
     if let Some(dragged) = dnd_release::<u64>(&row)
@@ -869,73 +826,39 @@ fn content_glyph(p: &egui::Painter, tk: &Tokens, thumb: Rect, layer: &Layer) {
     }
 }
 
-/// The "Content effects" or "Mask effects" header of `layer` and, unless folded, its effect rows
-/// hung off tree lines. `more_below`: a second group follows, so the tree line goes on.
-fn effect_group(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, depth: usize, mask: bool, more_below: bool) {
-    let tokens = Tokens::get(ui.ctx());
-    let stack: &[Effect] = if mask { layer.mask.as_ref().map_or(&[], |layer_mask| &layer_mask.effects) } else { &layer.content_effects };
-    let key = (layer.id.0, mask);
-    let folded = app.layer_panel.folded.contains(&key);
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), GROUP_HEADER_H), Sense::click());
-    let label = if mask { tr("Mask effects") } else { tr("Content effects") };
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-    let painter = ui.painter().clone();
-    painter.rect_filled(rect, 0.0, if response.hovered() { tokens.row_hover } else { tokens.panel });
-    let indent = ((depth + 1) as f32 * INDENT).min((rect.width() - GROUP_HEADER_MIN_REMAINING_WIDTH).max(0.0));
-    tree_lines(&painter, &tokens, rect, indent, &[], more_below);
-    let x = rect.left() + GROUP_HEADER_CARET_OFFSET + indent;
-    painter.text(
-        pos2(x, rect.center().y),
-        egui::Align2::CENTER_CENTER,
-        if folded { ic::CARET_RIGHT } else { ic::CARET_DOWN },
-        egui::FontId::proportional(LAYER_SUBTITLE_FONT_SIZE),
-        tokens.text_dim,
-    );
-    let galley = elided(
-        &painter,
-        label.to_string(),
-        GROUP_HEADER_LABEL_FONT_SIZE,
-        tokens.text_dim,
-        (rect.right() - GROUP_HEADER_LABEL_RESERVE - x - GROUP_HEADER_LABEL_GAP).max(0.0),
-    );
-    painter.galley(pos2(x + GROUP_HEADER_LABEL_GAP, rect.center().y - galley.size().y * 0.5), galley, tokens.text_dim);
-    painter.text(
-        pos2(rect.right() - GROUP_HEADER_COUNT_PADDING, rect.center().y),
-        egui::Align2::RIGHT_CENTER,
-        stack.len().to_string(),
-        egui::FontId::proportional(LAYER_SUBTITLE_FONT_SIZE),
-        tokens.text_dim,
-    );
-    if response.on_hover_text(tr("Fold or unfold these effects")).clicked() && !app.layer_panel.folded.remove(&key) {
-        app.layer_panel.folded.insert(key);
-    }
-    if folded {
+/// Draw the effect disclosure on its thumbnail and expose the same state to AccessKit.
+fn effect_stack_thumbnail(app: &TextureCraftApp, painter: &egui::Painter, tokens: &Tokens, response: &egui::Response, stack: Option<(LayerId, bool)>) {
+    let Some(stack) = stack else { return };
+    let expanded = app.layer_panel.expanded_effects == Some(stack);
+    response.ctx.accesskit_node_builder(response.id, |node| node.set_expanded(expanded));
+    if response.rect.width() < EFFECT_DISCLOSURE_SIZE {
         return;
     }
 
-    let trunks: Vec<usize> = if more_below { vec![depth] } else { Vec::new() };
-    for (row_index, effect) in stack.iter().rev().enumerate() {
-        effect_row(app, ui, layer, stack, effect, row_index, depth + 2, &trunks, row_index + 1 == stack.len(), mask);
-    }
+    let size = vec2(EFFECT_DISCLOSURE_SIZE, EFFECT_DISCLOSURE_SIZE);
+    let badge = Rect::from_min_size(response.rect.max - size, size);
+    painter.rect_filled(badge, THUMBNAIL_ROUNDING, tokens.button);
+    painter.text(
+        badge.center(),
+        egui::Align2::CENTER_CENTER,
+        if expanded { ic::CARET_DOWN } else { ic::CARET_RIGHT },
+        egui::FontId::proportional(EFFECT_DISCLOSURE_FONT_SIZE),
+        tokens.text_strong,
+    );
 }
 
-/// Tree connector of a row at the clamped `indent`: a line down from the parent's column (to the middle
-/// of the row when `more` is false, the row's end otherwise) and a tick towards the row, with
-/// lines straight through for the `trunks` of ancestors that continue.
-fn tree_lines(p: &egui::Painter, tk: &Tokens, rect: Rect, indent: f32, trunks: &[usize], more: bool) {
+/// Draw the line along the open effect stack and a branch to this row.
+fn effect_tree_line(painter: &egui::Painter, tokens: &Tokens, rect: Rect, indent: f32, continues: bool) {
     if indent < INDENT {
         return;
     }
-    let stroke = Stroke::new(1.0, tk.button_border);
-    for t in trunks {
-        if *t as f32 * INDENT + 8.0 < indent {
-            p.vline(level_x(rect.left(), *t), rect.y_range(), stroke);
-        }
-    }
-    let x = rect.left() + 15.0 + indent - INDENT;
-    let end = if more { rect.bottom() } else { rect.center().y };
-    p.vline(x, rect.top()..=end, stroke);
-    p.hline(x..=x + INDENT * 0.6, rect.center().y, stroke);
+
+    const BRANCH_WIDTH: f32 = INDENT * 0.6;
+    let stroke = Stroke::new(FOLDER_LINE_WIDTH, tokens.button_border);
+    let x = level_x(rect.left() + indent - INDENT, 0);
+    let end = if continues { rect.bottom() } else { rect.center().y };
+    painter.vline(x, rect.top()..=end, stroke);
+    painter.hline(x..=x + BRANCH_WIDTH, rect.center().y, stroke);
 }
 
 /// The drag-and-drop payload of an effect row (the effect id).
@@ -1008,7 +931,7 @@ fn blend_controls(
     (picked, field.changed().then_some((percent / 100.0, merge)))
 }
 
-/// Effect `effect` of `stack` (a layer's content or, with `in_mask`, mask effects) at indent `level`.
+/// Effect `effect` of `stack` (a layer's content or, with `in_mask`, mask effects) at indent `level`
 #[allow(clippy::too_many_arguments)]
 fn effect_row(
     app: &mut TextureCraftApp,
@@ -1018,7 +941,6 @@ fn effect_row(
     effect: &Effect,
     row_index: usize,
     level: usize,
-    trunks: &[usize],
     last: bool,
     in_mask: bool,
 ) {
@@ -1027,13 +949,13 @@ fn effect_row(
     let selected = app.session.selected_layer() == Some(layer.id) && app.session.target == StackTarget::Effect(effect_id);
     let layer_preview = layer_preview_size(app);
     let preview_size = effect_preview_size(layer_preview);
-    let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), effect_row_height(layer_preview)), Sense::click_and_drag());
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), effect_row_height(layer_preview)));
+    let row = ui.interact(rect, ui.scope_id().with(("effect_row", effect_id.0)), Sense::click_and_drag());
     row.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, &effect.name));
 
-    // Background, tree lines and the selected row's accent edge
     let painter = ui.painter().clone();
 
-    // Effect rows alternate two shades just above the panel, counted from the top of their list
+    // Alternate the shades of unselected rows from the top of the stack
     let background = if selected {
         tokens.row_selected
     } else if row.hovered() {
@@ -1043,12 +965,12 @@ fn effect_row(
     };
     painter.rect_filled(rect, 0.0, background);
     let indent = effect_row_indent(rect.width(), level, preview_size);
-    tree_lines(&painter, &tokens, rect, indent, trunks, !last);
+    effect_tree_line(&painter, &tokens, rect, indent, !last);
     if selected {
         painter.rect_filled(Rect::from_min_size(rect.min, vec2(SELECTED_EDGE_WIDTH, rect.height())), 0.0, tokens.accent);
     }
 
-    // The eye, then the stack as it is up to and including this effect (a hidden one shows what it bypasses)
+    // Hidden effects preview the result that bypasses them
     let content_left = rect.left() + ROW_LEFT_PADDING + indent;
     let eye = Rect::from_center_size(pos2(content_left + EYE_SIZE * 0.5, rect.center().y), vec2(EYE_SIZE, EYE_SIZE));
     let eye_response = ui.interact(eye, ui.scope_id().with(("eff_eye", effect_id.0)), Sense::click()).on_hover_text(tr("Enable or disable the effect"));
@@ -1059,32 +981,41 @@ fn effect_row(
 
     // Content rows edit the displayed channel's blend
     let row_channel = (!in_mask && !app.ui.layer_material_view).then_some(channel);
-    if !thumb_box(ui, app, thumbnail, ThumbTarget::Stage { effect: effect_id, channel }, false) {
+    draw_thumbnail(ui, app, thumbnail, ThumbTarget::Stage { effect: effect_id, channel }, false, || {
         let glyph = if in_mask { ic::MAGIC_WAND } else { ic::SPHERE };
         painter.text(thumbnail.center(), egui::Align2::CENTER_CENTER, glyph, egui::FontId::proportional(preview_size * 0.5), tokens.text_dim);
-    }
+    });
     painter.rect_stroke(thumbnail, THUMBNAIL_ROUNDING, Stroke::new(THUMBNAIL_BORDER_WIDTH, tokens.button_border), egui::StrokeKind::Outside);
     if !visible {
         painter.line_segment([thumbnail.left_bottom(), thumbnail.right_top()], Stroke::new(HIDDEN_STRIKE_WIDTH, tokens.text_dim));
     }
 
-    // The name, then the blend mode and opacity side by side at the right when the name keeps room to be read
+    // Keep the remove hitbox clear of the overlay scrollbar
+    let remove =
+        Rect::from_min_max(pos2(rect.right() - ROW_CONTROL_GAP - EFFECT_REMOVE_WIDTH, rect.top()), pos2(rect.right() - ROW_CONTROL_GAP, rect.bottom()));
+    let remove_hit = Rect::from_min_max(remove.min, pos2(remove.right().min(rect.right() - ui.spacing().scroll.bar_width), remove.bottom()));
+    let remove_response = ui.interact(remove_hit, ui.scope_id().with(("eff_remove", effect_id.0)), Sense::click()).on_hover_text(tr("Remove effect"));
+    remove_response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, trf("Remove effect {name}", &[("name", &effect.name)])));
+    let remove_color = if remove_response.hovered() { tokens.text } else { tokens.text_dim };
+    painter.text(remove.center(), egui::Align2::CENTER_CENTER, ic::X, egui::FontId::proportional(EYE_FONT_SIZE), remove_color);
+
+    // Show blending controls only when the name has room
     let name_left = thumbnail.right() + THUMBNAIL_GAP;
-    let controls_left = rect.right() - ROW_CONTROL_GAP - EFFECT_BLEND_WIDTH;
+    let controls_left = remove.left() - ROW_CONTROL_GAP - EFFECT_BLEND_WIDTH;
     let show_blend = controls_left - ROW_CONTROL_GAP - name_left >= MIN_NAME_WIDTH;
-    let name_right = if show_blend { controls_left - ROW_CONTROL_GAP } else { rect.right() - ROW_RIGHT_PADDING };
+    let name_right = if show_blend { controls_left - ROW_CONTROL_GAP } else { remove.left() - ROW_RIGHT_PADDING };
     let name_color = if visible { tokens.text } else { tokens.text_dim };
     let renaming = app.ui.rename.as_ref().is_some_and(|(id, _)| *id == effect_id.0);
     if renaming {
         let half_height = EFFECT_NAME_EDIT_HEIGHT * 0.5;
         let name_rect = Rect::from_min_max(pos2(name_left, rect.center().y - half_height), pos2(name_right, rect.center().y + half_height));
-        effect_rename_editor(app, ui, name_rect, effect);
+        effect_rename_editor(app, ui, name_rect);
     } else {
         let name_width = (name_right - name_left).max(MIN_NAME_WIDTH);
-        if text_is_cut(&painter, &effect.name, EFFECT_NAME_FONT_SIZE, name_width) {
+        let galley = elided(&painter, effect.name.clone(), EFFECT_NAME_FONT_SIZE, name_color, name_width);
+        if galley.elided {
             row.clone().on_hover_text(&effect.name);
         }
-        let galley = elided(&painter, effect.name.clone(), EFFECT_NAME_FONT_SIZE, name_color, name_width);
         painter.galley(pos2(name_left, rect.center().y - galley.size().y * 0.5), galley, tokens.text);
     }
     if show_blend {
@@ -1107,13 +1038,16 @@ fn effect_row(
 
     if eye_response.clicked() {
         app.run("effect.set", json!({"effect": effect_id.0, "visible": !visible}));
+    } else if remove_response.clicked() {
+        app.run("effect.remove", json!({"effect": effect_id.0}));
+        return;
     } else if row.double_clicked() && !renaming {
         app.ui.rename = Some((effect_id.0, effect.name.clone()));
     } else if row.clicked() {
         app.run("layer.select", json!({"layer": layer.id.0, "target": effect_id.0}));
     }
 
-    // Drag to reorder within the stack: a drop lands above this row, or below it from its lower half
+    // The half of the target row under the pointer determines the insertion side
     if row.drag_started() {
         row.dnd_set_drag_payload(EffectDrag(effect_id.0));
     }
@@ -1159,10 +1093,27 @@ fn effect_row(
                 button = button.shortcut_text(shortcut);
             }
             if ui.add_enabled(enabled, button).clicked() {
-                // Selected first: a paste lands above it, a duplicate takes the selection
+                // Select the row so it anchors a paste and its duplicate takes focus
                 app.run("layer.select", json!({"layer": layer.id.0, "target": effect_id.0}));
                 app.run(command, json!({"effect": effect_id.0}));
                 ui.close();
+            }
+        }
+
+        // Rows list the stack top first and index 0 is its bottom, so up is one index higher
+        ui.separator();
+        if let Some(index) = position(effect_id.0) {
+            let top = stack.len() - 1;
+            for (label, to, enabled) in [
+                (tr("Move up"), index + 1, index < top),
+                (tr("Move down"), index.saturating_sub(1), index > 0),
+                (tr("Move to top"), top, index < top),
+                (tr("Move to bottom"), 0, index > 0),
+            ] {
+                if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                    app.run("effect.move", json!({"effect": effect_id.0, "index": to}));
+                    ui.close();
+                }
             }
         }
 
@@ -1194,8 +1145,8 @@ fn effect_row(
     });
 }
 
-/// The name editor of `effect` in `rect`: Enter or a click elsewhere renames, Escape cancels.
-fn effect_rename_editor(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, effect: &Effect) {
+/// The effect name editor: Enter or a click elsewhere renames, Escape cancels.
+fn effect_rename_editor(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect) {
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
     let Some((_, name_buffer)) = app.ui.rename.as_mut() else { return };
 
@@ -1206,14 +1157,19 @@ fn effect_rename_editor(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, effe
     if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
         app.ui.rename = None;
     } else if response.lost_focus() {
-        let name = name_buffer.trim().to_string();
-        app.ui.rename = None;
-        if !name.is_empty() && name != effect.name {
-            app.run("effect.set", json!({"effect": effect.id.0, "name": name}));
-        }
+        finish_effect_rename(app);
     } else if !response.has_focus() {
         // Only until the field has focus (see the layer rename editor)
         response.request_focus();
+    }
+}
+
+fn finish_effect_rename(app: &mut TextureCraftApp) {
+    let Some((id, name)) = app.ui.rename.take() else { return };
+
+    let name = name.trim();
+    if !name.is_empty() && app.session.doc.project.effect(LayerId(id)).is_some_and(|(_, effect)| name != effect.name) {
+        app.run("effect.set", json!({"effect": id, "name": name}));
     }
 }
 
@@ -1373,7 +1329,7 @@ fn layer_context_menu(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, con
     let layer_id = layer.id.0;
     let keymap = app.ui.keymap.clone();
 
-    // The row menu can act on several selected layers. A thumbnail identifies one layer.
+    // A thumbnail menu always acts on its own layer
     let several = if content_thumbnail { None } else { selection_with(app, layer.id) };
     let run = |app: &mut TextureCraftApp, ui: &mut Ui, label: &str, id: &str, params: Value, enabled: bool| {
         let mut button = egui::Button::new(label);
@@ -1396,6 +1352,7 @@ fn layer_context_menu(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, con
     run(app, ui, tr("Add white mask"), "mask.add.white", json!({"layer": layer_id}), layer.mask.is_none());
     run(app, ui, tr("Add black mask"), "mask.add.black", json!({"layer": layer_id}), layer.mask.is_none());
     run(app, ui, tr("Add mask with color selection"), "mask.add.colorSelection", json!({"layer": layer_id}), true);
+    run(app, ui, tr("Add mask with height combination"), "mask.add.heightCombination", json!({"layer": layer_id}), true);
     if !content_thumbnail {
         ui.separator();
         mask_management_menu(app, ui, layer, false);
@@ -1405,7 +1362,8 @@ fn layer_context_menu(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, con
     ui.separator();
     solo_menu(app, ui, layer.id);
     ui.separator();
-    run(app, ui, tr("Flatten layer"), "layer.flatten", json!({"layer": layer_id}), !layer.is_group());
+    let flatten = if layer.is_group() { tr("Flatten folder") } else { tr("Flatten layer") };
+    run(app, ui, flatten, "layer.flatten", json!({"layer": layer_id}), true);
     #[cfg(not(target_arch = "wasm32"))]
     if ui.button(tr("Create smart material")).clicked() {
         let file = crate::library_dir().join(format!("{}.tcmat", texturecraft_engine::formats::sanitize_resource_name(&layer.name)));
@@ -1466,7 +1424,7 @@ fn layer_context_menu(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, con
 
 /// Mask management is available from the row and directly from the mask thumbnail.
 fn mask_management_menu(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, mask_thumbnail: bool) {
-    // An instance inherits its source mask until it has its own.
+    // An instance inherits its source mask until it has its own
     let project = &app.session.doc.project;
     let mask = project.layers.get(&project.mask_owner(layer.id)).and_then(|owner| owner.mask.as_ref());
     let (has_mask, mask_on) = (mask.is_some(), mask.is_some_and(|mask| mask.enabled));
@@ -1509,170 +1467,8 @@ fn mask_management_menu(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, m
 // ---------------------------------------------------------------------------------------------
 // Texture set settings
 
-/// Size of a channel's remove button, and of the room Base color keeps for one
-const CHANNEL_REMOVE_SIZE: f32 = 18.0;
-
-/// The sizes a texture set and each of its UV tiles can take
-const TEXTURE_SET_RESOLUTIONS: [u32; 6] = [256, 512, 1024, 2048, 4096, 8192];
-
-/// Air between the General properties grid's columns and rows
-const GENERAL_GRID_SPACING: egui::Vec2 = vec2(8.0, 6.0);
-
-/// Air above the Channels and Mesh maps captions
-const SECTION_GAP: f32 = 8.0;
-
-/// Air between the channel list and the height and normal settings
-const CHANNEL_SETTINGS_GAP: f32 = 6.0;
-
-/// Range of the Height to normal strength slider
-const HEIGHT_STRENGTH_RANGE: std::ops::RangeInclusive<f32> = 0.0..=10.0;
-
-/// A mesh map row's colour square, its corner radius, the size of its file name and of its menu's dots
-const MESH_MAP_SWATCH_SIZE: f32 = 26.0;
-const MESH_MAP_SWATCH_RADIUS: f32 = 2.0;
-const MESH_MAP_FILE_TEXT_SIZE: f32 = 10.5;
-const MESH_MAP_MENU_ICON_SIZE: f32 = 13.0;
-
 pub(crate) fn texture_set_settings(app: &mut TextureCraftApp, ui: &mut Ui) {
-    let tokens = Tokens::get(ui.ctx());
-    let set_index = app.session.ts();
-    let Some(set) = app.session.doc.project.texture_sets.get(set_index).cloned() else { return };
-    egui::ScrollArea::vertical().id_salt("tss").show(ui, |ui| {
-        ui.label(caption(tr("General properties")));
-        egui::Grid::new("tss_grid").num_columns(2).spacing(GENERAL_GRID_SPACING).show(ui, |ui| {
-            ui.label(tr("Name"));
-            ui.label(RichText::new(&set.name).color(tokens.text_strong));
-            ui.end_row();
-
-            ui.label(tr("Size"));
-            egui::ComboBox::from_id_salt("ts_size").selected_text(format!("{}", set.resolution)).show_ui(ui, |ui| {
-                for resolution in TEXTURE_SET_RESOLUTIONS {
-                    if ui.selectable_label(resolution == set.resolution, format!("{resolution}")).clicked() {
-                        app.start_resize(set_index, resolution);
-                    }
-                }
-            });
-            ui.end_row();
-
-            ui.label(tr("UV tiles (UDIM)"));
-            let mut tiled = !set.uv_tiles.is_empty();
-            if ui.checkbox(&mut tiled, "").changed() {
-                app.run("textureSet.uvTiles", json!({"ts": set_index, "enabled": tiled}));
-            }
-            ui.end_row();
-
-            // Each tile's own size
-            for &udim in &set.uv_tiles {
-                let tile_resolution = set.tile_resolution(udim);
-                ui.label(RichText::new(format!("   {udim}")).color(tokens.text_dim));
-                egui::ComboBox::from_id_salt(("ts_tile", udim)).selected_text(format!("{tile_resolution}")).show_ui(ui, |ui| {
-                    for resolution in TEXTURE_SET_RESOLUTIONS {
-                        if ui.selectable_label(resolution == tile_resolution, format!("{resolution}")).clicked() {
-                            app.run("textureSet.tile.resolution", json!({"ts": set_index, "tile": udim, "resolution": resolution}));
-                        }
-                    }
-                });
-                ui.end_row();
-            }
-
-            ui.label(tr("Shader instance"));
-            ui.label(tr("Main shader"));
-            ui.end_row();
-        });
-
-        ui.add_space(SECTION_GAP);
-        ui.horizontal(|ui| {
-            ui.label(caption(tr("Channels")));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.menu_button(tr("Add channel"), |ui| {
-                    for channel in Channel::ALL {
-                        if !set.has_channel(channel) && ui.button(tr(channel.label())).clicked() {
-                            app.run("textureSet.channel.add", json!({"ts": set_index, "channel": channel.id()}));
-                            ui.close();
-                        }
-                    }
-                });
-            });
-        });
-
-        for (channel, format) in &set.channels {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(tr(channel.label())).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // Base color can't be removed: its × room stays, so every format ends on one column
-                    if *channel == Channel::BaseColor {
-                        ui.allocate_exact_size(vec2(CHANNEL_REMOVE_SIZE, CHANNEL_REMOVE_SIZE), Sense::hover());
-                    } else if icon_button(ui, ic::X, tr("Remove channel"), false, CHANNEL_REMOVE_SIZE).clicked() {
-                        app.run("textureSet.channel.remove", json!({"ts": set_index, "channel": channel.id()}));
-                    }
-                    ui.label(RichText::new(format.label()).color(tokens.text_dim));
-                });
-            });
-        }
-
-        ui.add_space(CHANNEL_SETTINGS_GAP);
-        let mut height_strength = set.height_strength;
-        if let Some(merge) = slider_edit(ui, tr("Height to normal strength"), &mut height_strength, HEIGHT_STRENGTH_RANGE, 2) {
-            app.run("textureSet.settings", json!({"ts": set_index, "heightStrength": height_strength, "merge": merge}));
-        }
-
-        let directx = app.session.doc.project.normal_format == texturecraft_engine::core::NormalFormat::DirectX;
-        combo(ui, tr("Normal map format"), if directx { "DirectX" } else { "OpenGL" }, |ui| {
-            for (id, label, on) in [("openGl", "OpenGL", !directx), ("directX", "DirectX", directx)] {
-                if ui.selectable_label(on, label).clicked() && !on {
-                    app.run("textureSet.settings", json!({"ts": set_index, "normalFormat": id}));
-                }
-            }
-        })
-        .on_hover_text(tr(
-            "For the whole project: how normal map images set as mesh maps are read (set them again after a change), and the default for export",
-        ));
-
-        ui.add_space(SECTION_GAP);
-        ui.horizontal(|ui| {
-            ui.label(caption(tr("Mesh maps")));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(tr("Bake Mesh Maps")).clicked() {
-                    app.ui.mode = crate::state::Mode::Baking;
-                }
-            });
-        });
-        for map in BakedMap::ALL {
-            let present = app.session.doc.baked.get(&set_index).is_some_and(|baked| baked.maps.contains_key(&map));
-            let row = ui.horizontal(|ui| {
-                let (swatch, _) = ui.allocate_exact_size(vec2(MESH_MAP_SWATCH_SIZE, MESH_MAP_SWATCH_SIZE), Sense::hover());
-                ui.painter().rect_filled(swatch, MESH_MAP_SWATCH_RADIUS, if present { mesh_map_color(map) } else { tokens.button });
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(tr(crate::i18n::baked_map_label(map))).strong());
-                    ui.label(
-                        RichText::new(if present { format!("{}_{}", set.name, map.id()) } else { tr("Missing (bake to create)").into() })
-                            .size(MESH_MAP_FILE_TEXT_SIZE)
-                            .color(tokens.text_dim),
-                    );
-                });
-
-                // An image resource instead of a bake, or no map
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.menu_button(RichText::new(ic::DOTS_THREE).size(MESH_MAP_MENU_ICON_SIZE), |ui| {
-                        if let Some(name) = image_menu(app, ui) {
-                            app.run("textureSet.meshMap.set", json!({"ts": set_index, "map": map.id(), "image": name}));
-                        }
-                        ui.separator();
-                        if ui.add_enabled(present, egui::Button::new(tr("Clear"))).clicked() {
-                            app.run("textureSet.meshMap.clear", json!({"ts": set_index, "map": map.id()}));
-                            ui.close();
-                        }
-                    });
-                });
-            });
-
-            // A shelf image dropped on the row becomes this mesh map
-            let response = row.response.interact(Sense::hover()).on_hover_text(tr("Drop an image from the Assets panel here to use it as this mesh map"));
-            if let Some(name) = image_drop(ui, &response) {
-                app.run("textureSet.meshMap.set", json!({"ts": set_index, "map": map.id(), "image": name}));
-            }
-        }
-    });
+    crate::texture_set_settings::show(app, ui);
 }
 
 /// Menu listing the decoded image resources with a name filter and thumbnails, then Import...: the
@@ -1820,7 +1616,7 @@ pub(crate) fn image_drop(ui: &Ui, resp: &egui::Response) -> Option<String> {
         return None;
     }
 
-    ui.painter().rect_stroke(resp.rect.shrink(1.0), 3.0, Stroke::new(2.0, Tokens::get(ui.ctx()).accent), egui::StrokeKind::Inside);
+    crate::shelf_drag_ghost::outline_target(ui, resp.rect);
     match dnd_release::<ShelfDrag>(resp).map(|d| d.asset.clone()) {
         Some(Asset::Texture(name)) => Some(name),
         _ => None,
@@ -1882,9 +1678,10 @@ pub(crate) fn properties(app: &mut TextureCraftApp, ui: &mut Ui) {
     // A floating scroll bar would cover the right-aligned slider values and section reset icons
     ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
     let scope = SectionScope::Docked;
-    if let Some(tabs) = properties_fill_tabs(app) {
+    if let Some(tabs) = properties_tabs(app) {
         crate::property_sheet::section_tabs(ui, scope, 0, &tabs);
     }
+    pinned_brush_preview(app, ui);
 
     let selection = properties_selection(app);
     crate::property_sheet::in_scope(ui, scope, |ui| {
@@ -1923,20 +1720,42 @@ pub(crate) fn properties_scrolled(app: &mut TextureCraftApp, ui: &mut Ui, area: 
     output.state.clamped_offset().y
 }
 
-/// The tabs over the panel when it shows a fill layer's or a mask fill effect's sections, which they jump between
-pub(crate) fn properties_fill_tabs(app: &TextureCraftApp) -> Option<[(&'static str, &'static str); 3]> {
-    if app.session.tool.tool == Tool::PolygonFill && app.session.tool_usable(Tool::PolygonFill) {
+/// The tabs over the panel when it shows a fill layer's, a mask fill effect's or a paint tool's sections, which they jump between
+pub(crate) fn properties_tabs(app: &TextureCraftApp) -> Option<Vec<(&'static str, &'static str)>> {
+    Some(match tabbed_page(app)? {
+        TabbedPage::Fill { mask } => crate::fill_panel::fill_tabs(mask).to_vec(),
+        TabbedPage::Tool => tool_sections(app).into_iter().map(|section| (section.icon(), section.title())).collect(),
+    })
+}
+
+/// The page under the panel's jump tabs, if it shows one
+fn tabbed_page(app: &TextureCraftApp) -> Option<TabbedPage> {
+    if !app.session.project_open || app.session.tool.tool == Tool::PolygonFill && app.session.tool_usable(Tool::PolygonFill) {
         return None;
     }
 
     let project = &app.session.doc.project;
-    match app.session.target {
-        StackTarget::Content => {
-            let layer = app.session.selected_layer().and_then(|id| project.layers.get(&id))?;
-            matches!(&layer.kind, LayerKind::Fill(fill) if fill.projection.placed().is_none()).then(|| crate::fill_panel::fill_tabs(false))
+    let layer = app.session.selected_layer().and_then(|id| project.layers.get(&id));
+    let tool_shown = match (layer, app.session.target) {
+        (Some(layer), StackTarget::Content) if matches!(layer.kind, LayerKind::Fill(_)) => {
+            return matches!(&layer.kind, LayerKind::Fill(fill) if fill.projection.placed().is_none()).then_some(TabbedPage::Fill { mask: false });
         }
-        StackTarget::Effect(effect) => mask_fill_of(project, effect).map(|_| crate::fill_panel::fill_tabs(true)),
-        _ => None,
+        (Some(_), StackTarget::Effect(effect)) => match project.effect(effect).map(|(_, effect)| &effect.kind) {
+            Some(EffectKind::Paint | EffectKind::Path(_)) => true,
+            _ => return mask_fill_of(project, effect).map(|_| TabbedPage::Fill { mask: true }),
+        },
+        (Some(layer), StackTarget::Content) => !layer.is_group() && layer.instance_source().is_none(),
+        _ => true,
+    };
+
+    // Everything else shows the tool's sections where the tool can paint
+    (tool_shown && app.session.tool_usable(app.session.tool.tool)).then_some(TabbedPage::Tool)
+}
+
+/// The brush preview under the tool's jump tabs: it stays in view while the sections scroll under it
+pub(crate) fn pinned_brush_preview(app: &TextureCraftApp, ui: &mut Ui) {
+    if tabbed_page(app) == Some(TabbedPage::Tool) {
+        legacy_body(ui, |ui| brush_preview(app, ui));
     }
 }
 
@@ -1978,10 +1797,6 @@ pub(crate) fn properties_contents(app: &mut TextureCraftApp, ui: &mut Ui) {
         (Some(layer), StackTarget::Effect(effect)) => {
             let snapshot = layer.clone();
             effect_properties(app, ui, &snapshot, effect);
-            let painted = app.session.doc.project.effect(effect).is_some_and(|(_, effect)| matches!(effect.kind, EffectKind::Paint | EffectKind::Path(_)));
-            if painted && grayscale_tab_open(app) {
-                crate::mask_paint_panel::grayscale_sheet(app, ui);
-            }
         }
         (Some(layer), StackTarget::Content) if matches!(layer.kind, LayerKind::Fill(_)) => {
             let snapshot = layer.clone();
@@ -1994,33 +1809,25 @@ pub(crate) fn properties_contents(app: &mut TextureCraftApp, ui: &mut Ui) {
         }
         (Some(layer), StackTarget::Mask) => {
             let layer_id = layer.id;
-            legacy_body(ui, |ui| {
-                // Saved height masks can still be turned off here
-                let height_shown = app.session.doc.project.content_layer(layer_id).is_some_and(|content| content.height_mask.enabled);
-                if height_shown {
+
+            // Saved height masks can still be turned off here
+            if app.session.doc.project.content_layer(layer_id).is_some_and(|content| content.height_mask.enabled) {
+                legacy_body(ui, |ui| {
                     height_mask_section(app, ui, layer_id);
-                }
-                if tool_usable {
-                    if height_shown {
+                    if tool_usable {
                         ui.separator();
                     }
-                    tool_properties(app, ui);
-                }
-            });
-            if tool_usable && grayscale_tab_open(app) {
-                crate::mask_paint_panel::grayscale_sheet(app, ui);
+                });
+            }
+            if tool_usable {
+                tool_properties(app, ui);
             }
         }
         (None, _) if !tool_usable => legacy_body(ui, |ui| {
             ui.label(RichText::new(tr("Select a layer to paint on")).color(tokens.text_dim));
         }),
-        _ => legacy_body(ui, |ui| tool_properties(app, ui)),
+        _ => tool_properties(app, ui),
     }
-}
-
-/// Whether the tool panel's third tab is open while a mask is painted: its Grayscale tab, drawn under the tool's rows
-fn grayscale_tab_open(app: &TextureCraftApp) -> bool {
-    app.ui.props_tab == PropsTab::Material && !targets_content(app)
 }
 
 /// Mask with height: the layer's height shapes its mask transitions.
@@ -2053,97 +1860,69 @@ fn height_mask_section(app: &mut TextureCraftApp, ui: &mut Ui, layer: LayerId) {
 const BRUSH_PREVIEW_HEIGHT: f32 = 88.0;
 const BRUSH_PREVIEW_CORNER_RADIUS: f32 = 2.0;
 
-/// The preview stroke: its segments, its margin from the preview's left (each side of its half), its wave's phase span in radians and its swing
-const PREVIEW_STROKE_STEPS: usize = 40;
-const PREVIEW_STROKE_MARGIN: f32 = 14.0;
-const PREVIEW_STROKE_WAVE: f32 = 9.0;
-const PREVIEW_STROKE_SWING: f32 = 18.0;
-
-/// The preview stroke's width: [`PREVIEW_STROKE_WIDTH_SCALE`] points for each [`PREVIEW_SIZE_UNIT`] of brush size, kept inside [`PREVIEW_STROKE_WIDTH`]
-const PREVIEW_SIZE_UNIT: f32 = 0.25;
-const PREVIEW_STROKE_WIDTH_SCALE: f32 = 60.0;
-const PREVIEW_STROKE_WIDTH: std::ops::RangeInclusive<f32> = 2.0..=30.0;
-
-/// Faintest the preview stroke draws, so a low flow or opacity still shows
-const PREVIEW_STROKE_MIN_ALPHA: u8 = 30;
-
-/// Radius of the preview's material sphere, and the colour it shows when the tool has no base colour
+/// Radius of the preview's material sphere, and the material it shows for channels the tool doesn't paint
 const PREVIEW_SPHERE_RADIUS: f32 = 36.0;
 const PREVIEW_FALLBACK_BASE_COLOR: [f32; 3] = [0.8; 3];
 
-/// Gap between the brush preview and the tab buttons
+/// Samples an image-backed mask's gray is read at across the preview stroke
+const STROKE_GRAY_SAMPLES: u32 = 64;
+
+/// Gap under the brush preview
 const BRUSH_PREVIEW_GAP: f32 = 4.0;
 
-fn tool_properties(app: &mut TextureCraftApp, ui: &mut Ui) {
+/// The brush's stroke in its target's tint, with a material sphere for content targets
+fn brush_preview(app: &TextureCraftApp, ui: &mut Ui) {
     let tokens = Tokens::get(ui.ctx());
     let content = targets_content(app);
-
-    // Brush preview: a stroke and a sphere with the tool's material
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), BRUSH_PREVIEW_HEIGHT), Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), BRUSH_PREVIEW_HEIGHT), Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, tr("Brush preview")));
     let painter = ui.painter();
     painter.rect_filled(rect, BRUSH_PREVIEW_CORNER_RADIUS, tokens.viewport);
     let half_width = rect.width() * 0.5;
-    let brush = &app.session.tool.brush;
-    let mut points = Vec::new();
-    for step in 0..=PREVIEW_STROKE_STEPS {
-        let fraction = step as f32 / PREVIEW_STROKE_STEPS as f32;
-        let x = rect.left() + PREVIEW_STROKE_MARGIN + fraction * (half_width - 2.0 * PREVIEW_STROKE_MARGIN);
-        points.push(pos2(x, rect.center().y + (fraction * PREVIEW_STROKE_WAVE).sin() * PREVIEW_STROKE_SWING));
+    let stroke_rect = Rect::from_min_size(rect.min, vec2(half_width, rect.height()));
+    let tool = &app.session.tool;
+    let brush = &tool.brush;
+    let image = brush.alpha_image.as_ref().and_then(|name| app.session.images.get(name));
+
+    let channel_value = |channel| if tool.enabled.contains(&channel) { tool.values.get(&channel).copied() } else { None };
+    let base_color = content.then(|| channel_value(Channel::BaseColor).unwrap_or(PREVIEW_FALLBACK_BASE_COLOR));
+
+    if app.session.quick_mask.editing {
+        // The quick mask stores coverage independently of the tool's material and mask gray
+        BrushStrokePreview::paint(ui.ctx(), painter, stroke_rect, brush, image, |_| [u8::MAX; 3]);
+    } else if let Some(base_color) = base_color {
+        let srgb = base_color.map(|linear| (linear_to_srgb(linear) * 255.0 + 0.5) as u8);
+        BrushStrokePreview::paint(ui.ctx(), painter, stroke_rect, brush, image, |_| srgb);
+    } else {
+        // A mask paints gray: an image-backed one is read across the stroke
+        let gray = app.session.mask_gray();
+        let mask_tint = |across: f32| {
+            let gray = (gray.at((across * STROKE_GRAY_SAMPLES as f32) as u32, 0, (STROKE_GRAY_SAMPLES, 1)) * 255.0).round() as u8;
+            [gray; 3]
+        };
+        BrushStrokePreview::paint(ui.ctx(), painter, stroke_rect, brush, image, mask_tint);
     }
 
-    let stroke_width = (brush.size / PREVIEW_SIZE_UNIT * PREVIEW_STROKE_WIDTH_SCALE).clamp(*PREVIEW_STROKE_WIDTH.start(), *PREVIEW_STROKE_WIDTH.end());
-    let alpha = (brush.flow * brush.opacity * 255.0) as u8;
-
-    let preview_stroke = |gray: f32| {
-        let gray = (gray.clamp(0.0, 1.0) * 255.0).round() as u8;
-        Stroke::new(stroke_width, Color32::from_rgba_unmultiplied(gray, gray, gray, alpha.max(PREVIEW_STROKE_MIN_ALPHA)))
-    };
-
-    // Sample image-backed masks along the preview stroke
-    let gray = if content { texturecraft_engine::compose::MaskGray::Value(1.0) } else { app.session.mask_gray() };
-    match gray {
-        texturecraft_engine::compose::MaskGray::Value(value) => {
-            painter.add(egui::Shape::line(points, preview_stroke(value)));
-        }
-        texturecraft_engine::compose::MaskGray::Image { .. } => {
-            let size = PREVIEW_STROKE_STEPS as u32;
-            for (index, segment) in points.windows(2).enumerate() {
-                let value = gray.at(index as u32, size / 2, (size, size));
-                painter.line_segment([segment[0], segment[1]], preview_stroke(value));
-            }
-        }
-    }
-
-    if content {
-        let base_color = app.session.tool.values.get(&Channel::BaseColor).copied().unwrap_or(PREVIEW_FALLBACK_BASE_COLOR);
-
+    if let Some(base_color) = base_color {
         // The sphere sits in the middle of the preview's right half
-        crate::thumbs::paint_sphere(painter, pos2(rect.left() + half_width * 1.5, rect.center().y), PREVIEW_SPHERE_RADIUS, base_color);
+        let metallic = channel_value(Channel::Metallic).map_or(crate::thumbs::SPHERE_DEFAULT_METALLIC, |metallic| metallic[0]);
+        let roughness = channel_value(Channel::Roughness).map_or(crate::thumbs::SPHERE_DEFAULT_ROUGHNESS, |roughness| roughness[0]);
+        let center = pos2(rect.left() + half_width * 1.5, rect.center().y);
+        crate::thumbs::paint_material_sphere(painter, center, PREVIEW_SPHERE_RADIUS, base_color, metallic, roughness);
     }
+
     ui.add_space(BRUSH_PREVIEW_GAP);
+}
 
-    ui.horizontal(|ui| {
-        let button_size = ui.spacing().interact_size.y;
-
-        // Painting a mask, the material tab becomes the Grayscale tab
-        let material = if content { (ic::SPHERE, tr("Material")) } else { (ic::SQUARE_HALF, tr("Grayscale")) };
-        for (tab, icon, tip) in
-            [(PropsTab::Brush, ic::PAINT_BRUSH, tr("Brush")), (PropsTab::Alpha, ic::CIRCLE_HALF, tr("Alpha")), (PropsTab::Material, material.0, material.1)]
-        {
-            if icon_button(ui, icon, tip, app.ui.props_tab == tab, button_size).clicked() {
-                app.ui.props_tab = tab;
-            }
-        }
-    });
-    ui.separator();
-
+/// What only this tool has, above the sections every brush tool shares
+fn tool_header(app: &mut TextureCraftApp, ui: &mut Ui) {
+    let tokens = Tokens::get(ui.ctx());
     if app.session.quick_mask.editing {
         ui.label(RichText::new(tr("Editing the quick mask: strokes paint where painting is allowed. Press U to finish.")).color(tokens.text_dim));
         ui.separator();
     }
 
     let tool_section: Option<fn(&mut TextureCraftApp, &mut Ui)> = match app.session.tool.tool {
-        Tool::Projection => Some(stencil_section),
         Tool::Clone => Some(clone_section),
         Tool::Smudge => Some(smudge_section),
         Tool::Path => Some(path_section),
@@ -2154,75 +1933,32 @@ fn tool_properties(app: &mut TextureCraftApp, ui: &mut Ui) {
         section(app, ui);
         ui.separator();
     }
-
-    match app.ui.props_tab {
-        PropsTab::Brush => brush_section(app, ui),
-        PropsTab::Alpha => alpha_section(app, ui),
-        PropsTab::Material if content => material_section(app, ui),
-        // A mask's Grayscale tab is a property sheet, drawn by the caller past this panel's margins
-        PropsTab::Material => {}
-    }
 }
 
-/// How far the Position sliders move the stencil's center from the middle of the view (NDC; -1..1 is the view)
-const STENCIL_POSITION_RANGE: f32 = 2.0;
-
-fn stencil_section(app: &mut TextureCraftApp, ui: &mut Ui) {
-    let tk = Tokens::get(ui.ctx());
-    ui.label(caption(tr("Stencil")));
-    let names: Vec<String> = app.session.doc.resources.keys().cloned().collect();
-    let current = app.session.tool.stencil.as_ref().map(|s| s.image.clone()).unwrap_or_else(|| tr("None").into());
-    let row = ui.horizontal(|ui| {
-        egui::ComboBox::from_id_salt("stencil_img").width(170.0).selected_text(current.clone()).show_ui(ui, |ui| {
-            if ui.selectable_label(app.session.tool.stencil.is_none(), tr("None")).clicked() {
-                app.run("tool.stencil", json!({"clear": true}));
+/// The tool's sections, one page under the panel's jump tabs
+fn tool_properties(app: &mut TextureCraftApp, ui: &mut Ui) {
+    legacy_body(ui, |ui| tool_header(app, ui));
+    PropertySheet::show(ui, "tool_sheet", |sheet| {
+        for section in tool_sections(app) {
+            // The Stencil caption carries its own reset
+            let menu = if section == PaintSection::Stencil { None } else { sheet.section(section.title(), section == PaintSection::Brush) };
+            match section {
+                PaintSection::Brush => crate::brush_sheet::brush_section(app, sheet, menu),
+                PaintSection::Alpha => crate::alpha_sheet::alpha_section(app, sheet),
+                PaintSection::Stencil => crate::stencil_sheet::stencil_section(app, sheet),
+                PaintSection::Material => crate::material_sheet::material_section(app, sheet),
+                PaintSection::Grayscale => crate::mask_paint_panel::grayscale_section(app, sheet),
             }
-            for n in &names {
-                if ui.selectable_label(*n == current, n).clicked() {
-                    app.run("tool.stencil", json!({"image": n}));
-                }
-            }
-        });
-        import_button(app, ui);
-    });
-
-    // An image from the Assets panel dropped on the row becomes the stencil
-    let row_response = row.response.interact(Sense::hover()).on_hover_text(tr("Drop an image from the Assets panel here to use it as the stencil"));
-    if let Some(name) = image_drop(ui, &row_response) {
-        app.run("tool.stencil", json!({"image": name}));
-    }
-    if names.is_empty() {
-        ui.label(RichText::new(tr("Import an image (File > Import resources) to project it onto the mesh.")).color(tk.text_dim));
-        return;
-    }
-
-    if let Some(st) = app.session.tool.stencil.as_mut() {
-        slider(ui, tr("Scale"), &mut st.scale, 0.05..=4.0, 2);
-        slider(ui, tr("Rotation"), &mut st.rotation, 0.0..=360.0, 0);
-        slider(ui, tr("Position X"), &mut st.center[0], -STENCIL_POSITION_RANGE..=STENCIL_POSITION_RANGE, 2);
-        slider(ui, tr("Position Y"), &mut st.center[1], -STENCIL_POSITION_RANGE..=STENCIL_POSITION_RANGE, 2);
-        if ui.button(tr("Reset stencil")).on_hover_text(tr("Put the stencil back in the middle of the view at its starting size and rotation")).clicked() {
-            st.reset_placement();
         }
-        slider(ui, tr("Overlay opacity"), &mut st.opacity, 0.0..=1.0, 2);
-        ui.checkbox(&mut st.tile, tr("Tile"));
-        ui.label(
-            RichText::new(tr("S + left-drag rotates (with Shift in 15° steps), S + right-drag scales, S + middle-drag moves; or use Position X / Y."))
-                .size(10.5)
-                .color(tk.text_dim),
-        );
-    }
+    });
 }
 
-fn import_button(app: &mut TextureCraftApp, ui: &mut Ui) {
-    if ui.small_button(tr("Import...")).clicked() {
-        let ctx = ui.ctx().clone();
-        crate::menus::invoke(app, &ctx, "resource.import");
-    }
+/// The sections of [`tool_properties`]: Stencil for the brush tools it shapes, except while they paint the quick mask
+fn tool_sections(app: &TextureCraftApp) -> Vec<PaintSection> {
+    PaintSection::page(crate::viewport::stencil_applies(app), targets_content(app))
 }
 
 fn clone_section(app: &mut TextureCraftApp, ui: &mut Ui) {
-    let tk = Tokens::get(ui.ctx());
     ui.label(caption(tr("Clone")));
     ui.horizontal(|ui| {
         ui.label(tr("Copy from"));
@@ -2235,6 +1971,7 @@ fn clone_section(app: &mut TextureCraftApp, ui: &mut Ui) {
             }
         }
     });
+
     let mut aligned = app.session.tool.clone_aligned;
     if ui
         .checkbox(&mut aligned, tr("Aligned"))
@@ -2243,39 +1980,47 @@ fn clone_section(app: &mut TextureCraftApp, ui: &mut Ui) {
     {
         app.run("tool.brush", json!({"cloneAligned": aligned}));
     }
-    let Some(src) = app.session.tool.clone_source else {
-        ui.label(RichText::new(tr("Hold V and click the mesh to set the source, then paint elsewhere to copy it.")).color(tk.text_dim));
+
+    let Some(source) = app.session.tool.clone_source else {
+        ui.label(tr("Source: none")).on_hover_text(tr("Hold V and click the mesh to set the source, then paint elsewhere to copy it."));
         return;
     };
 
-    ui.horizontal(|ui| {
-        ui.label(trf("Source  U {u}  V {v}", &[("u", &format!("{:.3}", src.uv[0])), ("v", &format!("{:.3}", src.uv[1]))]));
-        if ui.small_button(tr("Clear")).clicked() {
-            app.run("tool.cloneSource", json!({"clear": true}));
-        }
-    });
     let hint = if !app.session.tool.clone_aligned {
         tr("Not aligned: every stroke starts at the source. V + click sets a new source.")
-    } else if src.offset.is_some() {
+    } else if source.offset.is_some() {
         tr("Aligned: the offset set by the first stroke is kept. V + click sets a new source.")
     } else {
         tr("The first stroke sets the offset from the source.")
     };
-    ui.label(RichText::new(hint).size(10.5).color(tk.text_dim));
+    ui.horizontal(|ui| {
+        ui.label(trf("Source  U {u}  V {v}", &[("u", &format!("{:.3}", source.uv[0])), ("v", &format!("{:.3}", source.uv[1]))])).on_hover_text(hint);
+        if ui.small_button(tr("Clear")).clicked() {
+            app.run("tool.cloneSource", json!({"clear": true}));
+        }
+    });
 }
 
+/// Space between the smudge strength and the channels it drags
+const SMUDGE_CHANNELS_GAP: f32 = 4.0;
+
+/// Full value of the smudge strength slider, the 0..100 scale `tool.brush` takes
+const SMUDGE_STRENGTH_PERCENT: f32 = 100.0;
+
 fn smudge_section(app: &mut TextureCraftApp, ui: &mut Ui) {
-    let tk = Tokens::get(ui.ctx());
     ui.label(caption(tr("Smudge")));
-    let mut v = app.session.tool.smudge_strength * 100.0;
-    if slider(ui, tr("Strength"), &mut v, 0.0..=100.0, 0).changed() {
-        app.session.tool.smudge_strength = (v / 100.0).clamp(0.0, 1.0);
+
+    let mut strength_percent = app.session.tool.smudge_strength * SMUDGE_STRENGTH_PERCENT;
+    let strength = slider(ui, tr("Strength"), &mut strength_percent, 0.0..=SMUDGE_STRENGTH_PERCENT, 0);
+    if strength.on_hover_text(tr("Drags the layer stack's values along the stroke into the selected layer.")).changed() {
+        app.run("tool.brush", json!({"smudgeStrength": strength_percent}));
     }
-    ui.label(RichText::new(tr("Drags the layer stack's values along the stroke into the selected layer.")).size(10.5).color(tk.text_dim));
-    ui.add_space(4.0);
-    ui.label(tr("Channels dragged"));
+
+    ui.add_space(SMUDGE_CHANNELS_GAP);
+    ui.label(tr("Channels dragged")).on_hover_text(tr(
+        "These are the brush's material channels, the same ones Paint writes and the Material tab shows. A channel the selected layer does not have is skipped.",
+    ));
     material_channel_chips(app, ui);
-    ui.label(RichText::new(tr("These are the brush's material channels, the same ones Paint writes and the Material tab shows. A channel the selected layer does not have is skipped.")).size(10.5).color(tk.text_dim));
 }
 
 fn path_section(app: &mut TextureCraftApp, ui: &mut Ui) {
@@ -2288,34 +2033,6 @@ fn path_section(app: &mut TextureCraftApp, ui: &mut Ui) {
         &[("n", &n)],
     );
     ui.label(RichText::new(hint).size(10.5).color(tk.text_dim));
-}
-
-/// Popover for built-in and saved brush presets
-fn brush_presets_popover(app: &mut TextureCraftApp, ui: &mut Ui) {
-    let response = ui.button(format!("{}  {}", ic::PAINT_BRUSH_BROAD, tr("Brush presets")));
-    let popup_id = ui.make_persistent_id("brush_presets_popup");
-    if response.clicked() {
-        egui::Popup::toggle_id(ui.ctx(), popup_id);
-    }
-
-    egui::Popup::from_response(&response).id(popup_id).open_memory(None).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-        ui.set_min_width(230.0);
-        egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
-            let mut category = "";
-            for preset in texturecraft_engine::paint::presets::PRESETS.iter() {
-                if preset.category != category {
-                    category = preset.category;
-                    ui.label(caption(category));
-                }
-                if ui.selectable_label(false, preset.label).on_hover_text(tr("Use this brush (keeps its size)")).clicked() {
-                    app.run("brush.preset.apply", json!({"preset": preset.id}));
-                }
-            }
-
-            ui.separator();
-            crate::shelf::user_brushes(app, ui, "");
-        });
-    });
 }
 
 /// Width of the label column in polygon fill's properties
@@ -2416,289 +2133,8 @@ fn polygon_fill_paints_mask(app: &TextureCraftApp) -> Result<bool, String> {
     }
 }
 
-/// Font size of the dim hint line under the Brush caption
-const HINT_TEXT_SIZE: f32 = 10.5;
-
-fn brush_section(app: &mut TextureCraftApp, ui: &mut Ui) {
-    ui.horizontal(|ui| {
-        ui.label(caption(tr("Brush")));
-        brush_presets_popover(app, ui);
-    });
-
-    let brush = &mut app.session.tool.brush;
-    let defaults = BrushSettings::default();
-    let hint = tr("Ctrl+right-drag in a view sets the size and hardness, Ctrl+left-drag the flow and angle.");
-    ui.label(RichText::new(hint).size(HINT_TEXT_SIZE).color(Tokens::get(ui.ctx()).text_dim));
-    ui.label(RichText::new(tr("Ctrl+Shift+right-drag: size and hardness in fine steps.")).size(HINT_TEXT_SIZE).color(Tokens::get(ui.ctx()).text_dim));
-
-    // Each section's reset puts back only the fields it shows
-    let size_fields = |settings: &BrushSettings| (settings.size, settings.min_size, settings.screen_space);
-    if section_with_reset(ui, "sec_size", tr("Size"), true, size_fields(brush) == size_fields(&defaults), |ui| {
-        let mut size_percent = brush.size / MAX_BRUSH_SIZE * 100.0;
-        if slider(ui, tr("Size"), &mut size_percent, 0.05..=100.0, 1).changed() {
-            brush.size = (size_percent / 100.0 * MAX_BRUSH_SIZE).clamp(MIN_BRUSH_SIZE, MAX_BRUSH_SIZE);
-        }
-
-        let mut min_size_percent = brush.min_size * 100.0;
-        if slider(ui, tr("Minimum size (%)"), &mut min_size_percent, 0.0..=100.0, 0).changed() {
-            brush.min_size = min_size_percent / 100.0;
-        }
-
-        ui.checkbox(&mut brush.screen_space, tr("Size in screen space"));
-    }) {
-        (brush.size, brush.min_size, brush.screen_space) = size_fields(&defaults);
-    }
-
-    let flow_fields = |settings: &BrushSettings| (settings.flow, settings.opacity, settings.spacing);
-    if section_with_reset(ui, "sec_flow", tr("Flow and opacity"), true, flow_fields(brush) == flow_fields(&defaults), |ui| {
-        let mut flow_percent = brush.flow * 100.0;
-        if slider(ui, tr("Flow"), &mut flow_percent, 0.0..=100.0, 0).changed() {
-            brush.flow = flow_percent / 100.0;
-        }
-
-        let mut opacity_percent = brush.opacity * 100.0;
-        if slider(ui, tr("Stroke opacity"), &mut opacity_percent, 0.0..=100.0, 0).changed() {
-            brush.opacity = opacity_percent / 100.0;
-        }
-
-        let mut spacing_percent = brush.spacing * 100.0;
-        if slider(ui, tr("Spacing"), &mut spacing_percent, 1.0..=1000.0, 0).changed() {
-            brush.spacing = spacing_percent / 100.0;
-        }
-    }) {
-        (brush.flow, brush.opacity, brush.spacing) = flow_fields(&defaults);
-    }
-
-    let angle_fields = |settings: &BrushSettings| (settings.angle, settings.follow_path);
-    if section_with_reset(ui, "sec_angle", tr("Angle"), false, angle_fields(brush) == angle_fields(&defaults), |ui| {
-        slider(ui, tr("Angle"), &mut brush.angle, -180.0..=180.0, 0);
-        ui.checkbox(&mut brush.follow_path, tr("Follow path"));
-    }) {
-        (brush.angle, brush.follow_path) = angle_fields(&defaults);
-    }
-
-    let jitter_fields = |settings: &BrushSettings| (settings.jitter_size, settings.jitter_angle, settings.jitter_flow, settings.jitter_position);
-    if section_with_reset(ui, "sec_jitter", tr("Jitters"), false, jitter_fields(brush) == jitter_fields(&defaults), |ui| {
-        let jitters = [(tr("Size jitter"), &mut brush.jitter_size), (tr("Angle jitter"), &mut brush.jitter_angle), (tr("Flow jitter"), &mut brush.jitter_flow)];
-        for (label, jitter) in jitters {
-            let mut jitter_percent = *jitter * 100.0;
-            if slider(ui, label, &mut jitter_percent, 0.0..=100.0, 0).changed() {
-                *jitter = jitter_percent / 100.0;
-            }
-        }
-
-        let mut position_jitter_percent = brush.jitter_position * 100.0;
-        if slider(ui, tr("Position jitter"), &mut position_jitter_percent, 0.0..=400.0, 0).changed() {
-            brush.jitter_position = position_jitter_percent / 100.0;
-        }
-    }) {
-        (brush.jitter_size, brush.jitter_angle, brush.jitter_flow, brush.jitter_position) = jitter_fields(&defaults);
-    }
-
-    let alignment_fields = |settings: &BrushSettings| (settings.alignment, settings.backface_culling, settings.angle_fade, settings.depth);
-    if section_with_reset(ui, "sec_align", tr("Alignment and culling"), false, alignment_fields(brush) == alignment_fields(&defaults), |ui| {
-        use texturecraft_engine::paint::Alignment;
-        let alignments = [(Alignment::Tangent, tr("Tangent | Wrap")), (Alignment::Camera, tr("Camera"))];
-        let shown = alignments.iter().find(|(alignment, _)| *alignment == brush.alignment).map_or("", |(_, label)| label);
-        combo(ui, tr("Alignment"), shown, |ui| {
-            for (alignment, label) in alignments {
-                ui.selectable_value(&mut brush.alignment, alignment, label);
-            }
-        });
-
-        ui.checkbox(&mut brush.backface_culling, tr("Backface culling"));
-        slider(ui, tr("Angle fade from"), &mut brush.angle_fade.0, 0.0..=90.0, 0);
-        slider(ui, tr("Angle fade to"), &mut brush.angle_fade.1, 0.0..=90.0, 0);
-        slider(ui, tr("Stamp depth"), &mut brush.depth, 0.05..=4.0, 2);
-    }) {
-        (brush.alignment, brush.backface_culling, brush.angle_fade, brush.depth) = alignment_fields(&defaults);
-    }
-
-    if section_with_reset(ui, "sec_particles", tr("Particles"), false, brush.particles == defaults.particles, |ui| {
-        let particles = &mut brush.particles;
-        ui.checkbox(&mut particles.enabled, tr("Particle brush (slides down the surface)"));
-
-        let mut count = particles.count as f32;
-        if slider(ui, tr("Count per stamp"), &mut count, 1.0..=16.0, 0).changed() {
-            particles.count = count as u32;
-        }
-
-        let mut lifetime_steps = particles.lifetime as f32;
-        if slider(ui, tr("Lifetime (steps)"), &mut lifetime_steps, 1.0..=128.0, 0).changed() {
-            particles.lifetime = lifetime_steps as u32;
-        }
-
-        slider(ui, tr("Gravity"), &mut particles.gravity, 0.0..=2.0, 2);
-    }) {
-        brush.particles = defaults.particles;
-    }
-
-    if section_with_reset(ui, "sec_lazy", tr("Lazy mouse"), false, brush.lazy == defaults.lazy, |ui| {
-        slider(ui, tr("Lazy mouse distance"), &mut brush.lazy, 0.0..=200.0, 0);
-    }) {
-        brush.lazy = defaults.lazy;
-    }
-
-    *brush = brush.sanitized();
-}
-
-/// One alpha in the picker: a 52×64 tile with the shape drawn by `paint` and a label.
-fn alpha_tile(ui: &mut Ui, on: bool, label: &str, paint: impl FnOnce(&egui::Painter, Rect)) -> egui::Response {
-    let tk = Tokens::get(ui.ctx());
-    let (rect, resp) = ui.allocate_exact_size(vec2(52.0, 64.0), Sense::click());
-    let p = ui.painter();
-    p.rect_filled(rect, 3.0, tk.viewport);
-    if on {
-        p.rect_stroke(rect, 3.0, Stroke::new(1.0, tk.accent), egui::StrokeKind::Inside);
-    }
-    paint(p, Rect::from_center_size(rect.center() - vec2(0.0, 7.0), vec2(40.0, 40.0)));
-    let name = elided(p, label, 9.5, tk.viewport_text, rect.width() - 4.0);
-    p.galley(rect.center_bottom() - vec2(name.size().x * 0.5, 6.0 + name.size().y * 0.5), name, tk.viewport_text);
-    resp.on_hover_text(label)
-}
-
-fn alpha_section(app: &mut TextureCraftApp, ui: &mut Ui) {
-    let tk = Tokens::get(ui.ctx());
-    ui.horizontal(|ui| {
-        ui.label(caption(tr("Alpha")));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| import_button(app, ui));
-    });
-    let brush = &app.session.tool.brush;
-    let (current, image, hardness) = (brush.alpha, brush.alpha_image.clone(), brush.hardness);
-    let library = if image.is_none() { brush.alpha_library.as_deref().and_then(alphas::find) } else { None };
-    let mut pick = None;
-    let zone = ui.horizontal_wrapped(|ui| {
-        for a in BrushAlpha::ALL {
-            let on = image.is_none() && library.is_none() && current == a;
-            if alpha_tile(ui, on, tr(a.label()), |p, r| crate::thumbs::paint_alpha(p, r, a, hardness)).clicked() {
-                pick = Some(json!(a.label()));
-            }
-        }
-
-        // The library alpha in use (picked from the shelf's Alphas tab)
-        if let Some(a) = library {
-            let tex = app.thumbs.alpha(ui.ctx(), a);
-            alpha_tile(ui, true, &a.label, |p, r| {
-                if let Some(t) = tex {
-                    p.image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                }
-            });
-        }
-
-        // Imported images, sampled as grayscale
-        for name in app.session.doc.resources.keys() {
-            let Some(img) = app.session.images.get(name) else { continue };
-            let tex = app.thumbs.image(ui.ctx(), name, img);
-            let on = image.as_deref() == Some(name.as_str());
-            if alpha_tile(ui, on, name, |p, r| {
-                p.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-            })
-            .clicked()
-            {
-                pick = Some(json!({ "image": name }));
-            }
-        }
-    });
-    if let Some(alpha) = pick {
-        app.run("tool.brush", json!({ "alpha": alpha }));
-    }
-    ui.label(RichText::new(tr("More in Assets > Alphas: click one, or drag it here")).size(10.0).color(tk.text_dim));
-    crate::shelf::drop_target(app, ui, &zone.response, crate::shelf::DropZone::Brush);
-    alpha_parameters(&mut app.session.tool.brush, ui);
-    section(ui, "sec_text", tr("Text"), true, |ui| text_section(app, ui));
-}
-
-/// Hardness and the parameters every alpha shares, under a header whose reset puts them back
-fn alpha_parameters(brush: &mut BrushSettings, ui: &mut Ui) {
-    let defaults = BrushSettings::default();
-    let at_defaults = brush.hardness == defaults.hardness && brush.alpha_params == defaults.alpha_params;
-    let round = brush.alpha == BrushAlpha::Round && brush.alpha_image.is_none() && brush.alpha_library.is_none();
-    let percent_slider = |ui: &mut Ui, label: &str, value: &mut f32, min: f32, max: f32| {
-        let mut percent = *value * 100.0;
-        if slider(ui, label, &mut percent, min..=max, 0).changed() {
-            *value = percent / 100.0;
-        }
-    };
-
-    let reset = section_with_reset(ui, "sec_alpha_params", tr("Parameters"), true, at_defaults, |ui| {
-        percent_slider(ui, tr("Hardness"), &mut brush.hardness, 0.0, 99.9);
-        percent_slider(ui, tr("Size X"), &mut brush.alpha_params.size_x, 5.0, 100.0);
-        percent_slider(ui, tr("Size Y"), &mut brush.alpha_params.size_y, 5.0, 100.0);
-
-        // Only the procedural Round shape has a roundness
-        ui.add_enabled_ui(round, |ui| percent_slider(ui, tr("Roundness"), &mut brush.alpha_params.roundness, 0.0, 100.0));
-        slider(ui, tr("Contrast"), &mut brush.alpha_params.contrast, 1.0..=MAX_ALPHA_CONTRAST, 2);
-        ui.checkbox(&mut brush.alpha_params.invert, tr("Invert"));
-    });
-    if reset {
-        (brush.hardness, brush.alpha_params) = (defaults.hardness, defaults.alpha_params);
-    }
-    *brush = brush.sanitized();
-}
-
-/// Text drawn in a font, as the brush alpha or a decal (`resource.text`).
-fn text_section(app: &mut TextureCraftApp, ui: &mut Ui) {
-    if app.ui.text.fonts.is_empty()
-        && let Some(f) = app.run("text.fonts", Value::Null)
-    {
-        let installed = f["installed"].as_array().into_iter().flatten().map(|v| {
-            let styles = v["styles"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
-            (v["family"].as_str().unwrap_or_default().to_string(), styles)
-        });
-        let built_in = f["builtIn"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|n| (n.to_string(), Vec::new()));
-        app.ui.text.fonts = installed.chain(built_in).collect();
-    }
-    // A decal shows the text in the tool's base color; an alpha must stay white.
-    let color = app.session.tool.values.get(&Channel::BaseColor).copied().unwrap_or([1.0; 3]);
-    let t = &mut app.ui.text;
-    ui.add(egui::TextEdit::multiline(&mut t.text).desired_rows(2).desired_width(f32::INFINITY).hint_text(tr("Text")));
-    let shown = if t.font.is_empty() { tr("Default").to_string() } else { t.font.clone() };
-    combo(ui, tr("Font"), shown, |ui| {
-        if ui.selectable_label(t.font.is_empty(), tr("Default")).clicked() {
-            (t.font, t.style) = (String::new(), String::new());
-        }
-        for (family, _) in &t.fonts {
-            if ui.selectable_label(t.font == *family, family).clicked() {
-                (t.font, t.style) = (family.clone(), String::new());
-            }
-        }
-    });
-    let styles = t.fonts.iter().find(|(f, _)| *f == t.font).map(|(_, s)| s.clone()).unwrap_or_default();
-    if styles.len() > 1 {
-        let shown = if t.style.is_empty() { tr("Default").to_string() } else { t.style.clone() };
-        combo(ui, tr("Style"), shown, |ui| {
-            for s in styles {
-                ui.selectable_value(&mut t.style, s.clone(), s);
-            }
-        });
-    }
-    let mut params = json!({"text": t.text, "font": (!t.font.is_empty()).then_some(&t.font), "style": (!t.style.is_empty()).then_some(&t.style)});
-    let ready = !t.text.trim().is_empty();
-    ui.horizontal_wrapped(|ui| {
-        let alpha = ui.add_enabled(ready, egui::Button::new(tr("Use as brush alpha"))).clicked();
-        let decal = ui.add_enabled(ready, egui::Button::new(tr("Place as decal"))).clicked();
-        if decal {
-            params["color"] = json!(color);
-        }
-        if (alpha || decal)
-            && let Some(name) = app.run("resource.text", params).and_then(|r| r["name"].as_str().map(str::to_string))
-        {
-            match alpha {
-                true => app.run("tool.brush", json!({"alpha": {"image": name}})),
-                false => app.run("layer.add.decal", json!({"image": name})),
-            };
-        }
-    });
-}
-
 /// Tooltip of the material channel chips.
 pub(crate) const SOLO_HINT: &str = "Click: turn this channel on or off. Alt+click: this channel only";
-
-/// The tool's material under a "Material" heading
-fn material_section(app: &mut TextureCraftApp, ui: &mut Ui) {
-    ui.label(caption(tr("Material")));
-    material_controls(app, ui);
-}
 
 /// Space between the tool's channel chips and the first channel value
 const CHIPS_GAP: f32 = 4.0;
@@ -2706,8 +2142,7 @@ const CHIPS_GAP: f32 = 4.0;
 /// Room right of the tool's colour swatch, like a linked material's
 const TOOL_SWATCH_RIGHT_MARGIN: f32 = LINK_SWATCH_RIGHT_MARGIN;
 
-/// One chip per channel of the texture set, on while the tool's material has it enabled; returns the channels.
-/// The Material tab and the Smudge panel both draw these, so they share one set of flags.
+/// One chip per channel of the texture set, on while the tool's material has it enabled (the flags the Material section's pills show); returns the channels
 fn material_channel_chips(app: &mut TextureCraftApp, ui: &mut Ui) -> Vec<Channel> {
     let channels = app.session.doc.project.texture_set(app.session.ts()).map(|set| set.channel_list()).unwrap_or_default();
     ui.horizontal_wrapped(|ui| {
@@ -2722,7 +2157,7 @@ fn material_channel_chips(app: &mut TextureCraftApp, ui: &mut Ui) -> Vec<Channel
     channels
 }
 
-/// The tool's material: channel chips, then each enabled channel's value
+/// Polygon fill's material: channel chips, then each enabled channel's value
 fn material_controls(app: &mut TextureCraftApp, ui: &mut Ui) {
     use texturecraft_engine::core::ChannelKind;
 
@@ -2763,10 +2198,6 @@ fn material_controls(app: &mut TextureCraftApp, ui: &mut Ui) {
             }
         }
     }
-
-    if app.session.tool.tool == Tool::Eraser {
-        ui.label(RichText::new(tr("The eraser removes paint from the enabled channels.")).color(tokens.text_dim));
-    }
 }
 
 fn fill_properties(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer) {
@@ -2781,12 +2212,12 @@ fn fill_properties(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer) {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn open_link_in_materialcraft(app: &mut TextureCraftApp, layer: LayerId, link: &texturecraft_engine::core::MaterialLink) {
     let ext = texturecraft_engine::link_cmds::source_extension(&link.package);
-    let path = std::env::temp_dir().join(format!("{}.{ext}", texturecraft_engine::formats::export::sanitize_file_stem(&link.name)));
+    let file_name = format!("{}.{ext}", texturecraft_engine::formats::export::sanitize_file_stem(&link.name));
     let opened = app
         .session
         .link_package(layer)
-        .and_then(|package| std::fs::write(&path, package.as_slice()).map_err(|err| texturecraft_engine::EngineError::Other(err.to_string())))
-        .and_then(|()| texturecraft_engine::link_cmds::open_in_materialcraft(&path));
+        .and_then(|package| texturecraft_engine::link_cmds::stage_handoff_package(&file_name, package.as_slice()))
+        .and_then(|path| texturecraft_engine::link_cmds::open_in_materialcraft(&path));
     match opened {
         Ok(()) => app.toast(tr("Opened in MaterialCraft: use File > Send to TextureCraft there to bring your changes back"), false),
         Err(e) => app.toast(e.to_string(), true),
@@ -3216,42 +2647,46 @@ fn effect_properties(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, effe
             });
         }
         EffectKind::Anchor => crate::anchor_properties::anchor_properties(app, ui, effect_id, &effect.name),
-        EffectKind::Paint => legacy_body(ui, |ui| {
-            let hint = if layer.content_effects.iter().any(|content| content.id == effect_id) {
-                tr("Paint on the mesh to edit the layer content.")
-            } else {
-                tr("Paint on the mesh to edit this mask.")
-            };
-            ui.label(RichText::new(hint).color(tokens.text_dim));
+        EffectKind::Paint => {
+            legacy_body(ui, |ui| {
+                let hint = if layer.content_effects.iter().any(|content| content.id == effect_id) {
+                    tr("Paint on the mesh to edit the layer content.")
+                } else {
+                    tr("Paint on the mesh to edit this mask.")
+                };
+                ui.label(RichText::new(hint).color(tokens.text_dim));
+            });
             if app.session.tool_usable(app.session.tool.tool) {
                 tool_properties(app, ui);
             }
-        }),
-        EffectKind::Path(paths) => legacy_body(ui, |ui| {
-            ui.label(
+        }
+        EffectKind::Path(paths) => {
+            legacy_body(ui, |ui| {
+                ui.label(
                 RichText::new(tr("Paths stay editable: pick one to move its points or change its brush and material, and the sublayer repaints at once. Add paths with the Path tool."))
                     .color(tokens.text_dim),
             );
-            let editing = app.session.tool.path.editing;
-            for index in 0..paths.len() {
-                ui.horizontal(|ui| {
-                    let selected = editing == Some((effect_id, index));
-                    if ui.selectable_label(selected, format!("{} {}", tr("Path"), index + 1)).on_hover_text(tr("Edit")).clicked() {
-                        if selected {
-                            app.run("tool.path", json!({"clear": true}));
-                        } else {
-                            app.run("path.edit", json!({"effect": id, "index": index}));
+                let editing = app.session.tool.path.editing;
+                for index in 0..paths.len() {
+                    ui.horizontal(|ui| {
+                        let selected = editing == Some((effect_id, index));
+                        if ui.selectable_label(selected, format!("{} {}", tr("Path"), index + 1)).on_hover_text(tr("Edit")).clicked() {
+                            if selected {
+                                app.run("tool.path", json!({"clear": true}));
+                            } else {
+                                app.run("path.edit", json!({"effect": id, "index": index}));
+                            }
                         }
-                    }
-                    if icon_button(ui, ic::TRASH, tr("Remove"), false, ICON_BUTTON_SIZE).clicked() {
-                        app.run("path.remove", json!({"effect": id, "index": index}));
-                    }
-                });
-            }
+                        if icon_button(ui, ic::TRASH, tr("Remove"), false, ICON_BUTTON_SIZE).clicked() {
+                            app.run("path.remove", json!({"effect": id, "index": index}));
+                        }
+                    });
+                }
+            });
             if app.session.tool_usable(app.session.tool.tool) {
                 tool_properties(app, ui);
             }
-        }),
+        }
         EffectKind::Filter(filter) => crate::filter_properties::filter_properties(app, ui, effect_id, filter),
         EffectKind::ColorSelection(selection) => crate::color_selection_editor::color_selection_properties(app, ui, effect_id, selection),
         EffectKind::Compare { op, value, tolerance, left, right, channel, hardness } => {
@@ -3308,11 +2743,13 @@ mod layer_layout_tests {
             for level in 0..=14 {
                 for preview in [18.0, 21.6, 28.0] {
                     let indent = effect_row_indent(width, level, preview);
-                    let eye_right = 7.0 + indent + 16.0;
-                    let preview_left = 7.0 + indent + 22.0;
-                    let name_left = preview_left + preview + 8.0;
+                    let eye_right = ROW_LEFT_PADDING + indent + EYE_SIZE;
+                    let preview_left = ROW_LEFT_PADDING + indent + EYE_COLUMN_WIDTH;
+                    let name_left = preview_left + preview + THUMBNAIL_GAP;
+                    let name_end = width - ROW_CONTROL_GAP - EFFECT_REMOVE_WIDTH - ROW_RIGHT_PADDING;
+
                     assert!(eye_right < preview_left);
-                    assert!(name_left + 20.0 <= width - 6.0 + 0.001);
+                    assert!(name_left + MIN_NAME_WIDTH <= name_end + 0.001, "width {width}, level {level}, preview {preview}");
                 }
             }
         }
@@ -3349,7 +2786,10 @@ mod texture_set_list_tests {
         .unwrap();
         let first = session.doc.project.texture_sets[0].name.clone();
         let second = session.doc.project.texture_sets[1].name.clone();
-        let mut harness = Harness::builder().with_size(vec2(1600.0, 960.0)).build_eframe(|context| TextureCraftApp::new(context, session));
+        let mut harness = Harness::builder()
+            .with_size(vec2(1600.0, 960.0))
+            .with_context_setup(crate::framework::install_headless)
+            .build_eframe(|context| TextureCraftApp::new(context, session));
         harness.run_steps(4);
 
         harness.get_by_role_and_label(egui::Role::ListItem, &second).focus();

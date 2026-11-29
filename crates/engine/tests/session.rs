@@ -1,8 +1,9 @@
 use serde_json::{Value, json};
+use texturecraft_engine::compose::PixelStore;
 use texturecraft_engine::core::{Channel, MIN_RESOLUTION};
 use texturecraft_engine::geom::glam::Vec2;
 use texturecraft_engine::geom::primitives;
-use texturecraft_engine::{Session, command_specs, execute};
+use texturecraft_engine::{Document, Session, command_specs, execute};
 
 fn session() -> Session {
     session_at(256)
@@ -15,6 +16,23 @@ fn session_at(texture_size: u32) -> Session {
     s.camera.pitch = 0.0;
     s.update();
     s
+}
+
+/// Whether two documents hold the same content (`Document` has no `PartialEq`). Destructured so
+/// a new public field must be compared here too (crate-private fields, such as `painted_regions`,
+/// can't be reached from an integration test).
+fn same_document(a: &Document, b: &Document) -> bool {
+    let Document { project, pixels: PixelStore { layers, masks }, baked, bake_paint, resources, bake_meshes, .. } = a;
+    // Bake meshes have no equality (each holds a mesh and its BVH): the same high polys and cage
+    // stand in for them.
+    let same_meshes = bake_meshes.high.len() == b.bake_meshes.high.len() && bake_meshes.cage.is_some() == b.bake_meshes.cage.is_some();
+    *project == b.project
+        && *layers == b.pixels.layers
+        && *masks == b.pixels.masks
+        && *baked == b.baked
+        && *bake_paint == b.bake_paint
+        && *resources == b.resources
+        && same_meshes
 }
 
 #[test]
@@ -500,6 +518,92 @@ fn an_srgb_hex_colour_matches_its_linear_rgb_value() {
     assert!(digits[0] - hex[0] > 0.1, "{digits:?} {hex:?}");
 }
 
+/// A command that panics halfway through an edit leaves the document and history as they were.
+#[test]
+fn a_panic_inside_an_edit_restores_the_document() {
+    let mut s = session();
+    let before = s.doc.clone();
+    let history = s.history_labels();
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = s.edit("Half done", |s| -> texturecraft_engine::Result<()> {
+            s.doc.project.name = "changed".into();
+            s.doc.pixels.mask_mut(texturecraft_engine::core::LayerId(u64::MAX), (64, 64));
+            s.doc.resources.insert("half.png".into(), std::sync::Arc::new(vec![1, 2, 3]));
+            panic!("boom");
+        });
+    }));
+    assert!(r.is_err(), "the panic still reaches the caller");
+    assert!(same_document(&s.doc, &before), "the half-made change was rolled back");
+    assert_eq!(s.history_labels(), history, "no undo step was recorded");
+}
+
+/// An edit that recomposites the discarded document and then fails or panics: the display shows the
+/// restored document again after the next `update`, not the discarded one.
+#[test]
+fn a_failed_or_panicking_edit_recomposites_the_restored_document() {
+    for panics in [false, true] {
+        let mut s = session();
+        let hit = s.pick(texturecraft_engine::geom::glam::Vec2::new(200.0, 200.0), s.viewport).unwrap();
+        let (x, y) = ((hit.uv.x * 256.0) as u32, (hit.uv.y * 256.0) as u32);
+        let red_at = |s: &mut Session| {
+            s.update();
+            s.caches[0].composite.value(Channel::BaseColor, x, y)[0]
+        };
+        execute(&mut s, "tool.material", &json!({"channel": "baseColor", "color": [1.0, 0.0, 0.0]})).unwrap();
+        execute(&mut s, "tool.brush", &json!({"size": 20, "hardness": 90})).unwrap();
+        execute(&mut s, "tool.stroke", &json!({"points": [[180, 200], [220, 200]]})).unwrap();
+        let painted = red_at(&mut s);
+        assert!(painted > 0.9, "the stroke painted: {painted}");
+
+        let edit = |s: &mut Session| {
+            let _ = s.edit("Hide everything", |s| -> texturecraft_engine::Result<()> {
+                s.doc.project.texture_sets[0].stack.clear();
+                s.touched();
+                s.update();
+                assert!(s.caches[0].composite.value(Channel::BaseColor, x, y)[0] < 0.9, "the edit shows the empty stack");
+                if panics {
+                    panic!("boom");
+                }
+                Err(texturecraft_engine::EngineError::Other("nope".into()))
+            });
+        };
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| edit(&mut s)));
+        assert_eq!(r.is_err(), panics);
+        let shown = red_at(&mut s);
+        assert!(shown > 0.9, "panics={panics}: the restored paint is shown again: {shown}");
+    }
+}
+
+/// A command that fails leaves the document and history as they were (commands are atomic).
+#[test]
+fn failed_commands_leave_the_document_unchanged() {
+    let hostile = [
+        Value::Null,
+        json!({}),
+        json!({"layer": u64::MAX, "ts": 99, "channel": "nope", "mode": "???", "opacity": f64::MAX}),
+        json!({"layer": 1, "index": -5, "delta": i64::MIN, "above": "x", "points": [[f64::MAX, -1e300]], "size": -1e30}),
+        json!({"resolution": 0, "maps": ["x"], "rays": u64::MAX, "antialiasing": 3, "color": [1], "value": "nan"}),
+        json!({"effect": 0, "x": 1e30, "y": -1e30, "viewport": [0, 0], "mesh": "../../etc", "material": ""}),
+    ];
+    let mut offenders = Vec::new();
+    for spec in command_specs() {
+        if spec.id == "project.sample" {
+            continue; // slow (bakes); covered elsewhere
+        }
+        for p in &hostile {
+            let mut s = session_at(MIN_RESOLUTION);
+            for texture_set in &mut s.doc.project.texture_sets {
+                texture_set.bake.common.resolution = texturecraft_engine::core::BakeResolution::R64;
+            }
+            let (before, history) = (s.doc.clone(), s.history_labels());
+            if execute(&mut s, spec.id, p).is_err() && (!same_document(&s.doc, &before) || s.history_labels() != history) {
+                offenders.push(format!("{} {p}", spec.id));
+            }
+        }
+    }
+    assert!(offenders.is_empty(), "failed commands changed the document:\n{}", offenders.join("\n"));
+}
+
 #[test]
 fn copy_paste_flatten_and_resize_keep_the_look() {
     let mut s = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 256).unwrap();
@@ -697,6 +801,224 @@ fn projection_tool_paints_the_stencil_colors() {
     assert!(right[1] > 0.8 && right[0] < 0.2, "right {right:?}");
 }
 
+/// The stencil tests' texture size, to turn a picked UV into a texel
+const TEXTURE_SIZE: u32 = 256;
+
+/// Side of the stencil black on its left half and white on its right
+const STENCIL_SIZE: u32 = 16;
+
+/// The view's row over the sphere the stencil tests paint along
+const DAB_Y: f32 = 200.0;
+
+/// A dab behind the stencil's black half
+const BLACK_DAB_X: f32 = 150.0;
+
+/// A dab behind the stencil's white half
+const WHITE_DAB_X: f32 = 250.0;
+
+/// Imports a stencil black on its left half and white on its right, returning its resource name
+fn half_black_stencil(session: &mut Session) -> String {
+    let stencil = image::RgbaImage::from_fn(STENCIL_SIZE, STENCIL_SIZE, |x, _| {
+        if x < STENCIL_SIZE / 2 { image::Rgba([0, 0, 0, 255]) } else { image::Rgba([255, 255, 255, 255]) }
+    });
+    let mut png = Vec::new();
+    stencil.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+
+    session.import_resource_bytes("half.png", png).unwrap()
+}
+
+/// The composite base color under the view's point at `x` on the dab row
+fn base_color_at(session: &Session, x: f32) -> [f32; 3] {
+    let hit = session.pick(Vec2::new(x, DAB_Y), session.viewport).unwrap();
+    let texel = |coordinate: f32| (coordinate * TEXTURE_SIZE as f32) as u32;
+
+    session.caches[0].composite.value(Channel::BaseColor, texel(hit.uv.x), texel(hit.uv.y))
+}
+
+#[test]
+fn the_paint_tool_paints_its_own_color_through_the_stencils_gray() {
+    let mut session = session_at(TEXTURE_SIZE);
+    let name = half_black_stencil(&mut session);
+    execute(&mut session, "tool.paint", &Value::Null).unwrap();
+    execute(&mut session, "tool.material", &json!({"channel": "baseColor", "color": [1.0, 0.0, 0.0]})).unwrap();
+    execute(&mut session, "tool.stencil", &json!({"image": name, "scale": 1.0, "tile": true})).unwrap();
+    execute(&mut session, "tool.brush", &json!({"size": 6, "hardness": 90})).unwrap();
+    let left_before = base_color_at(&session, BLACK_DAB_X);
+
+    for x in [BLACK_DAB_X, WHITE_DAB_X] {
+        execute(&mut session, "tool.stroke", &json!({"points": [[x, DAB_Y]]})).unwrap();
+    }
+
+    let (left, right) = (base_color_at(&session, BLACK_DAB_X), base_color_at(&session, WHITE_DAB_X));
+    assert_eq!(left, left_before, "black stencil blocks the paint");
+    assert!(right[0] > 0.8 && right[1] < 0.2 && right[2] < 0.2, "white stencil lets the tool's red through: {right:?}");
+}
+
+#[test]
+fn a_stroke_blocked_by_a_stencil_keeps_pixels_and_history() {
+    for (tool, alpha) in [("paint", 255), ("projection", 0)] {
+        let mut session = session_at(TEXTURE_SIZE);
+        let stencil = image::RgbaImage::from_pixel(STENCIL_SIZE, STENCIL_SIZE, image::Rgba([0, 0, 0, alpha]));
+        let mut png = Vec::new();
+        stencil.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let name = session.import_resource_bytes("blocked.png", png).unwrap();
+        execute(&mut session, "tool.select", &json!({"tool": tool})).unwrap();
+        execute(&mut session, "tool.brush", &json!({"size": 6, "hardness": 90})).unwrap();
+        execute(&mut session, "tool.stencil", &json!({"image": name, "scale": 1.0, "tile": true})).unwrap();
+        let layer = session.selected_layer_id().unwrap();
+        execute(&mut session, "layer.add.paint", &Value::Null).unwrap();
+        execute(&mut session, "edit.undo", &Value::Null).unwrap();
+        execute(&mut session, "layer.select", &json!({"layer": layer.0})).unwrap();
+        let history = session.history_labels();
+        let redo = session.redo_labels();
+        let revision = session.revision;
+        let tile_bytes = session.doc.pixels.bytes();
+        let tiles = session.doc.pixels.layers.values().map(texturecraft_texel::TileImage::allocated_count).sum::<usize>();
+        let color = base_color_at(&session, BLACK_DAB_X);
+
+        let stroke = execute(&mut session, "tool.stroke", &json!({"points": [[BLACK_DAB_X, DAB_Y]]})).unwrap();
+        let after_tiles = session.doc.pixels.layers.values().map(texturecraft_texel::TileImage::allocated_count).sum::<usize>();
+        let after_tile_bytes = session.doc.pixels.bytes();
+        println!("{tool}: {tiles} -> {after_tiles} retained tiles, {tile_bytes} -> {after_tile_bytes} retained tile bytes");
+
+        assert!(stroke["stamps"].as_u64().unwrap() > 0);
+        assert_eq!(base_color_at(&session, BLACK_DAB_X), color);
+        assert_eq!(after_tile_bytes, tile_bytes, "{tool} stored empty tiles");
+        assert_eq!(after_tiles, tiles);
+        assert_eq!(session.history_labels(), history);
+        assert_eq!(session.redo_labels(), redo);
+        assert_eq!(session.revision, revision);
+    }
+}
+
+#[test]
+fn a_stroke_blocked_by_a_stencil_drops_its_unused_mask_effect() {
+    let mut session = session_at(TEXTURE_SIZE);
+    let name = half_black_stencil(&mut session);
+    execute(&mut session, "tool.paint", &Value::Null).unwrap();
+    execute(&mut session, "tool.brush", &json!({"size": 6, "hardness": 90})).unwrap();
+    execute(&mut session, "tool.stencil", &json!({"image": name, "scale": 1.0, "tile": true})).unwrap();
+    execute(&mut session, "tool.material", &json!({"channel": "baseColor", "color": [1.0, 0.0, 0.0]})).unwrap();
+    execute(&mut session, "tool.stroke", &json!({"points": [[WHITE_DAB_X, DAB_Y]]})).unwrap();
+    let painted_color = base_color_at(&session, WHITE_DAB_X);
+    let id = session.selected_layer_id().unwrap();
+    session.target = texturecraft_engine::StackTarget::Mask;
+    let history = session.history_labels();
+    let next_id = session.doc.project.next_id;
+    assert!(session.doc.project.layers[&id].mask.is_none());
+
+    session.begin_stroke(Vec2::new(BLACK_DAB_X, DAB_Y), session.viewport, 1.0).unwrap();
+
+    assert!(session.stroke_tiles() > 0);
+    session.caches[0].invalidate_all();
+    session.update();
+    assert_ne!(base_color_at(&session, WHITE_DAB_X), painted_color);
+    session.end_stroke().unwrap();
+    session.update();
+
+    assert!(session.doc.project.layers[&id].mask.is_none());
+    assert_eq!(session.doc.project.next_id, next_id);
+    assert!(session.doc.pixels.masks.is_empty());
+    assert_eq!(session.history_labels(), history);
+    assert_eq!(base_color_at(&session, WHITE_DAB_X), painted_color);
+
+    session.begin_stroke(Vec2::new(BLACK_DAB_X, DAB_Y), session.viewport, 1.0).unwrap();
+
+    assert!(session.stroke_tiles() > 0);
+    execute(&mut session, "layer.rename", &json!({"layer": id.0, "name": "Renamed while painting"})).unwrap();
+    let history_after_rename = session.history_labels();
+
+    session.end_stroke().unwrap();
+
+    assert_eq!(session.doc.project.layers[&id].name, "Renamed while painting");
+    assert!(session.doc.project.layers[&id].mask.is_some());
+    assert_eq!(session.history_labels(), history_after_rename);
+    assert!(session.doc.pixels.masks.is_empty());
+}
+
+#[test]
+fn the_eraser_erases_only_through_the_stencils_gray() {
+    let mut session = session_at(TEXTURE_SIZE);
+    let name = half_black_stencil(&mut session);
+    execute(&mut session, "tool.paint", &Value::Null).unwrap();
+    execute(&mut session, "tool.material", &json!({"channel": "baseColor", "color": [1.0, 0.0, 0.0]})).unwrap();
+    execute(&mut session, "tool.brush", &json!({"size": 6, "hardness": 90})).unwrap();
+    for x in [BLACK_DAB_X, WHITE_DAB_X] {
+        execute(&mut session, "tool.stroke", &json!({"points": [[x, DAB_Y]]})).unwrap();
+    }
+    let (left_painted, right_painted) = (base_color_at(&session, BLACK_DAB_X), base_color_at(&session, WHITE_DAB_X));
+
+    execute(&mut session, "tool.eraser", &Value::Null).unwrap();
+    execute(&mut session, "tool.stencil", &json!({"image": name, "scale": 1.0, "tile": true})).unwrap();
+    for x in [BLACK_DAB_X, WHITE_DAB_X] {
+        execute(&mut session, "tool.stroke", &json!({"points": [[x, DAB_Y]]})).unwrap();
+    }
+
+    assert_eq!(base_color_at(&session, BLACK_DAB_X), left_painted, "black stencil keeps the paint from the eraser");
+    assert_ne!(base_color_at(&session, WHITE_DAB_X), right_painted, "white stencil lets the eraser through");
+}
+
+#[test]
+fn a_mask_stroke_shows_through_the_stencil_while_painting_as_it_commits() {
+    let mut session = session_at(TEXTURE_SIZE);
+    let name = half_black_stencil(&mut session);
+
+    // A red fill under a white mask the stroke paints black
+    execute(&mut session, "layer.add.fill", &json!({"color": [1.0, 0.0, 0.0]})).unwrap();
+    execute(&mut session, "mask.add.white", &Value::Null).unwrap();
+    session.target = texturecraft_engine::StackTarget::Mask;
+    session.tool.mask_value = 0.0;
+    execute(&mut session, "tool.paint", &Value::Null).unwrap();
+    execute(&mut session, "tool.stencil", &json!({"image": name, "scale": 1.0, "tile": true})).unwrap();
+    execute(&mut session, "tool.brush", &json!({"size": 6, "hardness": 90})).unwrap();
+    session.update();
+    let (left_before, right_before) = (base_color_at(&session, BLACK_DAB_X), base_color_at(&session, WHITE_DAB_X));
+
+    // A stroke from behind the stencil's black half to its white half
+    let viewport = session.viewport;
+    session.begin_stroke(Vec2::new(BLACK_DAB_X, DAB_Y), viewport, 1.0).unwrap();
+    session.continue_stroke(Vec2::new(WHITE_DAB_X, DAB_Y), 1.0);
+    session.update();
+    let (left_preview, right_preview) = (base_color_at(&session, BLACK_DAB_X), base_color_at(&session, WHITE_DAB_X));
+    assert_eq!(left_preview, left_before, "black stencil hides the live stroke");
+    assert_ne!(right_preview, right_before, "white stencil shows the live stroke");
+
+    session.end_stroke().unwrap();
+    session.update();
+    let (left_committed, right_committed) = (base_color_at(&session, BLACK_DAB_X), base_color_at(&session, WHITE_DAB_X));
+    assert_eq!(left_committed, left_before, "black stencil blocks the committed stroke");
+    assert_ne!(right_committed, right_before, "white stencil lets the committed stroke through");
+}
+
+#[test]
+fn a_live_paint_stroke_shows_through_the_stencil_on_every_channel_it_paints() {
+    let mut session = session_at(TEXTURE_SIZE);
+    let name = half_black_stencil(&mut session);
+    execute(&mut session, "tool.paint", &Value::Null).unwrap();
+    execute(&mut session, "tool.material", &json!({"channel": "baseColor", "color": [1.0, 0.0, 0.0]})).unwrap();
+    execute(&mut session, "tool.material", &json!({"channel": "roughness", "value": 0.0})).unwrap();
+    execute(&mut session, "tool.stencil", &json!({"image": name, "scale": 1.0, "tile": true})).unwrap();
+    execute(&mut session, "tool.brush", &json!({"size": 6, "hardness": 90})).unwrap();
+    let channel_at = |session: &Session, channel: Channel, x: f32| {
+        let hit = session.pick(Vec2::new(x, DAB_Y), session.viewport).unwrap();
+        let texel = |coordinate: f32| (coordinate * TEXTURE_SIZE as f32) as u32;
+        session.caches[0].composite.value(channel, texel(hit.uv.x), texel(hit.uv.y))
+    };
+    let before =
+        [Channel::BaseColor, Channel::Roughness].map(|channel| (channel_at(&session, channel, BLACK_DAB_X), channel_at(&session, channel, WHITE_DAB_X)));
+
+    // A stroke from behind the stencil's black half to its white half, shown before it commits
+    let viewport = session.viewport;
+    session.begin_stroke(Vec2::new(BLACK_DAB_X, DAB_Y), viewport, 1.0).unwrap();
+    session.continue_stroke(Vec2::new(WHITE_DAB_X, DAB_Y), 1.0);
+    session.update();
+
+    for (channel, (left_before, right_before)) in [Channel::BaseColor, Channel::Roughness].into_iter().zip(before) {
+        assert_eq!(channel_at(&session, channel, BLACK_DAB_X), left_before, "black stencil hides the live {channel:?}");
+        assert_ne!(channel_at(&session, channel, WHITE_DAB_X), right_before, "white stencil shows the live {channel:?}");
+    }
+}
+
 #[test]
 fn smart_materials_save_and_load_with_pixels() {
     let mut s = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 256).unwrap();
@@ -769,6 +1091,36 @@ fn committed_strokes_settle_to_the_full_composite() {
         execute(&mut s, "edit.undo", &Value::Null).unwrap();
     }
     assert_eq!(full(&mut s), original);
+}
+
+#[test]
+fn synchronizing_a_saved_channel_order_preserves_the_composite() {
+    let mut session = texturecraft_engine::sample_session(128, 64).unwrap();
+    session.doc.project.texture_sets[0].channels.reverse();
+    let bytes = session.to_project_bytes().unwrap();
+    let mut reopened = Session::from_project_bytes(&bytes).unwrap();
+    reopened.update();
+    reopened.caches[0].upload.clear();
+
+    reopened.sync_caches();
+
+    assert!(reopened.caches[0].dirty.is_empty(), "the unchanged set should keep its composited tiles");
+    assert!(reopened.caches[0].upload.is_empty(), "the unchanged set should require no uploads");
+}
+
+#[test]
+fn a_pending_resize_cannot_change_a_replacement_project() {
+    let mut session = session_at(128);
+    let task = session.resize_task_to(0, 512, 256).unwrap();
+    execute(&mut session, "project.new", &json!({"mesh": "cube", "resolution": 128})).unwrap();
+    let before = session.doc.clone();
+
+    let output = task.run(&texturecraft_engine::bake::Progress::new()).unwrap();
+    let result = session.apply_resize(output);
+
+    assert!(result.is_err(), "a resize from the previous project was accepted");
+    assert!(same_document(&session.doc, &before));
+    assert!(session.undo_label().is_none());
 }
 
 /// A resize prepared from a snapshot and applied later matches the command, keeps edits made
@@ -1154,4 +1506,26 @@ fn interleaved_sessions_render_depth_from_their_own_mesh() {
     let visible = sample_rear_surface(&exposed);
     assert!((hidden[0] - hidden[1]).abs() < 0.05, "the rear surface is occluded: {hidden:?}");
     assert!(visible[0] > visible[1] + 0.5, "the rear surface is exposed: {visible:?}");
+}
+
+/// A full history keeps its length and may repeat its newest name, so views follow the count of steps added
+#[test]
+fn a_full_history_still_counts_each_new_step() {
+    let mut session = session();
+    for _ in 0..texturecraft_engine::session::MAX_HISTORY {
+        execute(&mut session, "tool.stroke", &json!({"points": [[180, 200], [220, 200]]})).unwrap();
+    }
+    let (labels, added) = (session.history_labels(), session.steps_added());
+
+    execute(&mut session, "tool.stroke", &json!({"points": [[180, 200], [220, 200]]})).unwrap();
+
+    assert_eq!(session.history_labels(), labels);
+    assert!(session.steps_added() > added);
+
+    // A path preview paints through strokes of its own, none of which is a step
+    let added = session.steps_added();
+    execute(&mut session, "tool.path", &json!({"uvPoints": [[0.2, 0.5], [0.8, 0.5]]})).unwrap();
+
+    assert_eq!(session.history_labels(), labels);
+    assert_eq!(session.steps_added(), added);
 }

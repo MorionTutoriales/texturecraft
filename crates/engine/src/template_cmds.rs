@@ -32,10 +32,13 @@ pub struct ProjectTemplate {
     pub normal_format: NormalFormat,
     /// Channels of every texture set, with their formats.
     pub channels: Vec<(Channel, ChannelFormat)>,
+    /// Whether the channels hold their formats' precision ([`texturecraft_core::TextureSet::format_precision`]); older templates keep 16 bits
+    pub format_precision: bool,
     /// Shader: PBR specular/glossiness instead of metallic/roughness.
     pub spec_gloss: bool,
     pub parallax: bool,
     pub ior: f32,
+    pub ior_specular: bool,
     pub scatter_color: [f32; 3],
     pub scatter_radius: f32,
 }
@@ -48,9 +51,11 @@ impl Default for ProjectTemplate {
             resolution: 2048,
             normal_format: NormalFormat::OpenGl,
             channels: with_formats(&Channel::DEFAULT_SET),
+            format_precision: false,
             spec_gloss: d.spec_gloss,
             parallax: d.parallax,
             ior: d.ior,
+            ior_specular: d.ior_specular,
             scatter_color: d.scatter_color,
             scatter_radius: d.scatter_radius,
         }
@@ -116,7 +121,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Project templates",
             [],
             None,
-            "{} → [{name, label, builtin, resolution, normalFormat, channels: [ids], specGloss}]",
+            "{} → [{name, label, builtin, resolution, normalFormat, channels: [ids], specGloss, iorSpecular}]",
             always,
             list
         ),
@@ -189,28 +194,37 @@ impl Session {
         matches.next().is_none().then(|| template.clone())
     }
 
-    /// Start this (new, unpainted) project from template `t`: its channels on every texture set
-    /// and layer, normal format and shader settings. The resolution is the caller's choice.
-    pub fn apply_template(&mut self, t: &ProjectTemplate) {
-        let p = &mut self.doc.project;
-        p.normal_format = t.normal_format;
-        let d = &mut p.display;
-        (d.spec_gloss, d.parallax, d.ior, d.scatter_color, d.scatter_radius) = (t.spec_gloss, t.parallax, t.ior, t.scatter_color, t.scatter_radius);
-        for ts in 0..p.texture_sets.len() {
-            if let Some(set) = p.texture_sets.get_mut(ts) {
-                set.channels = t.channels.clone();
+    /// Apply the template's channels and shader settings to a new, unpainted project.
+    /// The caller chooses the texture set resolution.
+    pub fn apply_template(&mut self, template: &ProjectTemplate) {
+        let project = &mut self.doc.project;
+        project.normal_format = template.normal_format;
+
+        let display = &mut project.display;
+        display.spec_gloss = template.spec_gloss;
+        display.parallax = template.parallax;
+        display.ior = template.ior;
+        display.ior_specular = template.ior_specular;
+        display.scatter_color = template.scatter_color;
+        display.scatter_radius = template.scatter_radius;
+
+        for set_index in 0..project.texture_sets.len() {
+            if let Some(set) = project.texture_sets.get_mut(set_index) {
+                set.channels = template.channels.clone();
+                set.format_precision = template.format_precision;
             }
-            let wanted: Vec<Channel> = t.channels.iter().map(|(c, _)| *c).collect();
-            for (id, _) in p.walk(ts) {
-                if let Ok(l) = p.layer_mut(id) {
-                    let mode = if l.is_group() { texturecraft_core::BlendMode::Passthrough } else { texturecraft_core::BlendMode::Normal };
-                    l.channels.retain(|c, _| wanted.contains(c));
-                    for c in &wanted {
-                        l.channels.entry(*c).or_insert(ChannelBlend { mode, opacity: 1.0 });
+
+            for (id, _) in project.walk(set_index) {
+                if let Ok(layer) = project.layer_mut(id) {
+                    let mode = if layer.is_group() { texturecraft_core::BlendMode::Passthrough } else { texturecraft_core::BlendMode::Normal };
+                    layer.channels.retain(|channel, _| template.channels.iter().any(|(wanted, _)| channel == wanted));
+                    for &(channel, _) in &template.channels {
+                        layer.channels.entry(channel).or_insert(ChannelBlend { mode, opacity: 1.0 });
                     }
                 }
             }
         }
+
         self.touched();
         self.modified = false;
     }
@@ -277,6 +291,7 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
             "normalFormat": if t.normal_format == NormalFormat::DirectX { "directX" } else { "openGl" },
             "channels": t.channels.iter().map(|(c, _)| c.id()).collect::<Vec<_>>(),
             "specGloss": t.spec_gloss,
+            "iorSpecular": t.ior_specular,
         })
     };
     Ok(json!(builtin_templates().iter().map(|t| entry(t, true)).chain(s.templates.list.iter().map(|t| entry(t, false))).collect::<Vec<_>>()))
@@ -293,9 +308,11 @@ fn save(session: &mut Session, params: &Value) -> Result<Value> {
         resolution: set.resolution,
         normal_format: project.normal_format,
         channels: set.channels.clone(),
+        format_precision: set.format_precision,
         spec_gloss: display.spec_gloss,
         parallax: display.parallax,
         ior: display.ior,
+        ior_specular: display.ior_specular,
         scatter_color: display.scatter_color,
         scatter_radius: display.scatter_radius,
     };
@@ -429,6 +446,25 @@ mod tests {
         assert_eq!(s.doc.project.texture_sets[0].resolution, 2048);
         assert!(s.doc.project.display.spec_gloss);
         assert!(execute(&mut s, "project.new", &json!({"template": "nope"})).is_err());
+    }
+
+    #[test]
+    fn a_template_keeps_the_channel_formats_picked_in_the_set_it_was_saved_from() {
+        let dir = std::env::temp_dir().join(format!("tc_template_formats_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+        s.load_templates(dir.clone());
+        execute(&mut s, "textureSet.channel.format", &json!({"channel": "roughness", "format": "L8"})).unwrap();
+        execute(&mut s, "project.template.save", &json!({"name": "Eight bit roughness"})).unwrap();
+
+        let mut fresh = Session::new_project("f", texturecraft_geom::primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+        fresh.load_templates(dir.clone());
+        execute(&mut fresh, "project.new", &json!({"template": "Eight bit roughness"})).unwrap();
+        let held = |session: &Session, channel: Channel| session.doc.project.texture_sets[0].formats().into_iter().find(|(c, _)| *c == channel).map(|(_, f)| f);
+
+        assert_eq!(held(&fresh, Channel::Roughness), held(&s, Channel::Roughness));
+        assert_eq!(held(&fresh, Channel::Metallic), held(&s, Channel::Metallic), "the other channels keep 16 bits");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
