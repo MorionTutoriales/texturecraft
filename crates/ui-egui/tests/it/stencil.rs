@@ -1,5 +1,4 @@
-//! The Projection tool's stencil: an Assets image dropped on its slot, position fields and a reset in the tool panel,
-//! S + Shift + left-drag to turn it in snapped steps, and the 2D view saying that projection paints in the 3D view
+//! The brush tools' stencil: an Assets image dropped on its slot, position fields, Tiling mode and the section reset in the tool panel, S + Shift + left-drag to turn it in snapped steps, the 2D view saying that projection paints in the 3D view, and no stencil while the quick mask is painted
 
 use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, vec2};
@@ -11,27 +10,50 @@ use texturecraft_ui_egui::TextureCraftApp;
 use texturecraft_ui_egui::shelf::{Asset, ShelfDrag};
 use texturecraft_ui_egui::state::ViewLayout;
 
+use crate::{BAKE_RESOLUTION, REDRAW_FRAMES, STARTUP_FRAMES, TEXTURE_RESOLUTION};
+
 /// The sample project with the Projection tool equipped, and an imported image's resource name
 fn projection_app() -> (Harness<'static, TextureCraftApp>, String) {
-    let mut session = texturecraft_engine::sample_session(256, 64).unwrap();
+    tool_app(Tool::Projection)
+}
+
+/// Window the stencil tests run in
+const WINDOW_SIZE: egui::Vec2 = vec2(1600.0, 960.0);
+
+/// Side of the plain white image imported for the stencil
+const IMAGE_SIZE: u32 = 4;
+
+/// The sample project with `tool` equipped and its Stencil section in view, and an imported image's resource name
+fn tool_app(tool: Tool) -> (Harness<'static, TextureCraftApp>, String) {
+    let mut session = texturecraft_engine::sample_session(TEXTURE_RESOLUTION, BAKE_RESOLUTION).unwrap();
     let mut png = Vec::new();
-    image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 255, 255, 255])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let white = image::RgbaImage::from_pixel(IMAGE_SIZE, IMAGE_SIZE, image::Rgba([255, 255, 255, 255]));
+    white.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
     let name = session.import_resource_bytes("logo.png", png).unwrap();
-    session.tool.tool = Tool::Projection;
-    let mut harness = Harness::builder().with_size(egui::vec2(1600.0, 960.0)).build_eframe(|cc| TextureCraftApp::new(cc, session));
+    session.tool.tool = tool;
+
+    let mut harness = Harness::builder()
+        .with_size(WINDOW_SIZE)
+        .with_context_setup(texturecraft_ui_egui::framework::install_headless)
+        .build_eframe(|cc| TextureCraftApp::new(cc, session));
     harness.state_mut().ui.prefs.language = "en".into();
-    harness.run_steps(4);
+    harness.run_steps(STARTUP_FRAMES);
+
+    harness.get_by_role_and_label(Role::Tab, "Stencil").click();
+    harness.run_steps(REDRAW_FRAMES);
     (harness, name)
 }
 
-/// The number field beside a uniquely labelled slider
+/// The number field a click on a slider's value opens, on the slider's line
 fn number_field<'a>(harness: &'a Harness<'_, TextureCraftApp>, label: &str) -> egui_kittest::Node<'a> {
-    let row = harness.get_by_label(label).rect().center().y;
+    let row = harness.get_by_role_and_label(Role::Slider, label).rect().center().y;
     harness.get_all(by().role(Role::TextInput)).find(|node| (node.rect().center().y - row).abs() < 4.0).unwrap()
 }
 
-/// Type a complete value in the number field beside a uniquely labelled slider
+/// Type a complete value in the number field of a uniquely labelled slider
 fn set_number(harness: &mut Harness<'_, TextureCraftApp>, label: &str, value: &str) {
+    harness.get_by_label(&format!("{label} value")).click();
+    harness.run_steps(2);
     let length = number_field(harness, label).value().unwrap().len();
     number_field(harness, label).focus();
     harness.run_steps(2);
@@ -84,8 +106,8 @@ fn an_assets_image_dropped_on_the_stencil_slot_becomes_the_stencil() {
     let (mut harness, name) = projection_app();
     assert!(harness.state().session.tool.stencil.is_none());
 
-    let slot = harness.get_all_by_role(Role::ComboBox).find(|node| node.value().as_deref() == Some("None")).unwrap().rect().center();
-    egui::DragAndDrop::set_payload(&harness.ctx, ShelfDrag { asset: Asset::Texture(name.clone()), label: "Dragged".into() });
+    let slot = harness.get_by_role_and_label(Role::ComboBox, "None").rect().center();
+    egui::DragAndDrop::set_payload(&harness.ctx, ShelfDrag { asset: Asset::Texture(name.clone()), label: "Dragged".into(), thumb: None });
     harness.hover_at(slot);
     harness.run_steps(2);
     harness.event(Event::PointerButton { pos: slot, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
@@ -95,7 +117,7 @@ fn an_assets_image_dropped_on_the_stencil_slot_becomes_the_stencil() {
 }
 
 #[test]
-fn the_position_fields_move_the_stencil_and_reset_puts_it_back() {
+fn the_position_fields_move_the_stencil_and_the_section_reset_puts_it_back() {
     let (mut harness, name) = projection_app();
     texturecraft_engine::execute(
         &mut harness.state_mut().session,
@@ -109,11 +131,11 @@ fn the_position_fields_move_the_stencil_and_reset_puts_it_back() {
     set_number(&mut harness, "Position X", "-0.75");
     let moved = harness.state().session.tool.stencil.clone().unwrap();
     assert_eq!(moved.center, [-0.75, -0.25], "only X changed");
-    harness.get_by_label("Position Y");
+    harness.get_by_role_and_label(Role::Slider, "Position Y");
 
-    harness.get_by_label("Reset stencil").scroll_to_me();
+    harness.get_by_label("Stencil: Reset to defaults").scroll_to_me();
     harness.run_steps(3);
-    harness.get_by_label("Reset stencil").click();
+    harness.get_by_label("Stencil: Reset to defaults").click();
     harness.run_steps(3);
     let reset = harness.state().session.tool.stencil.clone().unwrap();
     assert_eq!((reset.center, reset.scale, reset.rotation), ([0.0, 0.0], 0.8, 0.0));
@@ -121,8 +143,23 @@ fn the_position_fields_move_the_stencil_and_reset_puts_it_back() {
 }
 
 #[test]
+fn the_tiling_mode_list_tiles_the_stencil() {
+    let (mut harness, name) = tool_app(Tool::Paint);
+    texturecraft_engine::execute(&mut harness.state_mut().session, "tool.stencil", &json!({"image": name})).unwrap();
+    harness.run_steps(3);
+
+    harness.get_by_role_and_label(Role::ComboBox, "No Tiling").click();
+    harness.run_steps(3);
+    harness.get_by_label("H and V Tiling").click();
+    harness.run_steps(3);
+
+    assert!(harness.state().session.tool.stencil.as_ref().is_some_and(|stencil| stencil.tile));
+}
+
+/// The Paint tool's stencil turns like the Projection tool's
+#[test]
 fn s_shift_left_drag_turns_the_stencil_in_snapped_steps_without_painting() {
-    let (mut harness, name) = projection_app();
+    let (mut harness, name) = tool_app(Tool::Paint);
     texturecraft_engine::execute(&mut harness.state_mut().session, "tool.stencil", &json!({"image": name})).unwrap();
     harness.run_steps(2);
     let from = harness.state().viewport_rect.center();
@@ -143,6 +180,26 @@ fn s_shift_left_drag_turns_the_stencil_in_snapped_steps_without_painting() {
     assert_ne!(free.rotation % 15.0, 0.0, "a free turn is not snapped: {}", free.rotation);
     assert_eq!(free.center, turned.center);
     assert_eq!(history(&harness), steps);
+}
+
+#[test]
+fn the_stencil_hides_and_stays_put_while_the_quick_mask_is_painted() {
+    let (mut harness, name) = tool_app(Tool::Paint);
+    texturecraft_engine::execute(&mut harness.state_mut().session, "tool.stencil", &json!({"image": name})).unwrap();
+    texturecraft_engine::execute(&mut harness.state_mut().session, "viewport.quickMask", &json!({"enabled": true})).unwrap();
+    texturecraft_engine::execute(&mut harness.state_mut().session, "viewport.quickMask.edit", &json!({"editing": true})).unwrap();
+    harness.run_steps(REDRAW_FRAMES);
+    let from = harness.state().viewport_rect.center();
+    let before = harness.state().session.tool.stencil.clone().unwrap();
+
+    assert!(harness.query_by_role_and_label(Role::Tab, "Stencil").is_none(), "quick mask strokes skip the stencil, so it has no tab");
+    drag_holding(&mut harness, &[Key::S], Modifiers::SHIFT, from, vec2(100.0, -40.0));
+    assert_eq!(harness.state().session.tool.stencil.clone().unwrap().rotation, before.rotation, "S + drag leaves it alone");
+
+    texturecraft_engine::execute(&mut harness.state_mut().session, "viewport.quickMask.edit", &json!({"editing": false})).unwrap();
+    harness.run_steps(REDRAW_FRAMES);
+
+    assert!(harness.query_by_role_and_label(Role::Tab, "Stencil").is_some(), "back when the quick mask is done");
 }
 
 #[test]
@@ -171,4 +228,40 @@ fn the_2d_view_says_projection_paints_in_3d_and_paints_nothing() {
     assert!(!shows_text(&harness, "Projection paints in the 3D view"));
     drag_holding(&mut harness, &[], Modifiers::NONE, from, vec2(60.0, 0.0));
     assert!(history(&harness) > steps, "the paint tool paints there");
+}
+
+#[test]
+fn picking_another_stencil_releases_the_last_ones_overlay_texture() {
+    const OVERLAY_SIDE_PX: u32 = 1024;
+    let (mut harness, _) = tool_app(Tool::Paint);
+    let stencil_textures = |harness: &Harness<'_, TextureCraftApp>| {
+        harness
+            .ctx
+            .tex_manager()
+            .read()
+            .allocated()
+            .filter(|(_, texture)| texture.name.starts_with("stencil:"))
+            .fold((0, 0), |(count, bytes), (_, texture)| (count + 1, bytes + texture.size[0] * texture.size[1] * texture.bytes_per_pixel))
+    };
+
+    // Switch among three full-size overlays
+    for gray in [64, 128, 192] {
+        let mut png = Vec::new();
+        let image = image::RgbaImage::from_pixel(OVERLAY_SIDE_PX, OVERLAY_SIDE_PX, image::Rgba([gray, gray, gray, 255]));
+        image.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let name = harness.state_mut().session.import_resource_bytes(&format!("stencil_{gray}.png"), png).unwrap();
+        texturecraft_engine::execute(&mut harness.state_mut().session, "tool.stencil", &json!({ "image": name })).unwrap();
+        harness.run_steps(REDRAW_FRAMES);
+    }
+
+    let (count, bytes) = stencil_textures(&harness);
+    eprintln!("selected stencil retains {count} texture(s) and {bytes} texture bytes");
+    assert_eq!(count, 1, "only the current stencil keeps its big texture");
+
+    texturecraft_engine::execute(&mut harness.state_mut().session, "tool.stencil", &json!({"clear": true})).unwrap();
+    harness.run_steps(REDRAW_FRAMES);
+
+    let (count, bytes) = stencil_textures(&harness);
+    eprintln!("cleared stencil retains {count} texture(s) and {bytes} texture bytes");
+    assert_eq!(count, 0, "clearing the stencil releases its overlay");
 }
