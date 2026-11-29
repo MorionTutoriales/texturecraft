@@ -301,20 +301,20 @@ pub(crate) const HARD_SHADOW: Color32 = Color32::from_rgb(12, 14, 18);
 /// adds CJK).
 pub fn font_definitions() -> egui::FontDefinitions {
     use std::sync::Arc;
-    let mut fonts = egui::FontDefinitions::default();
-    let face = |style: &str| crate::fonts::CRAFT_FONTS.iter().find(|f| f.family == "Inter" && f.style == style && !f.bytes.is_empty());
+    let mut fonts = crate::fonts::egui_default_definitions();
+    let face = |style: &str| crate::fonts::CRAFT_FONTS.iter().find(|f| f.family == "Inter" && f.style == style && !f.is_empty());
     // Inter is drawn a little under its size, as in VectorCraft: its letters are wide.
-    let inter = |bytes: &'static [u8]| Arc::new(egui::FontData::from_static(bytes).tweak(egui::FontTweak { scale: 0.92, ..Default::default() }));
+    let inter = |face: &crate::fonts::CraftFont| Arc::new(face.font_data().tweak(egui::FontTweak { scale: 0.92, ..Default::default() }));
     let mut semibold = None;
     if let (Some(regular), Some(bold)) = (face("Regular"), face("SemiBold")) {
-        fonts.font_data.insert("inter".into(), inter(regular.bytes));
-        fonts.font_data.insert("inter-semibold".into(), inter(bold.bytes));
+        fonts.font_data.insert("inter".into(), inter(regular));
+        fonts.font_data.insert("inter-semibold".into(), inter(bold));
         if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
             list.insert(0, "inter".into());
         }
         semibold = Some("inter-semibold");
     }
-    egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+    crate::fonts::add_icon_font(&mut fonts);
     // The semibold family: the regular family with its first face swapped for the weight.
     let mut list = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     if let (Some(w), Some(first)) = (semibold, list.first_mut()) {
@@ -324,9 +324,21 @@ pub fn font_definitions() -> egui::FontDefinitions {
     fonts
 }
 
+/// Gives the context `fonts` through the framework runtime, which keeps its layout memory in step with them. The
+/// framework's chrome (the dock, the update dialogs) also draws in the signature and semibold families: signature
+/// takes the proportional faces and semibold TextureCraft's own semibold list. A family left out draws missing-glyph
+/// boxes.
+pub fn load_fonts(ctx: &egui::Context, mut fonts: egui::FontDefinitions) {
+    let proportional = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    let semibold = fonts.families.get(&FontFamily::Name(SEMIBOLD.into())).cloned().unwrap_or_else(|| proportional.clone());
+    fonts.families.insert(craft_ui::fonts::FontRef::signature().family(), proportional);
+    fonts.families.insert(FontFamily::Name(craft_ui::fonts::SEMIBOLD.into()), semibold);
+    craft_ui::fonts::load(ctx, fonts);
+}
+
 /// Install the fonts (once, at startup; the app applies the style from its settings).
 pub fn install(ctx: &egui::Context) {
-    ctx.set_fonts(font_definitions());
+    load_fonts(ctx, font_definitions());
 }
 
 /// Apply brightness `b` and `accent`: store the tokens for [`Tokens::get`] and style egui with
@@ -371,8 +383,18 @@ pub fn apply(ctx: &egui::Context, b: Brightness, accent: Accent) {
         v.selection.stroke = Stroke::new(1.0, t.text_strong);
         v.hyperlink_color = t.accent;
         let w = &mut v.widgets;
-        craft_ui::theme::WidgetPalette { noninteractive: t.panel, inactive: t.button, hovered: t.row_hover, active: t.tool_active, open: t.row_hover }
-            .apply_to(w, t.cr(), Stroke::new(1.0, t.text));
+        for (widget, fill) in [
+            (&mut w.noninteractive, t.panel),
+            (&mut w.inactive, t.button),
+            (&mut w.hovered, t.row_hover),
+            (&mut w.active, t.tool_active),
+            (&mut w.open, t.row_hover),
+        ] {
+            widget.bg_fill = fill;
+            widget.weak_bg_fill = fill;
+            widget.corner_radius = t.cr();
+            widget.fg_stroke = Stroke::new(1.0, t.text);
+        }
 
         // Hovered and pressed lettering, and `RichText::strong` (captions), in the strong colour
         w.hovered.fg_stroke.color = t.text_strong;
@@ -427,7 +449,7 @@ pub fn legible_tint(tint: Color32, background: Color32, text: Color32) -> Color3
 const WCAG_FLARE: f32 = 0.05;
 
 /// The WCAG contrast ratio of two opaque colors (1..21)
-fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+pub(crate) fn contrast_ratio(a: Color32, b: Color32) -> f32 {
     let luminance = |color: Color32| {
         let linear = egui::Rgba::from(color);
 

@@ -36,6 +36,8 @@ const GENERATOR_SET_KEY_PREFIX: &str = "generator-set:";
 const SAVED_FILE_KEY_PREFIX: &str = "saved-";
 /// Largest stencil preview dimension in pixels
 const STENCIL_MAX_SIZE_PX: f32 = 1024.0;
+/// The texture name prefix of a stencil preview
+const STENCIL_KEY_PREFIX: &str = "stencil:";
 /// Big hover previews kept at most (the least recently shown go first)
 const BIG_PREVIEWS_KEPT: usize = 32;
 
@@ -53,6 +55,8 @@ pub struct Thumbs {
     saved_files_epoch: u64,
     images: HashMap<String, (Weak<ImageRes>, TextureHandle)>,
     images_revision: Option<u64>,
+    /// The large preview of the selected stencil, shared by Properties and the viewport
+    stencil: Option<(Weak<ImageRes>, TextureHandle)>,
     preview_session: Option<(u64, u64)>,
     /// Weak identities for images read by configured generator previews
     generator_images: HashMap<String, Weak<ImageRes>>,
@@ -70,6 +74,8 @@ pub struct Thumbs {
     big_shown: VecDeque<String>,
     /// The frame that last took in the worker's results
     received_in_pass: u64,
+    /// Pictures the user picked as asset previews, by file; None for a file that doesn't load
+    custom_previews: HashMap<PathBuf, Option<TextureHandle>>,
     /// Per active generator picture size: the current effect, pending key and last finished picture
     set_pictures: HashMap<(u64, usize), (Option<String>, Option<TextureHandle>)>,
 }
@@ -77,12 +83,14 @@ pub struct Thumbs {
 impl Thumbs {
     /// A larger cached texture of an image resource for the stencil overlay (up to 1024 px)
     pub fn stencil(&mut self, ctx: &egui::Context, name: &str, image: &Arc<ImageRes>) -> TextureHandle {
-        let key = format!("stencil:{name}");
-        if let Some((cached_image, texture)) = self.images.get(&key)
-            && cached_image.ptr_eq(&Arc::downgrade(image))
+        if let Some((cached_image, texture)) = &self.stencil
+            && std::ptr::eq(cached_image.as_ptr(), Arc::as_ptr(image))
         {
             return texture.clone();
         }
+
+        // Release the previous overlay before allocating its replacement
+        self.stencil = None;
 
         let scale = (STENCIL_MAX_SIZE_PX / image.width.max(image.height).max(1) as f32).min(1.0);
         let (w, h) = (((image.width as f32 * scale) as usize).max(1), ((image.height as f32 * scale) as usize).max(1));
@@ -98,8 +106,8 @@ impl Thumbs {
             }
         }
 
-        let texture = ctx.load_texture(key.clone(), color_image, TextureOptions::LINEAR);
-        self.images.insert(key, (Arc::downgrade(image), texture.clone()));
+        let texture = ctx.load_texture(format!("{STENCIL_KEY_PREFIX}{name}"), color_image, TextureOptions::LINEAR_REPEAT);
+        self.stencil = Some((Arc::downgrade(image), texture.clone()));
         texture
     }
 
@@ -147,14 +155,19 @@ impl Thumbs {
         }
 
         self.images_revision = Some(revision);
-        self.images.retain(|key, (cached_image, _)| {
-            let name = key.strip_prefix("stencil:").unwrap_or(key);
-            images.get(name).is_some_and(|image| cached_image.ptr_eq(&Arc::downgrade(image)))
-        });
+        self.images.retain(|name, (cached_image, _)| images.get(name).is_some_and(|image| std::ptr::eq(cached_image.as_ptr(), Arc::as_ptr(image))));
     }
 
     /// Keep project previews only while they refer to current resources or bake maps.
     pub(crate) fn sync_project_previews(&mut self, session: &Session) -> bool {
+        // Clearing the stencil does not advance the session revision
+        if let Some((shown, _)) = &self.stencil {
+            let current = session.tool.stencil.as_ref().and_then(|stencil| session.images.get(&stencil.image));
+            if !current.is_some_and(|image| std::ptr::eq(shown.as_ptr(), Arc::as_ptr(image))) {
+                self.stencil = None;
+            }
+        }
+
         let current = (session.project_id, session.revision);
         let previous = self.preview_session.replace(current);
         if previous == Some(current) {
@@ -314,6 +327,32 @@ impl Thumbs {
         self.rendered.retain(|key, _| current(key));
         self.big_shown.retain(current);
         self.saved_brush_previews.clear();
+        self.custom_previews.clear();
+    }
+
+    /// Release custom textures after their last tile stops using the file
+    pub(crate) fn retain_custom_previews(&mut self, previews: &[crate::shelf_custom_preview::ShelfCustomPreview]) {
+        let in_use: std::collections::HashSet<_> = previews.iter().map(|preview| preview.file.as_path()).collect();
+        self.custom_previews.retain(|file, _| in_use.contains(file.as_path()));
+    }
+
+    /// Load the picture at `file` again next time: the user picked it anew, maybe after changing it
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn forget_custom_preview(&mut self, file: &Path) {
+        self.custom_previews.remove(file);
+    }
+
+    /// The picture at `file` as an asset's custom preview (its centred square), loaded once; None if it doesn't load
+    pub(crate) fn custom_preview(&mut self, ctx: &egui::Context, file: &Path) -> Option<TextureHandle> {
+        self.custom_previews
+            .entry(file.to_path_buf())
+            .or_insert_with(|| {
+                let image = crate::shelf_custom_preview::square(&image::open(file).ok()?);
+                let size = [image.width() as usize, image.height() as usize];
+                let pixels = ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+                Some(ctx.load_texture(format!("custom_preview_{}", file.display()), pixels, TextureOptions::LINEAR))
+            })
+            .clone()
     }
 
     /// Smart mask thumbnail; None until the worker returns it
@@ -479,41 +518,60 @@ impl Thumbs {
     }
 }
 
-/// A small shaded sphere drawn with a vertex-colored mesh (layer thumbnails, previews).
-pub fn paint_sphere(p: &Painter, c: Pos2, r: f32, base: [f32; 3]) {
-    let mut mesh = egui::Mesh::default();
-    let rings = 10;
-    let segs = 28;
+/// Metallic and roughness of a sphere drawn without a material's own values
+pub(crate) const SPHERE_DEFAULT_METALLIC: f32 = 0.0;
+pub(crate) const SPHERE_DEFAULT_ROUGHNESS: f32 = 0.5;
+
+/// Rings and segments per ring of a drawn sphere's mesh
+const SPHERE_RINGS: usize = 10;
+const SPHERE_SEGMENTS: usize = 28;
+
+/// Exposure applied to a drawn sphere's shading before tone mapping
+const SPHERE_EXPOSURE: f32 = 1.4;
+
+/// A small shaded sphere drawn with a vertex-colored mesh (layer thumbnails, previews)
+pub fn paint_sphere(painter: &Painter, center: Pos2, radius: f32, base: [f32; 3]) {
+    paint_material_sphere(painter, center, radius, base, SPHERE_DEFAULT_METALLIC, SPHERE_DEFAULT_ROUGHNESS);
+}
+
+/// [`paint_sphere`] with the material's `metallic` and `roughness` (0..1)
+pub fn paint_material_sphere(painter: &Painter, center: Pos2, radius: f32, base: [f32; 3], metallic: f32, roughness: f32) {
     let color = |dx: f32, dy: f32| {
-        let d2 = (dx * dx + dy * dy).min(1.0);
-        let n = [dx, dy, (1.0 - d2).sqrt()];
-        let s = shade(n, base, 0.0, 0.5).map(|v| (linear_to_srgb(aces(v * 1.4)) * 255.0) as u8);
-        Color32::from_rgb(s[0], s[1], s[2])
+        let distance_squared = (dx * dx + dy * dy).min(1.0);
+        let normal = [dx, dy, (1.0 - distance_squared).sqrt()];
+        let srgb = shade(normal, base, metallic, roughness).map(|linear| (linear_to_srgb(aces(linear * SPHERE_EXPOSURE)) * 255.0) as u8);
+        Color32::from_rgb(srgb[0], srgb[1], srgb[2])
     };
-    mesh.colored_vertex(c, color(0.0, 0.0));
-    for i in 1..=rings {
-        let rr = i as f32 / rings as f32;
-        for j in 0..segs {
-            let a = j as f32 / segs as f32 * std::f32::consts::TAU;
-            let (dx, dy) = (a.cos() * rr, a.sin() * rr);
-            mesh.colored_vertex(Pos2::new(c.x + dx * r, c.y - dy * r), color(dx, dy));
+
+    // A center vertex, then each ring's vertices outwards
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(center, color(0.0, 0.0));
+    for ring in 1..=SPHERE_RINGS {
+        let ring_radius = ring as f32 / SPHERE_RINGS as f32;
+        for segment in 0..SPHERE_SEGMENTS {
+            let angle = segment as f32 / SPHERE_SEGMENTS as f32 * std::f32::consts::TAU;
+            let (dx, dy) = (angle.cos() * ring_radius, angle.sin() * ring_radius);
+            mesh.colored_vertex(Pos2::new(center.x + dx * radius, center.y - dy * radius), color(dx, dy));
         }
     }
-    for j in 0..segs {
-        let (a, b) = (1 + j, 1 + (j + 1) % segs);
-        mesh.add_triangle(0, a as u32, b as u32);
+
+    // A fan from the center to the first ring, then quads between neighbouring rings
+    for segment in 0..SPHERE_SEGMENTS {
+        let (first, next) = (1 + segment, 1 + (segment + 1) % SPHERE_SEGMENTS);
+        mesh.add_triangle(0, first as u32, next as u32);
     }
-    for i in 1..rings {
-        let r0 = 1 + (i - 1) * segs;
-        let r1 = 1 + i * segs;
-        for j in 0..segs {
-            let (a, b) = (r0 + j, r0 + (j + 1) % segs);
-            let (c2, d) = (r1 + j, r1 + (j + 1) % segs);
-            mesh.add_triangle(a as u32, c2 as u32, d as u32);
-            mesh.add_triangle(a as u32, d as u32, b as u32);
+    for ring in 1..SPHERE_RINGS {
+        let inner_start = 1 + (ring - 1) * SPHERE_SEGMENTS;
+        let outer_start = 1 + ring * SPHERE_SEGMENTS;
+        for segment in 0..SPHERE_SEGMENTS {
+            let next_segment = (segment + 1) % SPHERE_SEGMENTS;
+            let (inner, inner_next) = (inner_start + segment, inner_start + next_segment);
+            let (outer, outer_next) = (outer_start + segment, outer_start + next_segment);
+            mesh.add_triangle(inner as u32, outer as u32, outer_next as u32);
+            mesh.add_triangle(inner as u32, outer_next as u32, inner_next as u32);
         }
     }
-    p.add(egui::Shape::mesh(mesh));
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 /// Brush alpha preview drawn as small cells (cheap, no texture).

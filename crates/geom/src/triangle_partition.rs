@@ -20,42 +20,57 @@ pub struct TrianglePartition {
 
 impl TrianglePartition {
     /// Group `material`'s triangles of `mesh`: two triangles join when `edges` names a key for both
-    pub fn new<K: Eq + Hash + Clone>(mesh: &Mesh, material: usize, edges: impl Fn(&Mesh, usize) -> Vec<K>) -> TrianglePartition {
+    pub fn new<K: Eq + Hash>(mesh: &Mesh, material: usize, edges: impl Fn(&Mesh, usize) -> Vec<K>) -> TrianglePartition {
         // Each triangle's edges once, in mesh order so the groups come out the same every time
         let triangles: Vec<u32> = mesh.triangles_of(material).map(|triangle| triangle as u32).collect();
-        let position_of: HashMap<u32, usize> = triangles.iter().enumerate().map(|(position, triangle)| (*triangle, position)).collect();
-        let mut edge_lists: Vec<Vec<K>> = triangles.iter().map(|triangle| edges(mesh, *triangle as usize)).collect();
-        let mut by_edge: HashMap<K, Vec<u32>> = HashMap::new();
-        for (triangle, triangle_edges) in triangles.iter().zip(&edge_lists) {
-            for edge in triangle_edges {
-                by_edge.entry(edge.clone()).or_default().push(*triangle);
+        let mut neighbours = Vec::<Vec<usize>>::new();
+        let mut edge_ids = Vec::new();
+        let mut offsets = Vec::with_capacity(triangles.len() + 1);
+        offsets.push(0);
+
+        // Keep compact edge indices for traversal and release the welding keys before the search
+        {
+            let mut index_by_edge = HashMap::new();
+            for (position, &triangle) in triangles.iter().enumerate() {
+                for edge in edges(mesh, triangle as usize) {
+                    let index = *index_by_edge.entry(edge).or_insert_with(|| {
+                        neighbours.push(Vec::new());
+                        neighbours.len() - 1
+                    });
+                    neighbours[index].push(position);
+                    edge_ids.push(index);
+                }
+                offsets.push(edge_ids.len());
             }
         }
 
         let mut groups = Vec::new();
         let mut group_of = HashMap::with_capacity(triangles.len());
-        for &start in &triangles {
-            if group_of.contains_key(&start) {
+        let mut stack = Vec::new();
+        for (start, &triangle) in triangles.iter().enumerate() {
+            if group_of.contains_key(&triangle) {
                 continue;
             }
 
             let mut members = Vec::new();
-            let mut stack = vec![start];
-            group_of.insert(start, groups.len());
-            while let Some(triangle) = stack.pop() {
-                members.push(triangle);
-                let triangle_edges = position_of.get(&triangle).and_then(|position| edge_lists.get_mut(*position)).map(std::mem::take).unwrap_or_default();
+            stack.push(start);
+            group_of.insert(triangle, groups.len());
+            while let Some(position) = stack.pop() {
+                members.push(triangles[position]);
 
-                // Visit a shared edge once, including when many collapsed faces share the same key
-                for neighbour in triangle_edges.iter().flat_map(|edge| by_edge.remove(edge).into_iter().flatten()) {
-                    if let std::collections::hash_map::Entry::Vacant(entry) = group_of.entry(neighbour) {
-                        entry.insert(groups.len());
-                        stack.push(neighbour);
+                // Visit shared edges once even when many collapsed faces share a key
+                for &edge in &edge_ids[offsets[position]..offsets[position + 1]] {
+                    for neighbour in std::mem::take(&mut neighbours[edge]) {
+                        if let std::collections::hash_map::Entry::Vacant(entry) = group_of.entry(triangles[neighbour]) {
+                            entry.insert(groups.len());
+                            stack.push(neighbour);
+                        }
                     }
                 }
             }
             groups.push(members);
         }
+
         TrianglePartition { groups, group_of }
     }
 
