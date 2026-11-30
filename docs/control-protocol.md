@@ -600,6 +600,15 @@ the mesh. `viewport.frameSelection` (Shift+F) is the same as `target: "selection
 frames the whole mesh. Both return the camera like `camera.get`.
 In the app, `viewport.frame` also resets the 2D view (pan, zoom and rotation), as F does, on the next 2D draw. This happens only when the layout is not `Only3D` and the mode is not `Rendering`; otherwise the previous pan, zoom and rotation stay. In a UV tile set the reset frames tile 1001, or the lowest tile when tile 1001 is absent. The engine alone has no 2D view state.
 
+## Autosave copies
+
+`project.autosaves {dir?}` lists the autosave copies, newest first: `path`, `name`, `modified`
+(RFC 3339, UTC), `savedProject` (the project file the copy was made from; null for a project never
+saved, or a copy without a record) and `newer` (false once that file has been saved after the copy).
+The desktop app lists its own `autosave` folder; elsewhere give `dir`. Automation clients are refused
+`dir`, as every host folder. Beside each copy the app keeps `<copy>.origin.json` with the saved
+project's path.
+
 ## Camera views and projection
 
 `camera.view {view}` looks at the mesh from one side (`front` from +Z, `back`, `left` from -X,

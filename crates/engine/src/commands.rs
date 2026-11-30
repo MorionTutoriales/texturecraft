@@ -31,9 +31,10 @@ impl CommandSpec {
     /// that only return data or do nothing without parameters, and the ones that replace the
     /// open project (the menu asks to save first).
     pub fn bindable(&self) -> bool {
-        const NOT_FROM_A_KEY: [&str; 13] = [
+        const NOT_FROM_A_KEY: [&str; 14] = [
             "project.inspect",
             "project.templates",
+            "project.autosaves",
             "project.new",
             "tool.state",
             "text.fonts",
@@ -137,6 +138,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(crate::uv_tile_cmds::specs());
         v.extend(crate::template_cmds::specs());
         v.extend(crate::project_cmds::specs());
+        v.extend(crate::autosave_cmds::specs());
         v.extend(crate::bake::specs());
         v.extend(crate::bake_preview::specs());
         v.extend(crate::materialx_cmds::specs());
