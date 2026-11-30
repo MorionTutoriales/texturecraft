@@ -74,13 +74,9 @@ mod native {
         newer: bool,
     }
 
-    /// Record beside the autosave `copy` the project file `saved_project` it was made from (None: never saved). A
-    /// project opened from its copy writes back to it, so the record of where it first came from is left as it is
+    /// Record beside the autosave `copy` the project file `saved_project` it was made from (None: never saved)
     pub fn record_origin(copy: &Path, saved_project: Option<&Path>) -> Result<()> {
         let saved_project = saved_project.map(absolute);
-        if saved_project.as_deref() == Some(absolute(copy).as_path()) {
-            return Ok(());
-        }
 
         // A path that is not Unicode cannot be kept in the record: the copy then reads as unsaved, and stays offered
         let record = Record { saved_project: saved_project.and_then(|path| path.to_str().map(str::to_owned)) };

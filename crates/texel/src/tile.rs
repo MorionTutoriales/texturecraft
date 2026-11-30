@@ -62,6 +62,17 @@ impl TileImage {
         self.tile_index(tx, ty).and_then(|i| self.tiles.get(i)).and_then(Option::as_ref)
     }
 
+    /// Identity of the shared tile table: clones share it until one of them writes, so two images
+    /// with the same id hold one allocation (for memory accounting).
+    pub fn table_id(&self) -> usize {
+        Arc::as_ptr(&self.tiles) as usize
+    }
+
+    /// Bytes of the tile table itself (one slot per tile position), not counting the tiles.
+    pub fn table_bytes(&self) -> usize {
+        self.tiles.len().saturating_mul(std::mem::size_of::<Option<TileData>>())
+    }
+
     /// Replace a tile wholesale (None frees it).
     pub fn set_tile(&mut self, tx: u32, ty: u32, data: Option<TileData>) {
         let len = TILE_AREA * self.comps;

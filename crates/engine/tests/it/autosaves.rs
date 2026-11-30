@@ -65,21 +65,6 @@ fn a_copy_is_newer_until_its_project_is_saved_after_it() {
 }
 
 #[test]
-fn writing_back_to_an_opened_copy_keeps_where_it_came_from() {
-    let folder = folder("reopened");
-    let (copy, saved) = (folder.join("hero.tcraft"), folder.join("hero.saved"));
-    written(&saved, Duration::from_secs(60));
-    written(&copy, Duration::ZERO);
-    record_origin(&copy, Some(&saved)).unwrap();
-
-    record_origin(&copy, Some(&copy)).unwrap();
-
-    let copies = listed(&mut session(), json!({"dir": folder}));
-    assert!(copies[0].2.as_deref().is_some_and(|project| project.ends_with("hero.saved")), "{copies:?}");
-    std::fs::remove_dir_all(&folder).unwrap();
-}
-
-#[test]
 fn damaged_records_and_other_files_do_not_hide_a_copy() {
     let folder = folder("damaged");
     written(&folder.join("hero.tcraft"), Duration::ZERO);

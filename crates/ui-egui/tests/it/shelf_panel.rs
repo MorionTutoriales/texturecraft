@@ -19,6 +19,8 @@ const MATERIALS_TYPE: usize = 0;
 const SMART_MASKS_TYPE: usize = 2;
 const BRUSHES_TYPE: usize = 4;
 const ENVIRONMENTS_TYPE: usize = 7;
+/// The type row with no type picked: every type shows
+const EVERY_TYPE: usize = 8;
 /// How far the saved brush's spacing differs from the current brush's, so loading it shows
 const SAVED_SPACING_CHANGE: f32 = 0.25;
 /// Tile columns the reference shows at its panel width
@@ -27,7 +29,10 @@ const REFERENCE_COLUMNS: usize = 4;
 /// The sample project with the shelf on the Materials type
 fn shelf(size: egui::Vec2) -> Harness<'static, TextureCraftApp> {
     let session = texturecraft_engine::sample_session(256, 64).unwrap();
-    let mut harness = Harness::builder().with_size(size).build_eframe(|cc| TextureCraftApp::new(cc, session));
+    let mut harness = Harness::builder()
+        .with_size(size)
+        .with_context_setup(texturecraft_ui_egui::framework::install_headless)
+        .build_eframe(|cc| TextureCraftApp::new(cc, session));
     harness.state_mut().ui.shelf_tab = MATERIALS_TYPE;
     harness.run_steps(4);
     harness
@@ -152,6 +157,8 @@ fn refresh_reads_the_saved_brushes_again() {
     harness.run_steps(1);
 
     button(&harness, "Refresh").click();
+    harness.run_steps(2);
+    button(&harness, "Update Assets panel").click();
     harness.run_steps(3);
 
     assert!(harness.state().session.brush_presets.find("Stale brush marker").is_none(), "the brushes folder was read again");
@@ -201,7 +208,13 @@ fn many_saved_searches_keep_the_path_filter_reachable() {
     harness.state_mut().ui.shelf_panes.saved_searches = true;
     harness.state_mut().ui.shelf_panes.filter_by_path = true;
     harness.state_mut().ui.shelf_saved_searches = (0..100)
-        .map(|index| SavedSearch { name: format!("search {index}"), filter: format!("filter {index}"), tab: MATERIALS_TYPE, path: Vec::new() })
+        .map(|index| SavedSearch {
+            name: format!("search {index}"),
+            filter: format!("filter {index}"),
+            tab: MATERIALS_TYPE,
+            path: Vec::new(),
+            favorites_only: false,
+        })
         .collect();
     harness.run_steps(3);
 
@@ -215,9 +228,16 @@ fn a_long_saved_search_list_can_select_the_last_query() {
     let mut harness = shelf(NARROW_WINDOW);
     harness.state_mut().ui.shelf_panes.saved_searches = true;
     harness.state_mut().ui.shelf_saved_searches = (0..1000)
-        .map(|index| SavedSearch { name: format!("search {index}"), filter: format!("filter {index}"), tab: MATERIALS_TYPE, path: Vec::new() })
+        .map(|index| SavedSearch {
+            name: format!("search {index}"),
+            filter: format!("filter {index}"),
+            tab: MATERIALS_TYPE,
+            path: Vec::new(),
+            favorites_only: false,
+        })
         .collect();
     harness.run_steps(3);
+
     assert!(harness.query_by_label("search 500").is_none(), "offscreen searches do not build rows");
 
     harness.get_by_label("search 0").hover();
@@ -385,10 +405,10 @@ fn the_panes_list_the_reference_rows_and_grey_the_missing_ones() {
         let tops: Vec<f32> = rows.iter().map(|label| latest_node_with_label(&harness, label).rect().top()).collect();
         assert!(tops.windows(2).all(|pair| pair[0] < pair[1]), "{rows:?} run top to bottom: {tops:?}");
     }
-    for label in ["Favorites", "3D Assets", "Flattened layers", "System fonts", "User fonts"] {
+    for label in ["3D Assets", "Flattened layers", "System fonts", "User fonts"] {
         assert!(latest_node_with_label(&harness, label).accesskit_node().is_disabled(), "{label} is greyed");
     }
-    for label in ["All", "All libraries", "Project", "Starter assets", "Your assets"] {
+    for label in ["All", "Favorites", "All libraries", "Project", "Starter assets", "Your assets"] {
         assert!(!latest_node_with_label(&harness, label).accesskit_node().is_disabled(), "{label} works");
     }
     assert!(shows_not_available(&mut harness, "Flattened layers"), "a greyed saved search explains itself");
@@ -455,7 +475,7 @@ fn the_smallest_saved_search_pane_can_scroll_to_and_select_the_last_query() {
     harness.state_mut().ui.shelf_panes.filter_by_path = true;
     harness.state_mut().ui.shelf_panes_split = 0.0;
     harness.state_mut().ui.shelf_saved_searches =
-        vec![SavedSearch { name: "Rust search".into(), filter: "rust".into(), tab: MATERIALS_TYPE, path: Vec::new() }];
+        vec![SavedSearch { name: "Rust search".into(), filter: "rust".into(), tab: MATERIALS_TYPE, path: Vec::new(), favorites_only: false }];
     harness.run_steps(3);
 
     scroll_pane_to_end(&mut harness, "SAVED SEARCHES");
@@ -515,4 +535,112 @@ fn the_splitter_is_exposed_as_a_resizable_control() {
     harness.run_steps(3);
 
     assert!(harness.state().ui.shelf_panes_split > before);
+}
+
+#[test]
+fn the_favorites_search_shows_only_favorites_until_all_is_picked() {
+    let plain = plain_materials();
+    let (favorite, other) = (plain[1].label, plain[0].label);
+    let mut harness = shelf(REFERENCE_WINDOW);
+    harness.state_mut().ui.shelf_panes.saved_searches = true;
+    harness.run_steps(3);
+    button(&harness, favorite).click_secondary();
+    harness.run_steps(3);
+    button(&harness, "Add to favorites").click();
+    harness.run_steps(3);
+
+    button(&harness, "Favorites").click();
+    harness.run_steps(3);
+
+    assert!(harness.query_by_label(favorite).is_some(), "the favorite shows");
+    assert!(harness.query_by_label(other).is_none(), "an asset that is no favorite is hidden");
+    assert!(harness.query_by_label("My brushes").is_none(), "the saved brushes list is no favorite either");
+
+    button(&harness, "All").click();
+    harness.run_steps(3);
+
+    assert!(harness.query_by_label(other).is_some(), "All shows every asset again");
+    assert!(harness.query_by_label("My brushes").is_some(), "All shows the saved brushes list again");
+}
+
+/// The shelf on the Materials type with the first plain material made a favorite through its menu
+fn shelf_with_a_favorite(session: texturecraft_engine::Session) -> Harness<'static, TextureCraftApp> {
+    let favorite = plain_materials()[0].label;
+    let mut harness = Harness::builder()
+        .with_size(REFERENCE_WINDOW)
+        .with_context_setup(texturecraft_ui_egui::framework::install_headless)
+        .build_eframe(|cc| TextureCraftApp::new(cc, session));
+    harness.state_mut().ui.shelf_tab = MATERIALS_TYPE;
+    harness.run_steps(4);
+    button(&harness, favorite).click_secondary();
+    harness.run_steps(3);
+    button(&harness, "Add to favorites").click();
+    harness.run_steps(3);
+    harness
+}
+
+#[test]
+fn a_search_saved_under_favorites_shows_only_favorites_again() {
+    let mut harness = shelf_with_a_favorite(texturecraft_engine::sample_session(256, 64).unwrap());
+    harness.state_mut().ui.shelf_panes.saved_searches = true;
+    harness.run_steps(3);
+    button(&harness, "Favorites").click();
+    harness.run_steps(3);
+    button(&harness, "Save the current search").click();
+    harness.run_steps(2);
+    button(&harness, "All").click();
+    harness.run_steps(3);
+
+    // The saved search lists below the fixed Favorites row, under the same name
+    harness.get_all_by_label("Favorites").last().unwrap().click();
+    harness.run_steps(3);
+
+    assert_eq!(harness.state().ui.shelf_saved_searches.len(), 1);
+    assert!(harness.state().ui.shelf_favorites_only, "the saved search shows only favorites, as when it was saved");
+}
+
+#[test]
+fn hiding_non_applicable_folders_under_favorites_hides_the_folders_of_other_assets() {
+    let mut session = texturecraft_engine::sample_session(256, 64).unwrap();
+    let png = texturecraft_engine::formats::gray16_png(1, 1, [0.5].into_iter()).unwrap();
+    session.import_resource_bytes("photo.png", png).unwrap();
+    let mut harness = shelf_with_a_favorite(session);
+    harness.state_mut().ui.shelf_tab = EVERY_TYPE;
+    harness.state_mut().ui.shelf_favorites_only = true;
+    harness.state_mut().ui.shelf_panes.filter_by_path = true;
+    harness.state_mut().ui.shelf_panes.hide_non_applicable = true;
+    harness.run_steps(4);
+
+    assert!(harness.query_by_label("Starter assets").is_some(), "the favorite's library shows");
+    assert!(harness.query_by_label("Project").is_none(), "the project image is no favorite, so its library hides");
+}
+
+#[test]
+fn the_edge_between_the_panes_and_the_grid_drags_and_the_width_is_saved() {
+    let mut harness = shelf(REFERENCE_WINDOW);
+    harness.state_mut().ui.shelf_panes.saved_searches = true;
+    harness.run_steps(3);
+
+    const DRAG_DISTANCE_POINTS: f32 = 40.0;
+    let (initial_share, edge) = (harness.state().ui.shelf_panes_share, harness.get_by_label("Resize Assets filter panes and grid").rect());
+    let from = edge.center();
+    let to = from + egui::vec2(DRAG_DISTANCE_POINTS, 0.0);
+    harness.hover_at(from);
+    harness.run_steps(1);
+    harness.event(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    harness.run_steps(1);
+    for step in 1..=4 {
+        harness.hover_at(from + (to - from) * (step as f32 / 4.0));
+        harness.run_steps(1);
+    }
+    harness.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    harness.run_steps(3);
+
+    let moved = harness.get_by_label("Resize Assets filter panes and grid").rect();
+    assert!(moved.center().x > edge.center().x, "the edge follows the drag: {edge:?} to {moved:?}");
+    assert!(harness.state().ui.shelf_panes_share > initial_share, "the panes take a larger share");
+
+    let saved = serde_json::to_value(&harness.state().ui).unwrap();
+    let restored: texturecraft_ui_egui::state::UiState = serde_json::from_value(saved).unwrap();
+    assert_eq!(restored.shelf_panes_share, harness.state().ui.shelf_panes_share, "the width is saved");
 }

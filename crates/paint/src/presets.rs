@@ -1,5 +1,5 @@
 //! Built-in brush presets: how a brush strokes (shape, spacing, flow, hardness, jitters, path
-//! following, particles). Applying one keeps the brush's size, alignment, culling, symmetry and
+//! following). Applying one keeps the brush's size, alignment, culling, symmetry and
 //! lazy mouse, so a preset changes the stroke, not the setup.
 
 use crate::brush::{BrushAlpha, BrushSettings};
@@ -22,7 +22,7 @@ impl BrushPreset {
 }
 
 /// `brush` with the stroke of `from` (shape, flow, opacity, spacing, hardness, angle, path
-/// following, jitters, particles and the alpha's parameters): what a preset sets.
+/// following, jitters and the alpha's parameters): what a preset sets.
 pub fn with_stroke_of(brush: &BrushSettings, from: &BrushSettings) -> BrushSettings {
     BrushSettings {
         flow: from.flow,
@@ -39,7 +39,6 @@ pub fn with_stroke_of(brush: &BrushSettings, from: &BrushSettings) -> BrushSetti
         alpha_image: from.alpha_image.clone(),
         alpha_library: from.alpha_library.clone(),
         alpha_params: from.alpha_params,
-        particles: from.particles,
         ..brush.clone()
     }
     .sanitized()
@@ -60,7 +59,7 @@ fn library(b: &mut BrushSettings, id: &str) {
 }
 
 /// Every built-in preset, in shelf order.
-pub const PRESETS: [BrushPreset; 18] = [
+pub const PRESETS: [BrushPreset; 17] = [
     BrushPreset { id: "basic_hard", label: "Basic hard", category: BASIC, recipe: |b| b.hardness = 0.95 },
     BrushPreset { id: "basic_soft", label: "Basic soft", category: BASIC, recipe: |b| (b.hardness, b.flow) = (0.0, 0.6) },
     BrushPreset { id: "airbrush", label: "Airbrush", category: BASIC, recipe: |b| (b.hardness, b.flow, b.spacing) = (0.0, 0.12, 0.04) },
@@ -127,15 +126,6 @@ pub const PRESETS: [BrushPreset; 18] = [
         recipe: |b| {
             library(b, "cracks");
             (b.jitter_angle, b.spacing) = (1.0, 0.9);
-        },
-    },
-    BrushPreset {
-        id: "drips",
-        label: "Drips",
-        category: GRUNGE,
-        recipe: |b| {
-            (b.hardness, b.flow) = (0.7, 0.6);
-            b.particles.enabled = true;
         },
     },
     BrushPreset {

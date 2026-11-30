@@ -53,9 +53,14 @@ impl HeightToNormal {
     }
 
     /// The unit tangent-space normal (OpenGL, +Y up the image) of a height changing by `gx` per texel to the right and `gy` per texel down
-    pub fn normal(&self, [gx, gy]: [f32; 2], res: u32) -> [f32; 3] {
-        let strength = self.strength(res);
-        let (x, y) = (-gx * strength, gy * strength);
+    pub fn normal(&self, slope: [f32; 2], res: u32) -> [f32; 3] {
+        self.normal_for_size(slope, [res; 2])
+    }
+
+    /// The same tangent-space normal for a UV tile with independent width and height
+    pub fn normal_for_size(&self, [gx, gy]: [f32; 2], [width, height]: [u32; 2]) -> [f32; 3] {
+        let strength_per_uv = self.strength(1);
+        let (x, y) = (-gx * (strength_per_uv * width as f32), gy * (strength_per_uv * height as f32));
         let length = (x * x + y * y + 1.0).sqrt();
         if length.is_finite() { [x / length, y / length, 1.0 / length] } else { [0.0, 0.0, 1.0] }
     }

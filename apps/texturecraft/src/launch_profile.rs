@@ -1,126 +1,30 @@
-//! The Launcher's nightly-v1 bootstrap, selected before logging, updates, fonts or saved state.
-//! Stable launches keep their arguments and directory policy unchanged, and no environment is
-//! mutated: the profile is a value this process reads, not a variable it exports.
+//! The Launcher's nightly-v1 bootstrap and direct-launch self-isolation, backed by `craft-nightly`.
+//!
+//! Selected before logging, updates, fonts or saved state. Stable launches keep their arguments and
+//! directory policy unchanged, and no environment is mutated: the profile is a value this process
+//! reads, not a variable it exports.
 
 use std::ffi::OsString;
-use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
 
-pub const VERSION: &str = "nightly-v1";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Profile {
-    Stable,
-    NightlyV1(PathBuf),
-}
-
-impl Profile {
-    pub fn is_nightly(&self) -> bool {
-        matches!(self, Self::NightlyV1(_))
-    }
-
-    pub fn root(&self) -> Option<&Path> {
-        match self {
-            Self::Stable => None,
-            Self::NightlyV1(root) => Some(root),
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct Launch {
-    pub profile: Profile,
-    pub args: Vec<OsString>,
-}
-
-static PROFILE: OnceLock<Profile> = OnceLock::new();
+pub use craft_nightly::{BuildFlavor, Launch, Profile, ProfileError, StartupOptions};
 
 pub fn current() -> &'static Profile {
-    PROFILE.get().unwrap_or(&Profile::Stable)
+    craft_nightly::current().unwrap_or(&Profile::Stable)
 }
 
-pub fn install(profile: Profile) -> Result<(), String> {
-    PROFILE.set(profile).map_err(|_| "the launch profile was already selected".into())
-}
-
-/// Recognize only the agreed literal selector/root pair before `--`. Everything after it is a
-/// file, even when it looks like a profile flag. No filesystem or startup hook runs here.
-pub fn parse(args: Vec<OsString>) -> Result<Launch, String> {
-    let mut selector = None;
-    let mut root = None;
-    let mut other = Vec::new();
-    let mut files = Vec::new();
-    let mut iter = args.iter();
-    let mut delimiter = false;
-    while let Some(arg) = iter.next() {
-        if arg == "--" {
-            delimiter = true;
-            files.extend(iter.cloned());
-            break;
-        }
-        if arg == "--launch-profile" || arg == "--profile-root" {
-            let slot = if arg == "--launch-profile" { &mut selector } else { &mut root };
-            if slot.is_some() {
-                return Err("the profile selector and root must each occur exactly once".into());
-            }
-            let value = iter.next().filter(|v| !v.is_empty()).ok_or("the profile selector/root needs a value")?;
-            if value.to_string_lossy().starts_with("--") {
-                return Err("the profile selector/root needs a value".into());
-            }
-            *slot = Some(value.clone());
-        } else if arg.to_string_lossy().starts_with("--launch-profile=") || arg.to_string_lossy().starts_with("--profile-root=") {
-            return Err("the nightly protocol requires separate literal selector/root argument tokens".into());
-        } else {
-            other.push(arg.clone());
-        }
-    }
-    match (selector, root) {
-        (None, None) => Ok(Launch { profile: Profile::Stable, args }),
-        (Some(version), Some(root)) if version == VERSION => {
-            if !delimiter || !other.is_empty() {
-                return Err("nightly-v1 accepts only its selector/root followed by -- and file names".into());
-            }
-            let root = PathBuf::from(root);
-            if !root.is_absolute() || root.components().any(|c| matches!(c, Component::ParentDir)) {
-                return Err("the nightly profile root must be absolute and contain no parent traversal".into());
-            }
-            Ok(Launch { profile: Profile::NightlyV1(root), args: std::iter::once(OsString::from("--")).chain(files).collect() })
-        }
-        (Some(_), Some(_)) => Err("unsupported launch profile (expected nightly-v1)".into()),
-        _ => Err("--launch-profile and --profile-root must be supplied together".into()),
-    }
-}
-
-/// The Launcher's version check: the selector/root pair followed by exactly `--version` (or `-V`),
-/// answered like a plain version query. Only [`parse`]'s lexical checks apply; the root is never
-/// validated or touched, and `-- --version` stays a file name.
-pub fn version_query(args: &[OsString]) -> bool {
-    let Some((last, pair)) = args.split_last() else { return false };
-    if last != "--version" && last != "-V" {
-        return false;
-    }
-    let lexical = pair.iter().cloned().chain(std::iter::once(OsString::from("--"))).collect();
-    matches!(parse(lexical), Ok(Launch { profile: Profile::NightlyV1(_), args }) if args.len() == 1)
-}
-
-/// Validation finishes before the caller's first startup effect. Stable never calls the nightly
-/// root validator, so its old directory resolution stays unchanged.
-pub fn prepare(mut launch: Launch, validate: impl FnOnce(&Path) -> Result<PathBuf, String>) -> Result<Launch, String> {
-    if let Profile::NightlyV1(root) = &launch.profile {
-        launch.profile = Profile::NightlyV1(validate(root)?);
-    }
-    Ok(launch)
-}
-
-/// Resolve the selected private root before the caller's first startup effect.
-pub fn validate_root(root: &Path, env: impl Fn(&str) -> Option<OsString>, exe: Option<&Path>) -> Result<PathBuf, String> {
-    crate::profile_root::validate(root, env, exe, crate::profile_root::ensure_writable)
+/// Parse startup arguments for `flavor`, validate and prepare the isolated nightly profile root
+/// (self-isolating into `craft_nightly::canonical_profile_root("texturecraft")` on direct nightly
+/// launches, or using the explicit `--launch-profile nightly-v1 --profile-root <dir>` pair), and
+/// install the resolved [`Profile`] into the process-wide `OnceLock`.
+pub fn prepare(flavor: BuildFlavor, args: Vec<OsString>) -> Result<Launch, ProfileError> {
+    let spec = crate::profile_root::spec();
+    craft_nightly::prepare_launch(flavor, &spec, args, &StartupOptions::new())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::path::PathBuf;
 
     fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
@@ -130,88 +34,101 @@ mod tests {
         if cfg!(windows) { r"C:\NightlyData\profiles\texturecraft" } else { "/nightly-data/profiles/texturecraft" }
     }
 
-    fn nightly() -> Vec<OsString> {
-        args(&["--launch-profile", VERSION, "--profile-root", absolute(), "--"])
-    }
-
     #[test]
-    fn stable_arguments_and_directory_policy_are_unchanged() {
+    fn stable_arguments_are_unchanged_and_nightly_flags_are_refused() {
+        let spec = crate::profile_root::spec();
         for argv in [args(&[]), args(&["model.glb"]), args(&["--gpu", "nvidia"]), args(&["--", "--launch-profile", "model.glb"])] {
-            let launch = prepare(parse(argv.clone()).unwrap(), |_| panic!("stable must never validate a nightly root")).unwrap();
-            assert_eq!(launch, Launch { profile: Profile::Stable, args: argv });
+            let launch = craft_nightly::parse_startup(BuildFlavor::Stable, &spec, argv.clone(), &StartupOptions::new()).unwrap();
+            assert_eq!(launch.profile, Profile::Stable);
+            assert_eq!(launch.passthrough_args, argv);
         }
+
+        let nightly_flags = args(&["--launch-profile", craft_nightly::NIGHTLY_V1_CONTRACT, "--profile-root", absolute(), "--"]);
+        let err = craft_nightly::parse_startup(BuildFlavor::Stable, &spec, nightly_flags, &StartupOptions::new()).unwrap_err();
+        assert!(matches!(err, ProfileError::NightlyFlagsInStableBuild));
     }
 
     #[test]
-    fn exact_version_and_root_are_parsed_without_reinterpreting_file_names() {
-        let mut argv = nightly();
-        argv.extend(args(&["--profile-root", "model with spaces.glb"]));
-        let launch = parse(argv).unwrap();
+    fn direct_nightly_launch_self_isolates_to_canonical_root_and_preserves_args() {
+        let spec = crate::profile_root::spec();
+        let expected_root = craft_nightly::canonical_profile_root(crate::profile_root::APP_ID).expect("canonical profile root");
+        let argv = args(&["model.glb", "--gpu", "nvidia"]);
+
+        let launch = craft_nightly::parse_startup(BuildFlavor::NightlyV1, &spec, argv.clone(), &StartupOptions::new()).unwrap();
+        assert_eq!(launch.profile, Profile::NightlyV1(expected_root));
+        assert!(launch.profile.is_nightly());
+        assert_eq!(launch.passthrough_args, argv);
+        assert!(!launch.is_version_query());
+    }
+
+    #[test]
+    fn explicit_launcher_flags_override_canonical_root_and_preserve_files() {
+        let spec = crate::profile_root::spec();
+        let argv = args(&[
+            craft_nightly::LAUNCH_PROFILE_FLAG,
+            craft_nightly::NIGHTLY_V1_CONTRACT,
+            craft_nightly::PROFILE_ROOT_FLAG,
+            absolute(),
+            "--",
+            "--profile-root",
+            "model with spaces.glb",
+        ]);
+
+        let launch = craft_nightly::parse_startup(BuildFlavor::NightlyV1, &spec, argv, &StartupOptions::new()).unwrap();
         assert_eq!(launch.profile, Profile::NightlyV1(PathBuf::from(absolute())));
-        assert_eq!(launch.args, args(&["--", "--profile-root", "model with spaces.glb"]));
+        assert_eq!(launch.passthrough_args, args(&["--profile-root", "model with spaces.glb"]));
     }
 
     #[test]
-    fn missing_duplicate_unknown_and_conflicting_profile_arguments_are_refused() {
+    fn invalid_profile_arguments_are_refused() {
+        let spec = crate::profile_root::spec();
         for argv in [
-            args(&["--launch-profile", VERSION]),
+            args(&["--launch-profile", craft_nightly::NIGHTLY_V1_CONTRACT]),
             args(&["--profile-root", absolute()]),
             args(&["--launch-profile", "future-v2", "--profile-root", absolute(), "--"]),
-            args(&["--launch-profile", VERSION, "--launch-profile", VERSION, "--profile-root", absolute(), "--"]),
-            args(&["--launch-profile", VERSION, "--profile-root", absolute(), "--profile-root", absolute(), "--"]),
-            args(&["--launch-profile", VERSION, "--profile-root", "relative", "--"]),
-            args(&["--launch-profile", VERSION, "--profile-root", "", "--"]),
-            args(&["--launch-profile", VERSION, "--profile-root", absolute(), "--gpu", "nvidia", "--"]),
-            args(&["--launch-profile", VERSION, "--profile-root", absolute()]),
-            args(&["--launch-profile=nightly-v1", "--profile-root", absolute(), "--"]),
-            args(&["--launch-profile", VERSION, "--profile-root=/nightly-data/profiles/texturecraft", "--"]),
+            args(&[
+                "--launch-profile",
+                craft_nightly::NIGHTLY_V1_CONTRACT,
+                "--launch-profile",
+                craft_nightly::NIGHTLY_V1_CONTRACT,
+                "--profile-root",
+                absolute(),
+                "--",
+            ]),
+            args(&["--launch-profile", craft_nightly::NIGHTLY_V1_CONTRACT, "--profile-root", absolute(), "--profile-root", absolute(), "--"]),
+            args(&["--launch-profile", craft_nightly::NIGHTLY_V1_CONTRACT, "--profile-root", "", "--"]),
+            args(&["--gpu", "nvidia", "--launch-profile", craft_nightly::NIGHTLY_V1_CONTRACT, "--profile-root", absolute()]),
         ] {
-            assert!(parse(argv.clone()).is_err(), "{argv:?}");
+            assert!(craft_nightly::parse_startup(BuildFlavor::NightlyV1, &spec, argv.clone(), &StartupOptions::new()).is_err(), "{argv:?}");
         }
     }
 
     #[test]
-    fn the_launcher_version_check_is_a_version_query_only_in_its_exact_form() {
-        let pair = &["--launch-profile", VERSION, "--profile-root", absolute()];
-        let reversed = &["--profile-root", absolute(), "--launch-profile", VERSION];
+    fn version_queries_are_recognized_plain_and_via_launcher() {
+        let spec = crate::profile_root::spec();
         for flag in ["--version", "-V"] {
-            for form in [pair, reversed] {
-                let mut argv = args(form);
-                argv.push(flag.into());
-                assert!(version_query(&argv), "{argv:?}");
+            let plain = craft_nightly::parse_startup(BuildFlavor::NightlyV1, &spec, args(&[flag]), &StartupOptions::new()).unwrap();
+            assert!(plain.is_version_query(), "plain {flag}");
+
+            for header in [
+                ["--launch-profile", craft_nightly::NIGHTLY_V1_CONTRACT, "--profile-root", absolute()],
+                ["--profile-root", absolute(), "--launch-profile", craft_nightly::NIGHTLY_V1_CONTRACT],
+            ] {
+                let mut query = args(&header);
+                query.push(flag.into());
+                assert!(
+                    craft_nightly::parse_startup(BuildFlavor::NightlyV1, &spec, query, &StartupOptions::new()).unwrap().is_version_query(),
+                    "launcher {flag}"
+                );
+                let mut gpu = args(&header);
+                gpu.extend(args(&["--gpu", "nvidia", flag]));
+                let launch = craft_nightly::parse_startup(BuildFlavor::NightlyV1, &spec, gpu, &StartupOptions::new()).unwrap();
+                assert!(!launch.is_version_query());
+                assert_eq!(launch.passthrough_args, args(&["--gpu", "nvidia", flag]));
             }
         }
-        for argv in [
-            args(&["--version"]),
-            args(&["--launch-profile", VERSION, "--profile-root", absolute(), "--", "--version"]),
-            args(&["--launch-profile", VERSION, "--profile-root", absolute(), "--version", "--"]),
-            args(&["--launch-profile", VERSION, "--profile-root", absolute(), "--gpu", "nvidia", "--version"]),
-            args(&["--launch-profile", VERSION, "--profile-root", absolute(), "--version", "--version"]),
-            args(&["--version", "--launch-profile", VERSION, "--profile-root", absolute()]),
-            args(&["--launch-profile", "future-v2", "--profile-root", absolute(), "--version"]),
-            args(&["--launch-profile", VERSION, "--profile-root", "relative", "--version"]),
-            args(&["--launch-profile", VERSION, "--version"]),
-            args(&["--launch-profile", VERSION, "--profile-root", absolute(), "--help"]),
-        ] {
-            assert!(!version_query(&argv), "{argv:?}");
-        }
-        // Outside the query the strict protocol still refuses the version flag.
-        assert!(parse(args(&["--launch-profile", VERSION, "--profile-root", absolute(), "--version"])).is_err());
-    }
 
-    #[test]
-    fn failed_root_validation_never_reaches_startup_or_falls_back_to_stable() {
-        let reached = Cell::new(false);
-        let result = prepare(parse(nightly()).unwrap(), |_| Err("read-only or unsafe profile".into())).map(|_| reached.set(true));
-        assert!(result.is_err());
-        assert!(!reached.get());
-    }
-
-    #[test]
-    fn successful_root_validation_keeps_the_persistent_root_not_the_binary_tag() {
-        let checked = PathBuf::from(absolute()).join("checked");
-        let launch = prepare(parse(nightly()).unwrap(), |_| Ok(checked.clone())).unwrap();
-        assert_eq!(launch.profile.root(), Some(checked.as_path()));
-        assert!(launch.profile.is_nightly());
+        let file_named_version = craft_nightly::parse_startup(BuildFlavor::NightlyV1, &spec, args(&["--", "--version"]), &StartupOptions::new()).unwrap();
+        assert!(!file_named_version.is_version_query());
     }
 }

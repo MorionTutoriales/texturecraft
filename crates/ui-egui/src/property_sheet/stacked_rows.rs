@@ -187,13 +187,14 @@ impl PropertySheet<'_> {
             info: None,
             held: self.held,
             sub_headers: self.sub_headers,
+            widest_digit: self.widest_digit,
             ui: &mut child,
         };
         let result = body(&mut sheet);
-        let PropertySheet { named, seen, card, air_at, drawn_bottom, empty, sections, held, sub_headers, scope, band_scope, .. } = sheet;
+        let PropertySheet { named, seen, card, air_at, drawn_bottom, empty, sections, held, sub_headers, scope, band_scope, widest_digit, .. } = sheet;
         (self.named, self.seen, self.card, self.air_at, self.drawn_bottom, self.empty, self.sections) =
             (named, seen, card, air_at, drawn_bottom, empty, sections);
-        (self.held, self.sub_headers, self.scope, self.band_scope) = (held, sub_headers, scope, band_scope);
+        (self.held, self.sub_headers, self.scope, self.band_scope, self.widest_digit) = (held, sub_headers, scope, band_scope, widest_digit);
 
         let bottom = child.min_rect().bottom().max(top);
         let region = Rect::from_min_max(pos2(self.left, top), pos2(self.right, bottom));
@@ -305,6 +306,7 @@ impl PropertySheet<'_> {
             info: None,
             held: false,
             sub_headers: 0,
+            widest_digit: self.widest_digit,
             ui: &mut second_ui,
         };
         let second_response = second_sheet.dropdown_button(second, &name(second_value), None::<fn(&egui::Painter, Rect)>);
