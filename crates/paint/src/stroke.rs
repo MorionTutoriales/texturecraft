@@ -30,10 +30,15 @@ pub struct SurfaceHit {
 
 /// Pick the mesh at a viewport pixel (origin top-left).
 pub fn pick(ctx: &PickCtx, screen: Vec2) -> Option<SurfaceHit> {
+    pick_filtered(ctx, screen, &|_| true)
+}
+
+/// Pick the nearest triangle accepted by `filter` at a viewport pixel.
+pub fn pick_filtered(ctx: &PickCtx, screen: Vec2, filter: &dyn Fn(u32) -> bool) -> Option<SurfaceHit> {
     let vp = ctx.viewport.max(Vec2::ONE);
     let ndc = Vec2::new(screen.x / vp.x * 2.0 - 1.0, 1.0 - screen.y / vp.y * 2.0);
     let ray = ctx.camera.ray(ndc, vp.x / vp.y);
-    let hit = ctx.bvh.closest(ray.origin, ray.dir, f32::MAX)?;
+    let hit = ctx.bvh.closest_filtered(ray.origin, ray.dir, f32::MAX, filter)?;
     let s = surface_at(ctx.mesh, hit.tri, hit.u, hit.v)?;
     Some(SurfaceHit { pos: s.pos, nrm: s.nrm, tri: hit.tri, uv: s.uv, material: ctx.mesh.material_of(hit.tri as usize).unwrap_or(0), screen })
 }
@@ -113,9 +118,6 @@ impl Stroke {
         }
         let mut out = Vec::new();
         self.feed(ctx, p, pressure, 0, &mut out);
-        if self.settings.particles.enabled {
-            out = out.iter().flat_map(|s| crate::particles::emit(ctx, &self.settings.particles, s)).collect();
-        }
         let mut all = Vec::with_capacity(out.len() * 2);
         for s in out {
             all.push(s);
@@ -125,11 +127,13 @@ impl Stroke {
         all
     }
 
+    /// The stamp radius at `pos` under `pressure`, scaled by its distance from the camera for a screen-space brush
     fn radius_at(&self, ctx: &PickCtx, pos: Vec3, pressure: f32) -> f32 {
-        let p = pressure.clamp(0.0, 1.0);
-        let scale = self.settings.min_size + (1.0 - self.settings.min_size) * p;
-        let r = self.radius * if pressure < 1.0 { scale } else { 1.0 };
-        if self.settings.screen_space { r * (pos.distance(ctx.camera.eye()) / ctx.camera.distance.max(1e-4)) } else { r }
+        // Keeps the screen-space scale finite with the camera on its target
+        const MIN_CAMERA_DISTANCE: f32 = 1e-4;
+
+        let radius = self.radius * self.settings.pressure_size(pressure);
+        if self.settings.screen_space { radius * (pos.distance(ctx.camera.eye()) / ctx.camera.distance.max(MIN_CAMERA_DISTANCE)) } else { radius }
     }
 
     fn feed(&mut self, ctx: &PickCtx, screen: Vec2, pressure: f32, depth: u32, out: &mut Vec<Stamp>) {

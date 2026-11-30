@@ -287,7 +287,7 @@ pub(crate) fn material_maps(mesh: &Mesh, stem: &str, textures: &[Vec<ExportedFil
 
 /// A usdz package: the layer first, every entry stored uncompressed at a 64-byte aligned offset.
 pub(crate) fn usdz(layer_name: &str, layer: &[u8], files: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
-    let mut zip = craft_zip_usdz::Writer::new();
+    let mut zip = craft_zip::Writer::new();
     let err = |e| FormatError::Invalid(format!("usdz package: {e}"));
     for (name, bytes) in std::iter::once((layer_name, layer)).chain(files.iter().map(|(n, b)| (n.as_str(), b.as_slice()))) {
         zip.add_stored_aligned(name, bytes, 64).map_err(err)?;
@@ -386,11 +386,16 @@ fn output_for_slot<'m>(slot: usize, map: &'m MapSpec, set: &TextureSet, format: 
 /// opacity, clear coat and clear coat roughness. Maps with none of them (ambient occlusion,
 /// height, specular/glossiness, baked maps...) bind nothing, and neither do channels the set has
 /// no data for. `project_normal` is the project's normal convention, used by normal maps that
-/// follow it.
+/// follow it. Layered PSD files are omitted.
 pub fn usd_texture_bindings(set: &TextureSet, opts: &ExportOptions, project_normal: NormalFormat, files: &[PlannedFile]) -> Vec<UsdTextureBinding> {
     let mut out: Vec<UsdTextureBinding> = Vec::new();
     let mut seen_maps = Vec::new();
     for file in files {
+        // PSD stores several maps in one file
+        if !file.format.usable_by_usd_asset() {
+            continue;
+        }
+
         // The first tile stands for all the tiles of a map
         if seen_maps.contains(&file.map) {
             continue;
@@ -405,6 +410,7 @@ pub fn usd_texture_bindings(set: &TextureSet, opts: &ExportOptions, project_norm
             (None, None) => file.name.clone(),
             (None, Some(_)) => continue,
         };
+
         let srgb = opts.space_for_map(map, file.format, file.bit_depth) == ColorSpace::Srgb;
         for slot in 0..SLOTS.len() {
             if out.iter().any(|binding| binding.slot == slot) {
@@ -412,7 +418,7 @@ pub fn usd_texture_bindings(set: &TextureSet, opts: &ExportOptions, project_norm
             }
 
             let Some((output, source)) = output_for_slot(slot, map, set, file.format) else { continue };
-            let normal = (slot == 3).then(|| {
+            let normal = (SLOTS[slot].0 == "Normal").then(|| {
                 opts.normal_format.unwrap_or(match source {
                     SourceRef::Virtual { map: VirtualMap::NormalOpenGl, .. } => NormalFormat::OpenGl,
                     SourceRef::Virtual { map: VirtualMap::NormalDirectX, .. } => NormalFormat::DirectX,
@@ -585,6 +591,7 @@ mod texture_binding_tests {
             tile: None,
             udim_name: None,
             warnings: Vec::new(),
+            layers: Vec::new(),
         }
     }
 

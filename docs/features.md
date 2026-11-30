@@ -13,12 +13,13 @@ Everything TextureCraft does today, by area. What's still missing is in [`ROADMA
   and angle.
   **67 procedural brush alphas** in their own shelf tab, or any imported image as the alpha. Every alpha has Parameters (Properties › Alpha): hardness, size X and Y,
   roundness for the Round shape, contrast and invert, with Restore defaults.
-  **18 brush presets** (basic, wear and grunge, details) in the shelf's Brushes tab set the
+  **17 brush presets** (basic, wear and grunge, details) in the shelf's Brushes tab set the
   stroke and keep the size. The Brush section's **Brush presets** popover (and the shelf) also keeps
   your own: save the current brush, click to use it, rename, replace or delete it.
-- **Tools:** paint, eraser, **projection** with image stencils (hold S to move, turn and scale the
-  stencil), polygon fill (triangle, UV island or the whole mesh), **path** (Shift+click places a corner point for hard edges) and **lasso fill**, a
-  **particle brush**, **smudge**, **clone** (V + click sets the source, marked in the 3D and 2D views;
+- **Tools:** paint, eraser, **projection** (paints an image's colors), a **stencil** every brush tool
+  paints through (its gray masks the stroke; hold S to move, turn and scale it; painting the quick mask,
+  or in the 2D UV view with any tool but projection, ignores the stencil), polygon fill (triangle, UV island or the whole mesh), **path** (Shift+click places a corner point for hard edges), **lasso fill**,
+  **smudge**, **clone** (V + click sets the source, marked in the 3D and 2D views;
   an Aligned option keeps or restarts the offset per stroke), material picker, Shift+click straight
   lines (Ctrl+Shift+click snaps them to 15 degree steps), and painting directly in the **2D UV view**.
   Brush, symmetry and the other tool settings stay when you open another project and when you
@@ -45,6 +46,23 @@ Everything TextureCraft does today, by area. What's still missing is in [`ROADMA
   one layer alone in the 3D and 2D views, optionally without its mask (Alt+Shift+click, or
   **Solo layer without its mask**), to judge a material hidden behind a mask. It is only a view:
   the document, the undo history, saving, exporting and baking never see it.
+- **Pick a layer on the model:** hold R over the 3D view, with any tool: a label at the pointer
+  names the top layer laying something down there (the shown channel in a single-channel view)
+  and how many more. Click: one layer there is selected; several open a list at the pointer with
+  each one's thumbnail, name and the channels it changes there, to pick from (Up/Down, Enter, Esc
+  work too). Closed folders holding the picked layer open and its row scrolls into view.
+- **Flatten folder:** a folder's right-click menu (or Ctrl+M) adds a fill layer holding the
+  folder's result as one image per channel, with the folder's mask painted into the new layer's
+  mask; the folder is kept and hidden. Layers that blend over the layers below the folder are baked
+  as they look over them at that moment. Flattening is refused for a texture set with several UV
+  tiles, when an outside layer reads one of the folder's anchor points, or when the resulting
+  values cannot be reproduced within the generated images' value ranges.
+- **Effect rows:** a generator is named after its kind; the cross removes an effect; the menu's
+  Move up / down / to top / to bottom and Alt+Up / Alt+Down reorder its stack.
+- **Smart materials from the Layers panel:** the toolbar's button opens a picker of the built-in
+  and saved smart materials.
+- **Height combination masks** (Add mask menus) also set the layer's height to blend Normal.
+  On an instance, the mask belongs to the instance and the height blend follows the shared content.
 - **Several layers at once:** Shift+click a layer to select the rows from the last clicked one,
   Ctrl+click (Cmd+click on macOS) to add or take out one layer, Ctrl+A (Cmd+A) with the pointer
   over the Layers panel to select every shown row (folder rows and the layers of open folders).
@@ -98,6 +116,15 @@ Everything TextureCraft does today, by area. What's still missing is in [`ROADMA
   and alpha images become the brush alpha. Filter by role or remove selected rows before importing.
   Failed rows stay in the dialog for retry. Color LUT, post effects and asset-library import are
   unavailable. The browser imports images straight from its file picker.
+- **Resources Updater:** the desktop tool shelf lists the project's image resources, with outdated
+  resources first. Filter by status or name, and use *Show in folder* to find a linked file. Images
+  imported from disk through Import resources, PBR folders, MaterialX and mesh map import remember
+  their source file. *Update* and *Update All* reread changed files in one undo step. Layers see the
+  updated image, and an imported mesh map refreshes while it still matches the previous source.
+  *Select new resource* links an image to another file. The list refreshes while the window is open,
+  and a notice offers *Update* when changed files are found on opening a project or regaining focus.
+  Linked MaterialCraft packages appear without a source file. Re-cooking a linked fill layer refreshes
+  its cooked maps.
 - **Your own library:** right-click a layer or folder, choose *Create smart material*, and it
   appears under *My smart materials*, pixels and images included. *Create smart mask* in the same
   menu saves just the layer's mask (all its effects, painted pixels and images); it appears under
@@ -137,8 +164,14 @@ Everything TextureCraft does today, by area. What's still missing is in [`ROADMA
 - **UDIM / UV tiles:** detected on import or switched on later, with a resolution per tile (blurs,
   other filters and height-to-normal slopes keep their size in UV space at any tile resolution)
   and one texture per tile on export (`$udim`).
-- **Texture sets** from 128 to 8192 px per material, resampled when you change them, with 21
-  channel types to add or remove. Show, hide or invert them all at once, or **focus** on the
+- **Texture sets** from 128 to 8192 px per material, square or with a height of their own
+  (`textureSet.resolution {resolution, height}`), resampled when you change them, with 72 channel
+  types to add or remove: the 21 the shader reads, more material channels that are stored and
+  exported, and User0 to User31 (*Add or remove channels*, `textureSet.channels`). Each channel
+  has a storage format (`textureSet.channel.format`), and each set its normal mixing, ambient
+  occlusion mixing, height to normal method and UV padding, across seams (3D) or from island
+  edges (2D) (`textureSet.settings`). Rename a set in the list, or reset it to the mesh
+  material's name. Show, hide or invert them all at once, or **focus** on the
   active one. The project's **normal map format** (OpenGL or DirectX, in Texture Set Settings)
   says how a normal map image set as a mesh map is read, and is the default for export.
 - **Projects** are a single `.tcraft` file: the mesh (with its generated UV layout when *Rebuild mesh UVs* was chosen), every layer (sparse and lossless), baked maps
@@ -164,9 +197,20 @@ Everything TextureCraft does today, by area. What's still missing is in [`ROADMA
   channel with the summary and the message for each failed set.
 - **Live bake preview:** while the app bakes, each mesh map shows on the model as soon as it is
   finished; the bake bar follows the newest map, pins a finished one or shows the material.
+- **Baking Log** at the bottom of Bake mode: the latest bake map by map (Baking Process), the high
+  poly files each set loads (High Poly Parameters) and how parts paired by name (Matching by Name),
+  with an issues filter; a failed or canceled map opens its settings. `bake.log` returns the same rows.
+- **Out-of-date mesh maps:** each bake records what every map was baked from; a map whose mesh, high
+  poly, cage or settings changed since shows a clock in Mesh Map Bakers (`outOfDate` in
+  `project.inspect`), and a generator reading a missing or out-of-date map shows one line with a
+  Bake button.
+- **Auto-rebake:** one map per texture set (`bake.autoRebake`, a row icon in Mesh Map Bakers) is
+  baked again in the background in Bake mode once what it is baked from stops changing. On an
+  eligible map, a skew or cage stroke rebakes the stroke's box and pads the result. The first skew
+  stroke turns it on for the Normal map if the set has no Auto-rebake map.
 - **Export presets** for glTF PBR Metal Roughness, Unreal Engine (packed), Unity HDRP (mask map),
   Unity Standard, Unity URP Lit, USD Preview Surface, Blender (Principled BSDF), Godot 4 (ORM), OpenPBR (with the coat, fuzz,
-  anisotropy, transmission and subsurface maps), separate maps, mesh maps and document channels, in
+  anisotropy, transmission and subsurface maps), Unreal Engine (subsurface profile), glTF specular/glossiness (archived extension), Redshift Standard Material, Roblox SurfaceAppearance, Sketchfab (metalness), separate maps, mesh maps and document channels, in
   PNG, JPEG, JNG, PGM, TGA, TIFF, BMP, WEBP, PSD, EXR or HDR at 8 bits (optionally dithered), 16
   bits or 32-bit float (TIFF, EXR, HDR; 16-bit half float for EXR), with UV padding (dilation,
   infinite, or dilation + diffusion), size override and OpenGL or DirectX normals.
@@ -254,10 +298,17 @@ Everything TextureCraft does today, by area. What's still missing is in [`ROADMA
 
 - **Swap 3D/2D** (F4, Viewport menu and the layout dropdown, rebindable) puts the 2D view on the left and the 3D view on the right in the split layout. Painting, the divider and the views' headers work on both sides, and the choice is kept with the UI state.
 - A modern look in **four brightness levels** (dark, medium dark, medium light and light) with
-  **seven accent colors**, set in Settings › General › Appearance.
+  **seven accent colors**, set for now only through `ui.set` (`prefs.brightness`, `prefs.accent`).
 - **Its own title bar** with the app icon, menus and window buttons on Windows (and on Linux
   desktops that leave the frame to the app, such as GNOME), the macOS traffic lights over the same
-  strip, and Settings › General › Appearance › System title bar for the system's frame instead.
+  strip, and the system's frame instead with `prefs.system_title_bar` through `ui.set` (for now).
+- **A pen on a Linux Wayland desktop** can move the cursor and paint as a pointer through Xwayland.
+  At launch, TextureCraft uses Xwayland when it detects a pen, finds the X11 libraries and the
+  local X server accepts setup. Otherwise it uses native Wayland. Set
+  `TEXTURECRAFT_NATIVE_WAYLAND=1` to keep native Wayland. The Flatpak grants X11 access only as a
+  fallback when Wayland is unavailable. Linux pen pressure is tracked separately in
+  [#818](https://github.com/storytold/texturecraft/pull/818) and
+  [#816](https://github.com/storytold/texturecraft/issues/816).
 - **Dockable, tabbed and floating panels**, saved layouts, and panels that reopen where you closed
   them. The right bar's panels (Export, Log, Display Settings, Shader Settings, History) pop out
   beside it; *Undock* makes one a floating window, and its *Dock* button puts it back on the bar.
@@ -277,21 +328,29 @@ Everything TextureCraft does today, by area. What's still missing is in [`ROADMA
 - **No project at launch**: empty views, panels and toolbars until you create or open one (File ›
   New project, Open, Recent projects, Open sample project); File › Close returns to that state.
 - A **data folder** of your choice for autosaves, smart materials, presets, templates and UI
-  layouts, on any drive (Settings › General › Folders; `Documents/TextureCraft` by default).
+  layouts, on any drive (Settings › General › Files › Data folder, with `Documents/TextureCraft` as
+  the default). Nightly shows its fixed profile path in the same row.
+- **Autosave**: each project keeps its own copy in the data folder's `autosave`, named
+  `<name>-copy-<suffix>.tcraft` after its saved file (or, until it is saved, the project), so projects made from
+  one mesh never overwrite each other's copy. Opening a copy from the current desktop profile's
+  autosave folder starts an unsaved project. Save asks where to keep the recovered work.
 - A **Settings window** (Edit › Settings) with General, Shortcuts and Libraries pages; changes
   apply on OK and Cancel drops them. General holds the language (or the system's), the 3D view's
   rotation, zoom and wheel speeds with inverse directions, GPU or CPU bake rays, resource limits
   (worker threads, cores kept for the UI, RAM while saving, project size on open) and the autosave
-  interval. Shortcuts rebinds any command in the sections Actions, Mouse shortcuts and Modifiers shortcuts (Delete clears a binding, a shared shortcut warns and keeps OK disabled, Reset all to default restores every key); the window reopens on the page it was closed on. Libraries adds or removes folders whose saved smart
+  interval. Reset UI restores the system language. The General page also controls the automatic
+  Bake mode map preview. Shortcuts rebinds any command in the sections Actions, Mouse shortcuts and Modifiers shortcuts (Delete clears a binding, a shared shortcut warns and keeps OK disabled, Reset all to default restores every key); the window reopens on the page it was closed on. Libraries adds or removes folders whose saved smart
   materials and masks the shelf lists.
-- The **shortcut list** (Settings › Shortcuts and Help › Shortcuts list) names the actions as the reference does and starts with its default keys (Switch to baking mode Ctrl+Shift+B, Select next and previous camera `>` and `<`, Viewers layout F1 to F4); Show mesh wireframe is a bindable command.
+- The **shortcut list** (Settings › Shortcuts and Help › Shortcuts list) names the actions as the reference does and starts with its default keys (Switch to baking mode F8, Select next and previous camera `>` and `<`, Viewers layout F1 to F4); Show mesh wireframe is a bindable command.
 - A **shortcut editor** with conflict detection, listing every menu item and every command a key can run (commands that need a path, name or similar are left out), and every shortcut shown in its tooltip.
 - **Help menu:** Release notes... opens the project's releases page. Export log... writes every
   channel to a text file with each entry's recorded UTC time, severity and source. The desktop app asks
   for a destination, and the browser downloads the file.
 - A **History** panel: click any step to go back to it, or forward again to an undone one.
-- **10 languages:** English, French, German, Spanish, Portuguese, Italian, Japanese, Chinese,
-  Korean and Arabic, switchable live.
+- **11 languages:** English, French, German, Spanish, Portuguese, Italian, Russian, Japanese,
+  Chinese, Korean and Arabic, switchable live. A build without the shared craft-i18n catalogs
+  offers English only, and Japanese, Chinese, Korean and Arabic can be picked only where a font
+  for their script is available (craft-fonts or the system's); otherwise they show greyed out.
 - **In the browser:** the same app compiled to WebAssembly, on WebGPU or WebGL2, with touch
   navigation and project open, save and download.
 

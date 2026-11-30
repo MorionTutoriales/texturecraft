@@ -5,13 +5,13 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use texturecraft_compose::{
-    BakedMaps, BelowCache, Composite, PaintTarget, PixelStore, StackKey, StrokePreview, covered_tiles, pad_tiles, stack_reads_neighbours,
+    BakedMaps, BelowCache, Composite, PaddingMaps, PaintTarget, PixelStore, SeamPaddingInput, StackKey, StrokePreview, covered_tiles, pad_tiles,
+    stack_reads_neighbours,
 };
-use texturecraft_core::{Channel, Layer, LayerId, LayerKind, Project, TextureSet};
+use texturecraft_core::{Channel, ChannelFormat, Layer, LayerId, LayerKind, Project, TextureSet, UvPaddingMode};
 use texturecraft_geom::glam::Vec2;
 use texturecraft_geom::{Bvh, Mesh, OrbitCamera, UvGBuffer};
 use texturecraft_paint::{BrushSettings, EyeDepth, Stroke, StrokeCanvas};
-use texturecraft_texel::DilationMap;
 
 use crate::fill_mode::FillMode;
 pub use crate::stencil_look::StencilLook;
@@ -91,6 +91,9 @@ pub struct Document {
     pub resources: BTreeMap<String, Arc<Vec<u8>>>,
     /// High-definition meshes and cage for baking (saved inside the project)
     pub bake_meshes: crate::BakeMeshes,
+    /// Skew and cage paint bounds since each set's last Auto-rebake. Undo restores the bounds
+    /// with their maps. The project file omits these bounds.
+    pub(crate) painted_regions: BTreeMap<usize, crate::bake::PaintedRegion>,
 }
 
 /// Derived per-texture-set data (rebuilt when the mesh or resolution changes).
@@ -98,7 +101,11 @@ pub struct SetCache {
     /// Texels across and down (`TextureSet::size`).
     pub size: (u32, u32),
     pub gbuf: Arc<UvGBuffer>,
-    pub dilation: Arc<DilationMap>,
+    /// The set's UV padding mode and the display padding it gives
+    pub uv_padding: UvPaddingMode,
+    pub padding: Arc<PaddingMaps>,
+    /// The channels' storage formats the composite was made with
+    pub formats: Vec<(Channel, ChannelFormat)>,
     pub covered_tiles: Arc<Vec<(u32, u32)>>,
     pub composite: Composite,
     /// Tiles to recomposite.
@@ -120,15 +127,15 @@ impl SetCache {
     pub(crate) fn new(mesh: &Mesh, ts: &TextureSet) -> SetCache {
         let (w, h) = ts.size();
         let gbuf = UvGBuffer::new(mesh, ts.material, w, h);
-
-        // Padding stays inside each UV tile
-        let dilation = DilationMap::in_blocks(&gbuf.coverage_mask(), w, h, Some(DISPLAY_PADDING), ts.block_resolution());
+        let padding = display_padding(mesh, ts, &gbuf);
         let covered = covered_tiles(&gbuf);
         let all: BTreeSet<(u32, u32)> = texturecraft_compose::all_tiles(w, h).into_iter().collect();
         SetCache {
             size: (w, h),
             gbuf: Arc::new(gbuf),
-            dilation: Arc::new(dilation),
+            uv_padding: ts.uv_padding,
+            padding: Arc::new(padding),
+            formats: ts.formats(),
             covered_tiles: Arc::new(covered),
             composite: Composite { block_scales: ts.block_scales(), ..Composite::with_size(&ts.channel_list(), w, h) },
             dirty: all.clone(),
@@ -140,9 +147,42 @@ impl SetCache {
         }
     }
 
+    fn has_channels(&self, set: &TextureSet) -> bool {
+        if self.composite.channels.len() != set.channels.len() {
+            return false;
+        }
+
+        if self.composite.channels.keys().copied().eq(set.channels.iter().map(|&(channel, _)| channel)) {
+            return true;
+        }
+
+        // Saved sets can list their channels in a different order from the composite
+        let mut present = [false; Channel::ALL.len()];
+        for &(channel, _) in &set.channels {
+            present[channel.index()] = true;
+        }
+
+        self.composite.channels.keys().all(|channel| present[channel.index()])
+    }
+
     pub fn invalidate_all(&mut self) {
         self.dirty.extend(self.covered_tiles.iter().copied());
     }
+}
+
+/// The geometry needed to continue UV padding across the seams of this set
+pub(crate) fn padding_seams<'a>(mesh: &'a Mesh, set: &TextureSet, grid: &'a UvGBuffer) -> Option<SeamPaddingInput<'a>> {
+    if set.uv_padding == UvPaddingMode::Space2d {
+        return None;
+    }
+
+    SeamPaddingInput::of_material(mesh, set.material, &grid.tri)
+}
+
+/// The viewport's padding of `set`, which stays inside each UV tile
+fn display_padding(mesh: &Mesh, set: &TextureSet, grid: &UvGBuffer) -> PaddingMaps {
+    let seams = padding_seams(mesh, set, grid);
+    PaddingMaps::new(set.uv_padding, &grid.coverage_mask(), (grid.width, grid.height), Some(DISPLAY_PADDING), set.block_size(), seams.as_ref())
 }
 
 /// Active tool.
@@ -165,6 +205,12 @@ pub enum Tool {
 impl Tool {
     pub const ALL: [Tool; 9] =
         [Tool::Paint, Tool::Eraser, Tool::Projection, Tool::PolygonFill, Tool::Smudge, Tool::Clone, Tool::ColorPicker, Tool::Path, Tool::GeometryMask];
+
+    /// The brush tools whose strokes the stencil shapes
+    pub fn uses_stencil(self) -> bool {
+        matches!(self, Tool::Paint | Tool::Eraser | Tool::Projection | Tool::Smudge | Tool::Clone)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Tool::Paint => "Paint",
@@ -236,7 +282,7 @@ impl ViewMode {
     }
 }
 
-/// A screen-pinned image for the Projection tool (a stencil).
+/// A screen-pinned image the brush tools paint through (a stencil)
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StencilState {
     /// Image resource name.
@@ -307,7 +353,7 @@ pub struct ToolState {
     /// Polygon fill boxes in the 3D view select only the polygons the camera sees
     #[serde(default = "default_fill_visible_only")]
     pub fill_visible_only: bool,
-    /// Stencil used by the Projection tool.
+    /// Stencil the brush tools paint through (the Projection tool paints its colors)
     #[serde(default)]
     pub stencil: Option<StencilState>,
     /// Placement the next stencil starts with: the last stencil's, kept when the stencil is
@@ -419,10 +465,12 @@ pub(crate) struct ActiveStroke {
     /// What a mask stroke paints, resolved once so staging, preview and commit read one image
     pub mask_gray: texturecraft_compose::MaskGray,
     pub erase: bool,
-    /// Projection tool: the stencil captured with the stroke's camera.
+    /// The stencil captured with the stroke's camera.
     pub stencil: Option<texturecraft_compose::Stencil>,
     /// History snapshot taken when the stroke began.
     pub before: Document,
+    /// Document revision before any edits made during the stroke.
+    pub start_revision: u64,
     pub label: String,
     /// The commit's destination tiles, copied as the stroke reaches them.
     pub staging: texturecraft_paint::Staging,
@@ -483,12 +531,20 @@ pub struct Session {
     pub project_id: u64,
     /// The mesh with its own UVs (`mesh` maps UV-tiled sets into their atlas).
     pub(crate) source: Arc<Mesh>,
+    /// Fingerprint of the bake inputs in `source`, computed on first use
+    pub(crate) low_poly_fingerprint: std::sync::OnceLock<u64>,
+    /// Fingerprint of the packed mesh file, computed only for bakes that read its material colors.
+    pub(crate) low_material_file_fingerprint: std::sync::OnceLock<u64>,
+    /// Skew and cage strokes so far
+    pub(crate) painted_strokes: u64,
     pub bvh: Arc<Bvh>,
     /// Original mesh file (saved inside the project); None for built-in meshes.
-    pub mesh_source: Option<(String, Vec<u8>)>,
+    pub mesh_source: Option<(String, Arc<Vec<u8>>)>,
     pub caches: Vec<SetCache>,
     pub(crate) undo: Vec<(String, Document)>,
     pub(crate) redo: Vec<(String, Document)>,
+    /// New undo steps so far: it moves even when a full history keeps its length
+    steps_added: u64,
     /// Set by [`crate::execute`] from a command's `merge` param: its edits continue the previous
     /// undo step with the same label (a slider drag is one step however many values it applies).
     pub(crate) merge_edits: bool,
@@ -509,6 +565,8 @@ pub struct Session {
     pub solo: Option<crate::Solo>,
     /// The live bake preview while the app bakes (see [`crate::bake_preview`]).
     pub bake_preview: Option<crate::bake_preview::BakePreview>,
+    /// The latest bake, map by map (the Baking Log)
+    pub bake_log: crate::bake::BakeLog,
     /// Viewport size (pixels) used by scripted strokes.
     pub viewport: Vec2,
     pub(crate) stroke: Option<ActiveStroke>,
@@ -520,12 +578,17 @@ pub struct Session {
     pub images: texturecraft_compose::ImageStore,
     /// Resource names whose decoded pixels match a library alpha.
     pub(crate) library_alphas: BTreeSet<String>,
+    /// Resources whose file was read for the Resources Updater, by name: the verdict stays while the file's size and time do
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) resource_checks: std::collections::HashMap<String, crate::resource_check::ResourceCheck>,
     /// Temporary texel mask limiting paint strokes (not saved, not in the history).
     pub quick_mask: crate::quick_mask::QuickMask,
     /// A path sublayer is being repainted from its paths (the only way to paint into one).
     pub(crate) painting_paths: bool,
-    /// Pixels of the paths below the one being edited, so live edits skip repainting them.
+    /// A path sublayer as last painted, so a repaint skips the paths an edit didn't reach.
     pub(crate) path_cache: Option<crate::path_tool::PathCache>,
+    /// Tiles painted since `render_paths` cleared it (the footprint of one path).
+    pub(crate) path_tiles: std::collections::BTreeSet<(u32, u32)>,
     /// A new path's live preview: the path becomes an undo step only when it is applied
     pub(crate) path_draft: Option<crate::path_draft::PathDraft>,
     /// Point changes of the path being edited: (earlier states for undo, undone states for redo)
@@ -536,6 +599,9 @@ pub struct Session {
     /// (see [`crate::commands::check_enabled`]).
     pub project_open: bool,
     pub modified: bool,
+    /// Edits to saved data, independent of viewport and tool changes.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) save_revision: u64,
     /// Bumps on every document change.
     pub revision: u64,
     /// Messages for the UI (status bar / toasts).
@@ -546,7 +612,7 @@ pub struct Session {
     /// are unchanged, so back-to-back dabs start instantly.
     pub(crate) depth_cache: Option<DepthCache>,
     /// Projection fill depth maps shared by this session's tile batches.
-    projector_depth_cache: texturecraft_compose::ProjectorDepthCache,
+    pub(crate) projector_depth_cache: texturecraft_compose::ProjectorDepthCache,
     /// The polygon fill box being dragged
     pub(crate) polygon_fill_drag: Option<crate::polygon_fill_drag::PolygonFillDrag>,
     /// The user's export presets (kept when another project opens).
@@ -580,12 +646,16 @@ impl Session {
             mesh_id: next_mesh_id(),
             project_id: next_mesh_id(),
             source,
+            low_poly_fingerprint: Default::default(),
+            low_material_file_fingerprint: Default::default(),
+            painted_strokes: 0,
             mesh,
             bvh: Arc::new(bvh),
-            mesh_source,
+            mesh_source: mesh_source.map(|(extension, bytes)| (extension, Arc::new(bytes))),
             caches,
             undo: Vec::new(),
             redo: Vec::new(),
+            steps_added: 0,
             merge_edits: false,
             tool: ToolState::default(),
             active_set: 0,
@@ -598,20 +668,26 @@ impl Session {
             view_image: None,
             solo: None,
             bake_preview: None,
+            bake_log: Default::default(),
             viewport: Vec2::new(1280.0, 800.0),
             stroke: None,
             clipboard: None,
             blending_clipboard: None,
             images: Default::default(),
             library_alphas: BTreeSet::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            resource_checks: std::collections::HashMap::new(),
             quick_mask: Default::default(),
             painting_paths: false,
             path_cache: None,
+            path_tiles: Default::default(),
             path_draft: None,
             path_steps: Default::default(),
             path: None,
             project_open: true,
             modified: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            save_revision: 0,
             revision: 1,
             log: crate::log::SessionLog::new(),
             log_id: next_mesh_id(),
@@ -641,6 +717,10 @@ impl Session {
     pub fn switch_to(&mut self, mut next: Session) {
         // Invalidate caches even when both projects were loaded with the same revision
         next.revision = self.revision.wrapping_add(1);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            next.save_revision = self.save_revision.wrapping_add(1);
+        }
 
         next.viewport = self.viewport;
         next.export_presets = std::mem::take(&mut self.export_presets);
@@ -693,6 +773,7 @@ impl Session {
                 pixels: PixelStore::default(),
                 baked: BTreeMap::new(),
                 resources: BTreeMap::new(),
+                painted_regions: Default::default(),
             },
             mesh,
             mesh_source,
@@ -728,7 +809,8 @@ impl Session {
     // -----------------------------------------------------------------------------------------
     // History
 
-    /// Run an undoable edit. On error the document is left untouched.
+    /// Run an undoable edit. On error, or if `f` panics, the document is left untouched (other
+    /// session state, such as the selection, is not restored).
     pub fn edit<T>(&mut self, label: &str, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
         self.edit_merging(label, self.merge_edits, f)
     }
@@ -744,7 +826,18 @@ impl Session {
         self.end_polygon_fill_box();
 
         let before = self.doc.clone();
-        let result = change(self).and_then(|(value, changed)| {
+        // A panic inside `change` must not leave a half-edited document behind: the automation
+        // servers catch panics and keep serving this session. (On wasm a panic aborts, so
+        // there is nothing to restore.)
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| change(self)));
+        let result = match ran {
+            Ok(result) => result,
+            Err(panic) => {
+                self.restore_after_failed_edit(before);
+                std::panic::resume_unwind(panic);
+            }
+        };
+        let result = result.and_then(|(value, changed)| {
             if changed && let Some(id) = self.doc.project.instance_cycle() {
                 return Err(EngineError::Other(format!("instance layer {} would draw itself", id.0)));
             }
@@ -760,13 +853,19 @@ impl Session {
                 Ok(value)
             }
             Err(error) => {
-                self.doc = before;
-
-                // A failed repaint may have cached tiles from the discarded document
-                self.path_cache = None;
+                self.restore_after_failed_edit(before);
                 Err(error)
             }
         }
+    }
+
+    /// Put `before` back after an edit failed or panicked. The edit may have recomposited the
+    /// discarded document (draining the dirty tiles) or cached path tiles from it, so mark what
+    /// differs between the two dirty again, as undo does.
+    fn restore_after_failed_edit(&mut self, before: Document) {
+        let discarded = std::mem::replace(&mut self.doc, before);
+        self.path_cache = None;
+        self.invalidate_changed(&discarded);
     }
 
     pub(crate) fn push_history(&mut self, label: &str, before: Document) {
@@ -785,7 +884,7 @@ impl Session {
         if !self.painting_paths
             && let Some(draft) = self.path_draft.take()
         {
-            self.undo.push((crate::path_tool::NEW_PATH_LABEL.to_string(), draft.base));
+            self.add_step(crate::path_tool::NEW_PATH_LABEL.to_string(), draft.base);
         }
 
         // Point changes of an edited path undo only until another step lands
@@ -793,20 +892,29 @@ impl Session {
             self.path_steps = Default::default();
         }
 
-        self.modified = true;
-        self.revision = self.revision.wrapping_add(1);
+        self.mark_modified();
         if !(merge && self.undo.last().is_some_and(|(l, _)| l == label)) {
-            self.undo.push((label.to_string(), before));
+            self.add_step(label.to_string(), before);
         }
+
+        self.redo.clear();
+    }
+
+    /// Append an undo step, dropping the oldest ones from a full history
+    pub(crate) fn add_step(&mut self, label: String, before: Document) {
+        self.undo.push((label, before));
         let over = self.undo.len().saturating_sub(MAX_HISTORY);
         self.undo.drain(..over);
-        self.redo.clear();
+
+        // A repaint of paths runs strokes on a temporary history, none of which is a step
+        if !self.painting_paths {
+            self.steps_added = self.steps_added.wrapping_add(1);
+        }
     }
 
     /// A change from `other` to the current document that is not an undo step (a path preview)
     pub(crate) fn changed_without_history(&mut self, other: &Document) {
-        self.modified = true;
-        self.revision = self.revision.wrapping_add(1);
+        self.mark_modified();
         self.invalidate_changed(other);
     }
 
@@ -876,6 +984,12 @@ impl Session {
             )
         };
         for (texture_set_index, cache) in self.caches.iter_mut().enumerate() {
+            // Display-only settings change the uploaded textures, not the composite
+            let ao_mixing = |document: &Document| document.project.texture_sets.get(texture_set_index).map(|set| set.ao_mixing);
+            if ao_mixing(previous_document) != ao_mixing(&self.doc) {
+                cache.upload.extend(texturecraft_compose::all_tiles(cache.size.0, cache.size.1));
+            }
+
             if uses_added_resource(texture_set_index) {
                 cache.invalidate_all();
                 continue;
@@ -932,32 +1046,52 @@ impl Session {
 
     /// Mark the document changed and every texture set dirty.
     pub fn touched(&mut self) {
-        self.modified = true;
-        self.revision = self.revision.wrapping_add(1);
+        self.mark_modified();
         self.sync_caches();
         for c in &mut self.caches {
             c.invalidate_all();
         }
     }
 
+    /// Mark saved data changed without invalidating the texture sets.
+    pub fn mark_modified(&mut self) {
+        self.modified = true;
+        self.revision = self.revision.wrapping_add(1);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.save_revision = self.save_revision.wrapping_add(1);
+        }
+    }
+
     /// Make caches agree with the project's texture sets (resolution or channel changes).
     pub fn sync_caches(&mut self) {
-        let sets = self.doc.project.texture_sets.clone();
+        let sets = &self.doc.project.texture_sets;
         self.caches.truncate(sets.len());
-        for (i, ts) in sets.iter().enumerate() {
-            match self.caches.get_mut(i) {
-                Some(c) if c.size == ts.size() => {
-                    let (want, scales) = (ts.channel_list(), ts.block_scales());
-                    if c.composite.channels.keys().copied().collect::<Vec<_>>() != want || c.composite.block_scales != scales {
-                        c.composite = Composite { block_scales: scales, ..Composite::with_size(&want, c.size.0, c.size.1) };
-                        c.upload.extend(texturecraft_compose::all_tiles(c.size.0, c.size.1));
-                        c.invalidate_all();
+        for (index, set) in sets.iter().enumerate() {
+            match self.caches.get_mut(index) {
+                Some(cache) if cache.size == set.size() => {
+                    if cache.uv_padding != set.uv_padding {
+                        cache.uv_padding = set.uv_padding;
+                        cache.padding = Arc::new(display_padding(&self.mesh, set, &cache.gbuf));
+                        cache.invalidate_all();
+                    }
+
+                    if !cache.formats.iter().copied().eq(set.iter_formats()) {
+                        cache.formats = set.formats();
+                        cache.invalidate_all();
+                    }
+
+                    let scales = set.block_scales();
+                    if !cache.has_channels(set) || cache.composite.block_scales != scales {
+                        cache.composite = Composite { block_scales: scales, ..Composite::with_size(&set.channel_list(), cache.size.0, cache.size.1) };
+                        cache.upload.extend(texturecraft_compose::all_tiles(cache.size.0, cache.size.1));
+                        cache.invalidate_all();
                     }
                 }
                 _ => {
-                    let cache = SetCache::new(&self.mesh, ts);
-                    if i < self.caches.len() {
-                        self.caches[i] = cache;
+                    let cache = SetCache::new(&self.mesh, set);
+                    if index < self.caches.len() {
+                        self.caches[index] = cache;
                     } else {
                         self.caches.push(cache);
                     }
@@ -994,10 +1128,27 @@ impl Session {
 
     /// The undone steps, the next one to redo first.
     pub fn redo_labels(&self) -> Vec<String> {
-        self.redo.iter().rev().map(|(l, _)| l.clone()).collect()
+        self.iter_redo_labels().map(str::to_owned).collect()
     }
+
+    /// Borrow undone step labels, with the next step to redo first
+    pub fn iter_redo_labels(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.redo.iter().rev().map(|(label, _)| label.as_str())
+    }
+
+    /// Changes with every new undo step, not when a merged edit continues one
+    pub fn steps_added(&self) -> u64 {
+        self.steps_added
+    }
+
+    /// The done steps, the oldest first
     pub fn history_labels(&self) -> Vec<String> {
-        self.undo.iter().map(|(l, _)| l.clone()).collect()
+        self.iter_history_labels().map(str::to_owned).collect()
+    }
+
+    /// Borrow the labels of completed steps, oldest first
+    pub fn iter_history_labels(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.undo.iter().map(|(label, _)| label.as_str())
     }
 
     /// Undo a point edit, cancel an uncommitted path, or restore a document snapshot, in that order
@@ -1022,6 +1173,7 @@ impl Session {
         let (label, restored) = self.undo.pop().ok_or_else(|| EngineError::Other("nothing to undo".into()))?;
         let current = std::mem::replace(&mut self.doc, restored);
         self.after_history(&current);
+        self.forget_replaced_images(&current);
         self.redo.push((label.clone(), current));
         self.sync_images();
         Ok(label)
@@ -1042,32 +1194,70 @@ impl Session {
         let (label, restored) = self.redo.pop().ok_or_else(|| EngineError::Other("nothing to redo".into()))?;
         let current = std::mem::replace(&mut self.doc, restored);
         self.after_history(&current);
+        self.forget_replaced_images(&current);
         self.undo.push((label.clone(), current));
         self.sync_images();
         Ok(label)
     }
 
     fn after_history(&mut self, other: &Document) {
+        self.follow_renamed_resources(other);
+
         // Pending operations may still hold layer IDs from the discarded snapshot
         self.doc.project.next_id = self.doc.project.next_id.max(other.project.next_id);
-        self.modified = true;
+        self.mark_modified();
 
         // Layers picked together belong to the stack they were picked in
         self.multi.clear();
-        self.revision = self.revision.wrapping_add(1);
         self.invalidate_changed(other);
 
         // An undone add or duplicate takes the selected effect away
-        if let StackTarget::Effect(e) = self.target
-            && self.doc.project.effect(e).is_none()
+        if let StackTarget::Effect(effect_id) = self.target
+            && self.doc.project.effect(effect_id).is_none()
         {
-            let p = &other.project;
-            let content = p.effect(e).and_then(|(owner, _)| p.layers.get(&owner)).is_some_and(|l| l.content_effects.iter().any(|x| x.id == e));
+            let previous_project = &other.project;
+            let content = previous_project
+                .effect(effect_id)
+                .and_then(|(owner, _)| previous_project.layers.get(&owner))
+                .is_some_and(|layer| layer.content_effects.iter().any(|effect| effect.id == effect_id));
             self.target = if content { StackTarget::Content } else { StackTarget::Mask };
         }
+
         let has_mask = self.selected_layer().and_then(|lid| self.doc.project.layer(self.doc.project.mask_owner(lid)).ok()).is_some_and(|l| l.mask.is_some());
         if self.target == StackTarget::Mask && !has_mask {
             self.target = StackTarget::Content;
+        }
+    }
+
+    /// The image names the tools and the 2D view read, which a resource rename follows
+    pub(crate) fn tool_images_mut(&mut self) -> impl Iterator<Item = &mut String> {
+        [
+            self.tool.stencil.as_mut().map(|stencil| &mut stencil.image),
+            self.tool.brush.alpha_image.as_mut(),
+            self.tool.mask_image.as_mut(),
+            self.view_image.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    /// Points tool images at a resource's name on this side of an undone or redone rename
+    fn follow_renamed_resources(&mut self, other: &Document) {
+        let names: Vec<String> = self.tool_images_mut().map(|name| name.clone()).collect();
+        let renames: Vec<(String, String)> = names
+            .into_iter()
+            .filter(|name| !self.doc.resources.contains_key(name))
+            .filter_map(|name| {
+                let bytes = other.resources.get(&name)?;
+                let to = self.doc.resources.iter().find(|(_, here)| Arc::ptr_eq(here, bytes)).map(|(here, _)| here.clone())?;
+                Some((name, to))
+            })
+            .collect();
+
+        for (name, to) in renames {
+            for tool_image in self.tool_images_mut().filter(|tool_image| **tool_image == name) {
+                tool_image.clone_from(&to);
+            }
         }
     }
 
@@ -1190,7 +1380,7 @@ impl Session {
                 );
 
                 // The composited tiles and the neighbours their padding reached change
-                let padded = pad_tiles(&mut cache.composite, &cache.dilation, &tiles);
+                let padded = pad_tiles(&mut cache.composite, &cache.padding, &tiles);
                 cache.upload.extend(tiles.iter().copied().chain(padded));
                 cache.revision = cache.revision.wrapping_add(1);
                 changed = true;

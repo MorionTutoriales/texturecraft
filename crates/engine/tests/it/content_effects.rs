@@ -247,6 +247,42 @@ fn anchor_effects_added_through_instance_validate_against_source() {
 }
 
 #[test]
+fn an_instance_selects_the_effects_of_the_mask_it_draws_with() {
+    let mut s = session();
+    let source = id(execute(&mut s, "layer.add.fill", &json!({"height": 0.5})).unwrap(), "layer");
+    execute(&mut s, "mask.add.black", &Value::Null).unwrap();
+    let source_mask = id(execute(&mut s, "effect.add.generator", &json!({"generator": "position", "level": 0.5})).unwrap(), "effect");
+    let source_content = id(execute(&mut s, "effect.add.filter", &json!({"target": "content", "filter": "invert"})).unwrap(), "effect");
+    let other = id(execute(&mut s, "layer.add.fill", &Value::Null).unwrap(), "layer");
+    execute(&mut s, "mask.add.black", &Value::Null).unwrap();
+    let other_mask = id(execute(&mut s, "effect.add.generator", &json!({"generator": "position", "level": 0.5})).unwrap(), "effect");
+    let instance = id(execute(&mut s, "layer.instance", &json!({"layer": source})).unwrap(), "layer");
+    let select = |s: &mut Session, effect: u64| execute(s, "layer.select", &json!({"layer": instance, "target": effect}));
+
+    // The instance inherits its source mask
+    select(&mut s, source_mask).unwrap();
+
+    assert_eq!(s.selected_layer(), Some(LayerId(instance)));
+    assert_eq!(s.target, StackTarget::Effect(LayerId(source_mask)));
+
+    // The source's content and unrelated layers remain outside the selection
+    for effect in [source_content, other_mask] {
+        let error = select(&mut s, effect).unwrap_err().to_string();
+        assert!(error.contains("an effect id of this layer or of the mask it draws with"), "{error}");
+    }
+    assert_ne!(other, instance);
+
+    // A local mask overrides the source mask
+    execute(&mut s, "layer.select", &json!({"layer": instance})).unwrap();
+    execute(&mut s, "mask.add.black", &Value::Null).unwrap();
+    let own = id(execute(&mut s, "effect.add.generator", &json!({"generator": "position", "level": 0.5})).unwrap(), "effect");
+
+    assert!(select(&mut s, source_mask).is_err());
+    select(&mut s, own).unwrap();
+    assert_eq!(s.target, StackTarget::Effect(LayerId(own)));
+}
+
+#[test]
 fn mask_anchor_points_feed_layers_above_and_folders_take_them() {
     let mut s = session();
     let low = id(execute(&mut s, "layer.add.fill", &json!({"height": 0.5})).unwrap(), "layer");
@@ -654,4 +690,76 @@ fn a_color_histogram_has_its_components_and_luminance() {
     assert_eq!(counts(&histogram["luminance"]), vec![0, texels, 0, 0], "red's luminance is 0.3");
     assert_eq!(counts(&histogram["bins"]), vec![2 * texels, 0, 0, texels]);
     assert!(roughness.get("components").is_none(), "one value has no components");
+}
+
+#[test]
+fn a_named_effect_moves_up_and_down_while_its_layer_content_is_selected() {
+    let mut s = session();
+    let layer = LayerId(id(execute(&mut s, "layer.add.fill", &Value::Null).unwrap(), "layer"));
+    let add = |s: &mut Session| id(execute(s, "effect.add.filter", &json!({"target": "content", "filter": "invert"})).unwrap(), "effect");
+    let (bottom, top) = (add(&mut s), add(&mut s));
+    let order = |s: &Session| s.doc.project.layers[&layer].content_effects.iter().map(|e| e.id.0).collect::<Vec<_>>();
+    execute(&mut s, "layer.select", &json!({"layer": layer.0})).unwrap();
+    s.target = StackTarget::Content;
+
+    execute(&mut s, "effect.moveUp", &json!({"effect": bottom})).unwrap();
+
+    assert_eq!(order(&s), [top, bottom]);
+
+    execute(&mut s, "effect.moveDown", &json!({"effect": bottom})).unwrap();
+
+    assert_eq!(order(&s), [bottom, top]);
+}
+
+#[test]
+fn a_malformed_named_effect_does_not_move_the_selected_effect() {
+    let mut session = session();
+    let layer = id(execute(&mut session, "layer.add.fill", &Value::Null).unwrap(), "layer");
+    let add = |session: &mut Session| id(execute(session, "effect.add.filter", &json!({"target": "content", "filter": "invert"})).unwrap(), "effect");
+    let (bottom, _) = (add(&mut session), add(&mut session));
+    execute(&mut session, "layer.select", &json!({"layer": layer, "target": bottom})).unwrap();
+    let before = session.doc.project.clone();
+
+    let result = execute(&mut session, "effect.moveUp", &json!({"effect": "invalid"}));
+
+    assert!(result.unwrap_err().to_string().contains("must be an effect id"));
+    assert_eq!(session.doc.project, before);
+}
+
+#[test]
+fn copying_a_named_effects_blending_preserves_an_anchor_selection() {
+    let mut session = session();
+    let layer = id(execute(&mut session, "layer.add.fill", &Value::Null).unwrap(), "layer");
+    let filter = id(execute(&mut session, "effect.add.filter", &json!({"target": "content", "filter": "invert"})).unwrap(), "effect");
+    let anchor = id(execute(&mut session, "effect.add.anchor", &json!({"layer": layer})).unwrap(), "effect");
+    execute(&mut session, "layer.select", &json!({"layer": layer, "target": anchor})).unwrap();
+    let selection = session.selected_layer();
+
+    execute(&mut session, "effect.blending.copy", &json!({"effect": filter})).unwrap();
+
+    assert!(session.blending_clipboard.is_some(), "the command copies the named filter's blending");
+    assert_eq!(session.target, StackTarget::Effect(LayerId(anchor)));
+    assert_eq!(session.selected_layer(), selection);
+}
+
+#[test]
+fn successive_effect_steps_can_share_one_undo_step() {
+    let mut session = session();
+    let layer = LayerId(id(execute(&mut session, "layer.add.fill", &Value::Null).unwrap(), "layer"));
+    let add = |session: &mut Session| id(execute(session, "effect.add.filter", &json!({"target": "content", "filter": "invert"})).unwrap(), "effect");
+    let (bottom, middle, top) = (add(&mut session), add(&mut session), add(&mut session));
+    let order = |session: &Session| session.doc.project.layers[&layer].content_effects.iter().map(|effect| effect.id.0).collect::<Vec<_>>();
+    let steps_before = session.history_labels().len();
+
+    execute(&mut session, "effect.moveUp", &json!({"effect": bottom})).unwrap();
+    execute(&mut session, "effect.moveUp", &json!({"effect": bottom, "merge": true})).unwrap();
+    let end = execute(&mut session, "effect.moveUp", &json!({"effect": bottom})).unwrap();
+
+    assert_eq!(order(&session), [middle, top, bottom]);
+    assert_eq!(end, json!({"moved": false}));
+    assert_eq!(session.history_labels().len(), steps_before + 1);
+
+    execute(&mut session, "edit.undo", &Value::Null).unwrap();
+
+    assert_eq!(order(&session), [bottom, middle, top]);
 }

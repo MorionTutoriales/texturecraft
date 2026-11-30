@@ -148,6 +148,11 @@ fn tooltip_of(id: &str) -> Option<&'static str> {
 
 /// Whether an item can run now
 pub fn enabled(app: &TextureCraftApp, id: &str) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.save_job.is_some() && crate::manual_save::is_save(id) {
+        return false;
+    }
+
     if UNAVAILABLE.contains(&id) {
         return false;
     }
@@ -419,7 +424,7 @@ pub fn forwarded_shortcuts(app: &mut TextureCraftApp, ctx: &egui::Context, event
             continue;
         }
         let Some(id) = app.bindings.command_of(&event) else { continue };
-        invoke(app, ctx, effect_command(app, &id));
+        run_shortcut(app, ctx, &id);
     }
 }
 
@@ -452,9 +457,9 @@ fn effect_command<'a>(app: &TextureCraftApp, id: &'a str) -> &'a str {
     }
 }
 
-/// Runs the commands bound to the keys pressed this frame, outside text fields and key capture
+/// Runs the commands bound to the keys pressed this frame, with no widget but the viewport focused, outside key capture
 pub fn shortcuts(app: &mut TextureCraftApp, ctx: &egui::Context) {
-    if crate::keymap::capturing(ctx) || (ctx.memory(|memory| memory.focused().is_some()) && ctx.egui_wants_keyboard_input()) {
+    if crate::keymap::capturing(ctx) || crate::framework::widget_has_keyboard(ctx) {
         return;
     }
 
@@ -463,8 +468,21 @@ pub fn shortcuts(app: &mut TextureCraftApp, ctx: &egui::Context) {
         return;
     }
 
+    // Route unhandled window actions back through the shortcuts and Path tool
+    for (key, taken) in [(Key::Escape, crate::framework::take_window_cancel(ctx)), (Key::Enter, crate::framework::take_window_submit(ctx))] {
+        if taken {
+            let escape = craft_ui::runtime::keys::escape_mods(ctx).filter(|_| key == Key::Escape);
+            ctx.input_mut(|i| {
+                // A submit's Enter had no Ctrl or Cmd; one that came down later in the pass is not its own
+                let (shift, alt) = escape.map_or((i.modifiers.shift, i.modifiers.alt), |held| (held.shift, held.alt));
+                let modifiers = Modifiers { shift, alt, ..Modifiers::NONE };
+                i.events.insert(0, egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers });
+            });
+        }
+    }
+
     // The dispatcher reads clipboard events as shortcuts; a pasted image also means Ctrl+V
-    // Unless bound, Shift+Delete and Shift+Insert become Ctrl+X and Ctrl+V
+    // Unbound Shift+Delete and Shift+Insert use the standard cut and paste shortcuts
     ctx.input_mut(|input| {
         let held = input.modifiers;
         let aliases: Vec<_> = input
@@ -477,14 +495,18 @@ pub fn shortcuts(app: &mut TextureCraftApp, ctx: &egui::Context) {
     });
 
     // Let the innermost popup consume Escape before cancelling the active tool
-    let popup_open = egui::Popup::is_any_open(ctx);
+    // The Output templates drop popup handles Escape outside egui's popup registry
+    let popup_open = egui::Popup::is_any_open(ctx) || app.ui.export.pending_drop.is_some();
     let point_pick_armed = crate::generator_point_pick::armed(ctx).is_some();
     let mut cancel_point_pick = false;
     let picker_open = crate::color_picker::open_window(ctx).is_some();
 
-    let no_widget_focused = ctx.memory(|memory| memory.focused().is_none());
-    #[cfg(not(target_arch = "wasm32"))]
-    let nothing_focused = ctx.memory(|memory| memory.focused().is_none());
+    let nothing_focused = !crate::framework::widget_has_keyboard(ctx);
+
+    // A dialog closes on Escape itself
+    let modal_open = ctx.memory(|memory| memory.top_modal_layer().is_some());
+    let over_set_list = crate::texture_set_list::pointer_over(ctx);
+    let mut set_list_keys = (false, false);
     let log_copies = crate::log_panel::takes_copy(app, ctx);
     let commands_to_invoke = ctx.input_mut(|input| {
         // egui's label selection copies on these events at the end of the frame
@@ -496,13 +518,20 @@ pub fn shortcuts(app: &mut TextureCraftApp, ctx: &egui::Context) {
         // Escape and Enter answer the Reset UI question first, even when a shortcut binds them
         let confirming_reset = app.ui.windows.confirm_reset_ui;
         if confirming_reset && !popup_open {
-            crate::windows::reset_ui_keys(app, input, no_widget_focused);
+            crate::windows::reset_ui_keys(app, input, nothing_focused);
         }
 
         // F2 renames the selected template on Output templates, before its 3D view binding
         if app.ui.windows.export && app.ui.export.tab == 1 && app.ui.export.ask.is_none() && input.consume_key(Modifiers::NONE, Key::F2) {
             app.ui.export.rename_key = true;
         }
+
+        // Keep the texture set list's shortcuts inactive behind a dialog
+        if over_set_list && !modal_open {
+            let menu = input.consume_key(Modifiers::SHIFT, Key::F10) || input.consume_key(Modifiers::NONE, Key::Menu);
+            set_list_keys = (input.consume_key(Modifiers::NONE, Key::F2), menu);
+        }
+
         let commands = app.bindings.dispatch(input);
         for copy in copies {
             if !input.events.contains(&copy) {
@@ -519,11 +548,14 @@ pub fn shortcuts(app: &mut TextureCraftApp, ctx: &egui::Context) {
             app.session.tool.brush.size = (app.session.tool.brush.size * scale).clamp(MIN_BRUSH_SIZE, MAX_BRUSH_SIZE);
         }
 
-        // The open list or the picker window closes on this Escape itself
-        let escape_is_free = !popup_open && !picker_open;
+        let export = &app.ui.export;
+        let escape_is_free = !popup_open && !picker_open && !modal_open;
+
+        // Local export inputs handle Escape during drawing
+        let export_input_active = app.ui.windows.export && (export.field_had_keyboard || export.pending_drop.is_some() || export.renaming.is_some());
         if confirming_reset {
             // Its keys were handled before the shortcuts ran
-        } else if app.ui.export.ask.is_some() && input.consume_key(Modifiers::NONE, Key::Escape) {
+        } else if escape_is_free && export.ask.is_some() && input.consume_key(Modifiers::NONE, Key::Escape) {
             // The Output templates question: Escape answers it with the safe choice
             app.ui.export.ask = None;
         } else if app.ui.windows.project_config.is_some() {
@@ -533,19 +565,28 @@ pub fn shortcuts(app: &mut TextureCraftApp, ctx: &egui::Context) {
         } else if app.ui.windows.import_resources.is_some() {
             #[cfg(not(target_arch = "wasm32"))]
             crate::import_resources::keys_in(app, input, nothing_focused, popup_open);
-        } else if !popup_open && app.picking_color.is_some() && input.consume_key(Modifiers::NONE, Key::Escape) {
+        } else if popup_open || modal_open || export_input_active {
+            // The open list, dialog or export input handles the key
+        } else if escape_is_free && app.layer_pick_list.is_some() && input.consume_key(Modifiers::NONE, Key::Escape) {
+            // The list opens over an armed eyedropper or point pick, so it closes first
+            app.layer_pick_list = None;
+        } else if app.picking_color.is_some() && input.consume_key(Modifiers::NONE, Key::Escape) {
             app.picking_color = None;
-        } else if !popup_open && point_pick_armed && input.consume_key(Modifiers::NONE, Key::Escape) {
+        } else if point_pick_armed && input.consume_key(Modifiers::NONE, Key::Escape) {
             cancel_point_pick = true;
-        } else if escape_is_free && app.properties_popup.is_some() && input.consume_key(Modifiers::NONE, Key::Escape) {
+        } else if !escape_is_free {
+            // The picker window handles the key
+        } else if app.properties_popup.is_some() && input.consume_key(Modifiers::NONE, Key::Escape) {
             app.properties_popup = None;
-        } else if escape_is_free && crate::rail_popup::is_visible(app) && input.consume_key(Modifiers::NONE, Key::Escape) {
+        } else if crate::rail_popup::is_visible(app) && input.consume_key(Modifiers::NONE, Key::Escape) {
             app.ui.rail_panel = None;
-        } else if escape_is_free && app.picking_id_color.is_some() && input.consume_key(Modifiers::NONE, Key::Escape) {
+        } else if app.picking_id_color.is_some() && input.consume_key(Modifiers::NONE, Key::Escape) {
             crate::id_color_pick::IdColorPick::end(app);
-        } else if escape_is_free && app.picking_symmetry_plane && input.consume_key(Modifiers::NONE, Key::Escape) {
+        } else if app.picking_symmetry_plane && input.consume_key(Modifiers::NONE, Key::Escape) {
             app.picking_symmetry_plane = false;
-        } else if escape_is_free && app.ui.mode == Mode::Painting && input.consume_key(Modifiers::NONE, Key::Escape) {
+        } else if app.ui.windows.export {
+            crate::export_window::keys_in(app, input);
+        } else if app.ui.mode == Mode::Painting && input.consume_key(Modifiers::NONE, Key::Escape) {
             app.session.cancel_stroke();
             app.session.cancel_path();
         }
@@ -555,17 +596,23 @@ pub fn shortcuts(app: &mut TextureCraftApp, ctx: &egui::Context) {
     if cancel_point_pick {
         crate::generator_point_pick::set(ctx, None);
     }
+    crate::texture_set_list::take_keys(ctx, set_list_keys.0, set_list_keys.1);
 
     for id in &commands_to_invoke {
-        if matches!(id.as_str(), "layer.copy" | "layer.cut")
-            && let Some(layer) = app.session.selected_layer().and_then(|layer| app.session.doc.project.layers.get(&layer))
-        {
-            // Ctrl+V reaches the app only while the system clipboard holds text or an image
-            ctx.copy_text(layer.name.clone());
-        }
-
-        invoke(app, ctx, effect_command(app, id));
+        run_shortcut(app, ctx, id);
     }
+}
+
+/// Runs the command a shortcut is bound to. A layer copy or cut also puts the layer's name on the system clipboard:
+/// Ctrl+V reaches the app only while that clipboard holds text or an image.
+fn run_shortcut(app: &mut TextureCraftApp, ctx: &egui::Context, id: &str) {
+    if matches!(id, "layer.copy" | "layer.cut")
+        && let Some(layer) = app.session.selected_layer().and_then(|layer| app.session.doc.project.layers.get(&layer))
+    {
+        ctx.copy_text(layer.name.clone());
+    }
+
+    invoke(app, ctx, effect_command(app, id));
 }
 
 /// The desktop and web shells turn Ctrl+C, Ctrl+X and Ctrl+V (and Ctrl+Insert, Shift+Delete,

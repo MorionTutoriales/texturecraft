@@ -9,7 +9,7 @@ use eframe::egui_wgpu::{self, CallbackResources, CallbackTrait, ScreenDescriptor
 use rayon::prelude::*;
 use texturecraft_engine::Session;
 use texturecraft_engine::compose::{DisplayKind, ImageRes, kinds_for, tile_bytes};
-use texturecraft_engine::core::{BakedMap, Channel, LayerId};
+use texturecraft_engine::core::{AoMixing, BakedMap, Channel, LayerId};
 use texturecraft_engine::geom::Mesh;
 use texturecraft_render::{BakeVisualization, CageGeometry, Frame, Renderer, wgpu};
 
@@ -281,6 +281,7 @@ impl GpuLink {
                 let empty = Default::default();
                 let baked = session.doc.baked.get(&texture_set).unwrap_or(&empty);
                 let composite = &cache.composite;
+                let ao_mixing = session.doc.project.texture_sets.get(texture_set).map_or(AoMixing::Multiply, |set| set.ao_mixing);
                 let channels: Vec<Channel> = composite.channels.keys().copied().collect();
                 let sent = self.sent.entry(texture_set).or_default();
                 let kinds: Vec<DisplayKind> =
@@ -292,7 +293,7 @@ impl GpuLink {
                     let bytes: Vec<_> = chunk
                         .par_iter()
                         .flat_map_iter(|&(tile_x, tile_y)| kinds.iter().map(move |&kind| (kind, tile_x, tile_y)))
-                        .map(|(kind, tile_x, tile_y)| (texture_set, kind, tile_x, tile_y, tile_bytes(composite, baked, kind, tile_x, tile_y)))
+                        .map(|(kind, tile_x, tile_y)| (texture_set, kind, tile_x, tile_y, tile_bytes(composite, baked, ao_mixing, kind, tile_x, tile_y)))
                         .collect();
                     queued += bytes.len();
                     out.tiles.extend(bytes);

@@ -10,9 +10,11 @@ use texturecraft_engine::folder_cmds::next_seed;
 
 mod filtering;
 mod gallery;
+mod slider_test_row;
 
 use filtering::Filtering;
 use gallery::Gallery;
+use slider_test_row::SliderTestRow;
 
 /// Width of the Properties panel the mockups are drawn at
 const PANEL_WIDTH: f32 = 300.0;
@@ -1017,6 +1019,74 @@ fn a_ramps_value_ends_on_the_linked_tiling_value() {
     assert_eq!(ramp.right(), tiling.right(), "the ramp's value ends at {}, Tiling's at {}", ramp.right(), tiling.right());
 }
 
+fn value_row_track(harness: &Harness<'_, (SliderTestRow, f32)>) -> Rect {
+    harness.get_by_role_and_label(egui::Role::Slider, "Value").rect()
+}
+
+/// A value gaining a minus sign or digits moves no track (the value column followed the widest number on show)
+#[test]
+fn tracks_stay_put_as_their_values_gain_a_sign_and_digits() {
+    let rows = [
+        (SliderTestRow::Signed, [0.0, -0.88, 0.88, -1.0]),
+        (SliderTestRow::RelativeAngle, [0.0, -88.0, 88.0, -180.0]),
+        (SliderTestRow::Factor, [1.0, 16.0, 0.1, 8.0]),
+        (SliderTestRow::Captioned, [0.0, -888.0, 888.0, -1000.0]),
+    ];
+
+    for (row, [first, rest @ ..]) in rows {
+        let mut harness = builder(Brightness::MediumDark).build_ui_state(SliderTestRow::show, (row, first));
+        harness.run_steps(3);
+        let before = value_row_track(&harness);
+
+        for value in rest {
+            harness.state_mut().1 = value;
+            harness.run_steps(3);
+            assert_eq!(value_row_track(&harness), before, "the {row:?} track moved at {value}");
+        }
+    }
+}
+
+/// A range far past anything readable reserves only so much, and its track still ends in the panel's right half
+#[test]
+fn a_huge_range_leaves_its_track_its_length() {
+    let mut harness = builder(Brightness::MediumDark).build_ui_state(SliderTestRow::show, (SliderTestRow::HugeRange, 1.0));
+    harness.run_steps(3);
+
+    // An inverted track can still report a wide rectangle
+    let track = value_row_track(&harness);
+    assert!(track.right() > PANEL_WIDTH / 2.0, "the track ends at {}", track.right());
+}
+
+/// Dragging back from a value past the track's ends narrows the column only once the drag ends
+#[test]
+fn a_drag_from_a_typed_value_moves_no_track_until_release() {
+    let mut harness = builder(Brightness::MediumDark).build_ui_state(SliderTestRow::show, (SliderTestRow::Factor, 1000.0));
+    harness.run_steps(3);
+    let before = value_row_track(&harness);
+
+    harness.drag_at(before.center());
+
+    // Past egui's longest click, the press becomes a drag
+    harness.run_steps(5);
+
+    assert!(harness.state().1 < 1000.0, "the press moved no value");
+    assert_eq!(value_row_track(&harness), before, "the track moved under the drag");
+
+    // A detached panel redraws between two passes of the held slider
+    let viewport = egui::ViewportId::from_hash_of("floating panel");
+    let floating =
+        egui::RawInput { viewport_id: viewport, viewports: std::iter::once((viewport, egui::ViewportInfo::default())).collect(), ..Default::default() };
+    harness.ctx.run_ui(floating, |_| {}).textures_delta.clear();
+    harness.step();
+
+    assert_eq!(value_row_track(&harness), before, "the floating window changed the held track");
+
+    harness.drop_at(before.center());
+    harness.run_steps(3);
+
+    assert!(value_row_track(&harness).right() > before.right(), "the column stayed wide after the release");
+}
+
 #[test]
 fn a_reopened_editor_starts_a_new_undo_step_after_a_hidden_release() {
     let context = egui::Context::default();
@@ -1040,6 +1110,48 @@ fn a_reopened_editor_starts_a_new_undo_step_after_a_hidden_release() {
     edit(None, false);
 
     assert_eq!(edit(Some(owner), true), Some(false), "a separate press starts an undo step after reopening");
+}
+
+/// Editing one editor after another, a press at a time, keeps the record of the latest press only (it kept one per editor ever dragged)
+#[test]
+fn the_editors_of_earlier_presses_are_forgotten() {
+    const EDITOR_COUNT: usize = 12;
+    let context = egui::Context::default();
+    let button =
+        |pressed| egui::Event::PointerButton { pos: egui::Pos2::ZERO, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+
+    for editor in 0..EDITOR_COUNT {
+        let owner = egui::Id::unique(("distinct editor", editor));
+        for pressed in [true, false] {
+            let input = egui::RawInput { events: vec![button(pressed)], ..Default::default() };
+            context.run_ui(input, |ui| _ = crate::widgets::press_edit(ui, owner, pressed)).textures_delta.clear();
+        }
+    }
+
+    let kept = context.data(|data| data.count::<crate::press_edit::PressEdit>());
+    assert!(kept < 2, "{kept} editor records kept after {EDITOR_COUNT} presses");
+}
+
+/// A floating panel in its own OS window runs a pass of its own between two frames of the main window: the drag stays one undo step
+#[test]
+fn a_drag_stays_one_undo_step_while_another_window_draws() {
+    let context = egui::Context::default();
+    let owner = egui::Id::unique("held editor");
+    let edit = |events| {
+        let mut result = None;
+        let mut output = context.run_ui(egui::RawInput { events, ..Default::default() }, |ui| result = crate::widgets::press_edit(ui, owner, true));
+        output.textures_delta.clear();
+        result
+    };
+    let press = egui::Event::PointerButton { pos: egui::Pos2::ZERO, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
+
+    assert_eq!(edit(vec![press]), Some(false), "the press starts an undo step");
+    let viewport = egui::ViewportId::from_hash_of("floating History");
+    let floating =
+        egui::RawInput { viewport_id: viewport, viewports: std::iter::once((viewport, egui::ViewportInfo::default())).collect(), ..Default::default() };
+    context.run_ui(floating, |_| {}).textures_delta.clear();
+
+    assert_eq!(edit(Vec::new()), Some(true), "the held press continues its undo step");
 }
 
 #[test]

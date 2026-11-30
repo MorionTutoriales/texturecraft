@@ -31,7 +31,7 @@ impl CommandSpec {
     /// that only return data or do nothing without parameters, and the ones that replace the
     /// open project (the menu asks to save first).
     pub fn bindable(&self) -> bool {
-        const NOT_FROM_A_KEY: [&str; 13] = [
+        const NOT_FROM_A_KEY: &[&str] = &[
             "project.inspect",
             "project.templates",
             "project.new",
@@ -43,8 +43,10 @@ impl CommandSpec {
             "textureSet.parts",
             "bake.settings",
             "bake.preview",
+            "bake.log",
             "camera.set",
             "textureSet.settings",
+            "resource.status",
         ];
         const NOTHING_WITHOUT_PARAMS: [&str; 4] = ["layer.blend", "tool.stencil", "tool.fillSelection", "tool.path"];
         !(self.id.ends_with(".list") || NOT_FROM_A_KEY.contains(&self.id) || NOTHING_WITHOUT_PARAMS.contains(&self.id)) && params_all_optional(self.params)
@@ -139,11 +141,13 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(crate::project_cmds::specs());
         v.extend(crate::bake::specs());
         v.extend(crate::bake_preview::specs());
+        v.extend(crate::bake_log_cmds::specs());
         v.extend(crate::materialx_cmds::specs());
         v.extend(crate::pbr_cmds::specs());
         v.extend(crate::file_cmds::specs());
         v.extend(crate::preset_cmds::specs());
         v.extend(crate::resource_cmds::specs());
+        v.extend(crate::resource_update_cmds::specs());
         v.extend(crate::material_lib::specs());
         v.extend(crate::link_cmds::specs());
         v.extend(crate::smart_masks::specs());
@@ -189,6 +193,46 @@ pub fn check_enabled(spec: &CommandSpec, s: &Session) -> std::result::Result<(),
     (spec.enabled)(s)
 }
 
+/// [`check_enabled`] for a run with `params`, checking a command that takes `layer`, or `effect` first, as if the named layer (one drawing the effect) were selected
+fn check_enabled_for(spec: &CommandSpec, s: &mut Session, params: &Value) -> std::result::Result<(), String> {
+    let refused = match check_enabled(spec, s) {
+        Ok(()) => return Ok(()),
+        Err(why) => why,
+    };
+    let id_param = |key: &str| u64p(params, key).map(texturecraft_core::LayerId);
+    let ts = s.ts();
+    let project = &s.doc.project;
+    let in_active_set = |id| project.locate(id).is_some_and(|(found, _, _)| found == ts);
+    let named_layer = id_param("layer").filter(|_| spec.params.contains("layer?")).filter(|id| in_active_set(*id));
+    let named_effect = id_param("effect").filter(|_| spec.params.starts_with("{effect"));
+
+    // An effect's layer may sit in another texture set, drawn here by an instance
+    let layer_drawing_effect = || {
+        let owner = project.effect(named_effect?)?.0;
+        if in_active_set(owner) {
+            return Some(owner);
+        }
+
+        project.texture_set(ts).ok()?.stack.iter().copied().find(|id| project.render_tree(&[*id]).contains(&owner))
+    };
+    let Some(id) = named_layer.or_else(layer_drawing_effect) else { return Err(refused) };
+
+    let selected = s.selected.insert(ts, id);
+    let target = s.target;
+    if let Some(effect) = named_effect {
+        s.target = crate::StackTarget::Effect(effect);
+    }
+
+    let enabled = check_enabled(spec, s);
+
+    s.target = target;
+    match selected {
+        Some(old) => s.selected.insert(ts, old),
+        None => s.selected.remove(&ts),
+    };
+    enabled
+}
+
 pub fn find(id: &str) -> Option<&'static CommandSpec> {
     command_specs().iter().find(|c| c.id == id)
 }
@@ -197,7 +241,7 @@ pub fn find(id: &str) -> Option<&'static CommandSpec> {
 /// `merge: true` its edits continue the previous undo step of the same label (drags).
 pub fn execute(s: &mut Session, id: &str, params: &Value) -> Result<Value> {
     let spec = find(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
-    check_enabled(spec, s).map_err(|why| EngineError::Disabled { cmd: id.to_string(), why })?;
+    check_enabled_for(spec, s, params).map_err(|why| EngineError::Disabled { cmd: id.to_string(), why })?;
     let outer = std::mem::replace(&mut s.merge_edits, boolp(params, "merge").unwrap_or(false));
     let result = (spec.run)(s, params);
     s.merge_edits = outer;
@@ -371,7 +415,18 @@ mod tests {
         ] {
             assert!(!bindable(id), "{id} needs a parameter");
         }
-        for id in ["layer.move", "layer.list", "project.inspect", "edit.history", "export.presets", "tool.state", "project.new", "camera.set", "layer.blend"] {
+        for id in [
+            "layer.move",
+            "layer.list",
+            "project.inspect",
+            "edit.history",
+            "export.presets",
+            "tool.state",
+            "project.new",
+            "camera.set",
+            "layer.blend",
+            "bake.log",
+        ] {
             assert!(!bindable(id), "{id} is a query or has several forms");
         }
     }

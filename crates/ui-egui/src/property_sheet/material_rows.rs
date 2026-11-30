@@ -82,7 +82,7 @@ impl PropertySheet<'_> {
 
     /// Controls the sheet has no row for yet, laid out by egui between the panel's edges
     pub(crate) fn embed<R>(&mut self, body: impl FnOnce(&mut egui::Ui) -> R) -> R {
-        let width = self.right - self.left;
+        let width = (self.right - self.left).max(0.0);
         let top = self.cursor_y();
         let inner = self.ui.horizontal(|ui| {
             ui.add_space(self.left - ui.cursor().left());
