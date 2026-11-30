@@ -171,3 +171,12 @@ fn a_malformed_angle_fade_leaves_the_brush_unchanged() {
     assert!(execute(&mut session, "tool.brush", &json!({"size": 50, "angleFade": "steep"})).is_err());
     assert_eq!(session.tool.brush, before);
 }
+
+#[test]
+fn removed_particle_settings_reject_the_whole_brush_update() {
+    let mut session = another_project();
+    let before = session.tool.brush.clone();
+
+    assert!(execute(&mut session, "tool.brush", &json!({"size": 50, "particles": {"enabled": true}})).is_err());
+    assert_eq!(session.tool.brush, before);
+}

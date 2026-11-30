@@ -1,5 +1,4 @@
-//! The Path tool (stroked and filled paths, 3D and 2D) and the particle brush, driven through
-//! engine commands the way agents paint.
+//! The Path tool (stroked and filled paths, 3D and 2D) and brush symmetry, driven through commands.
 
 use serde_json::{Value, json};
 use texturecraft_engine::core::Channel;
@@ -137,37 +136,6 @@ fn wall() -> Mesh {
     m.normals.iter_mut().for_each(|n| *n = Vec3::Z);
     m.tangents.iter_mut().for_each(|t| *t = Vec4::new(1.0, 0.0, 0.0, 1.0));
     m
-}
-
-/// Painted texel rows (v) after one particle dab at the wall's center.
-fn particle_rows() -> Vec<u32> {
-    let mut s = session(wall());
-    execute(&mut s, "tool.brush", &json!({"size": 10, "particles": {"enabled": true, "count": 6, "lifetime": 40, "gravity": 1.5}})).unwrap();
-    let hit = s.pick(Vec2::new(200.0, 200.0), s.viewport).unwrap();
-    assert!((hit.uv.y - 0.5).abs() < 0.02, "{hit:?}");
-    execute(&mut s, "tool.stroke", &json!({"points": [[200, 200]]})).unwrap();
-    let mut rows = Vec::new();
-    for y in 0..RES as u32 {
-        for x in 0..RES as u32 {
-            let c = s.caches[0].composite.value(Channel::BaseColor, x, y);
-            if c[0] > 0.85 && c[1] < 0.5 {
-                rows.push(y);
-            }
-        }
-    }
-    rows
-}
-
-#[test]
-fn particle_brush_paints_below_the_start_and_is_deterministic() {
-    let rows = particle_rows();
-    assert!(!rows.is_empty());
-    let start = (0.5 * RES) as u32;
-    let lowest = rows.iter().max().copied().unwrap();
-    let highest = rows.iter().min().copied().unwrap();
-    assert!(lowest > start + 40, "trails run down the wall: {lowest}");
-    assert!(highest + 20 > start, "nothing well above the start: {highest}");
-    assert_eq!(rows, particle_rows());
 }
 
 #[test]

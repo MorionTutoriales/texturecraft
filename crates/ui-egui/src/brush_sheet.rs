@@ -41,11 +41,8 @@ const POSITION_JITTER_PERCENT_RANGE: RangeInclusive<f32> = 0.0..=400.0;
 
 const PERCENT_RANGE: RangeInclusive<f32> = 0.0..=100.0;
 
-/// The ranges of Stamp depth, Gravity, particles per stamp, and a particle's lifetime in steps
+/// The range of Stamp depth
 const STAMP_DEPTH_RANGE: RangeInclusive<f32> = 0.05..=4.0;
-const GRAVITY_RANGE: RangeInclusive<f32> = 0.0..=2.0;
-const PARTICLE_COUNT_RANGE: RangeInclusive<f32> = 1.0..=16.0;
-const PARTICLE_LIFETIME_RANGE: RangeInclusive<f32> = 1.0..=128.0;
 
 /// Width of the brush presets list
 const PRESETS_WIDTH: f32 = 230.0;
@@ -142,19 +139,6 @@ pub(crate) fn brush_section(app: &mut TextureCraftApp, sheet: &mut PropertySheet
         projection_rows(sheet, brush, &tokens);
     }
 
-    let particles = &mut brush.particles;
-    let band = sheet.band(tr("Particles"), false, Some(*particles != defaults.particles), None);
-    if band.reset {
-        *particles = defaults.particles;
-    }
-    if band.open {
-        sheet.info(tr("Paint slides down the surface"));
-        sheet.toggle(tr("Particle brush"), &mut particles.enabled);
-        whole_slider(sheet, tr("Count per stamp"), &mut particles.count, PARTICLE_COUNT_RANGE);
-        whole_slider(sheet, tr("Lifetime (steps)"), &mut particles.lifetime, PARTICLE_LIFETIME_RANGE);
-        sheet.slider(tr("Gravity"), &mut particles.gravity, GRAVITY_RANGE, 2);
-    }
-
     *brush = brush.sanitized();
 }
 
@@ -224,14 +208,6 @@ fn pen_percent_slider(sheet: &mut PropertySheet<'_>, label: &str, fraction: &mut
     let mut shown = *fraction * 100.0;
     if sheet.pen_slider(label, &mut shown, percent, 0, None).0.is_some() {
         *fraction = shown / 100.0;
-    }
-}
-
-/// A count on a slider of whole numbers
-fn whole_slider(sheet: &mut PropertySheet<'_>, label: &str, count: &mut u32, range: RangeInclusive<f32>) {
-    let mut shown = *count as f32;
-    if sheet.slider(label, &mut shown, range, 0).is_some() {
-        *count = shown.round() as u32;
     }
 }
 

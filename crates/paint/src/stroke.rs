@@ -118,9 +118,6 @@ impl Stroke {
         }
         let mut out = Vec::new();
         self.feed(ctx, p, pressure, 0, &mut out);
-        if self.settings.particles.enabled {
-            out = out.iter().flat_map(|s| crate::particles::emit(ctx, &self.settings.particles, s)).collect();
-        }
         let mut all = Vec::with_capacity(out.len() * 2);
         for s in out {
             all.push(s);

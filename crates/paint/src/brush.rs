@@ -270,25 +270,6 @@ impl Symmetry {
     }
 }
 
-/// Particle brush: every stamp emits particles that slide down the surface under gravity
-/// (world −Y), painting small dabs along their tracks instead of the stamp itself.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Particles {
-    pub enabled: bool,
-    /// Particles per stamp.
-    pub count: u32,
-    /// Simulation steps per particle (one dab each).
-    pub lifetime: u32,
-    /// Distance slid per step, relative to the particle size (0 = particles stay put).
-    pub gravity: f32,
-}
-
-impl Default for Particles {
-    fn default() -> Self {
-        Particles { enabled: false, count: 4, lifetime: 24, gravity: 1.0 }
-    }
-}
-
 /// Brush parameters (the "Brush" properties section plus tool-bar values).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BrushSettings {
@@ -337,8 +318,6 @@ pub struct BrushSettings {
     pub symmetry: Symmetry,
     /// Size in screen space (constant on screen) instead of world space.
     pub screen_space: bool,
-    #[serde(default)]
-    pub particles: Particles,
 }
 
 impl Default for BrushSettings {
@@ -368,7 +347,6 @@ impl Default for BrushSettings {
             depth: 1.0,
             symmetry: Symmetry::default(),
             screen_space: false,
-            particles: Particles::default(),
         }
     }
 }
@@ -411,12 +389,6 @@ impl BrushSettings {
                 offset: self.symmetry.offset.map(|value| clamp_finite(value, -MAX_SYMMETRY_OFFSET, MAX_SYMMETRY_OFFSET, 0.0)),
                 angle_span: clamp_finite(self.symmetry.angle_span, 0.0, FULL_TURN_DEGREES, FULL_TURN_DEGREES),
                 ..self.symmetry
-            },
-            particles: Particles {
-                enabled: self.particles.enabled,
-                count: self.particles.count.clamp(1, 16),
-                lifetime: self.particles.lifetime.clamp(1, 128),
-                gravity: clamp_finite(self.particles.gravity, 0.0, 2.0, 1.0),
             },
             ..self.clone()
         }

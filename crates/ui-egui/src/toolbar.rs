@@ -333,11 +333,8 @@ fn tool_controls(app: &mut TextureCraftApp, ui: &mut egui::Ui, tokens: &Tokens) 
                 }
             }
 
-            ui.separator();
-            if icon_button(ui, ic::CLOUD_RAIN, tr("Particle brush: particles slide down the surface"), brush.particles.enabled, button_size).clicked() {
-                brush.particles.enabled = !brush.particles.enabled;
-            }
             if crate::symmetry::applies_to(tool) {
+                ui.separator();
                 crate::symmetry::toolbar_controls(app, ui);
             }
 

@@ -2,7 +2,7 @@
 
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
-use texturecraft_engine::paint::{Alignment, BrushAlpha, BrushSettings, Particles, Symmetry};
+use texturecraft_engine::paint::{Alignment, BrushAlpha, BrushSettings, Symmetry};
 use texturecraft_ui_egui::TextureCraftApp;
 
 /// The default window; Properties shows only the top of the brush there, so lower bands are scrolled to
@@ -18,7 +18,7 @@ const SETTLE_FRAMES: usize = 3;
 type SectionReset = fn(&mut BrushSettings, &BrushSettings);
 
 /// Each band's title, a label shown only while it is open, whether it starts open, and its reset
-const SECTIONS: [(&str, &str, bool, SectionReset); 6] = [
+const SECTIONS: [(&str, &str, bool, SectionReset); 5] = [
     ("Size", "Minimum Size (%)", true, |brush, defaults| {
         (brush.size, brush.size_pressure, brush.min_size, brush.spacing) = (defaults.size, defaults.size_pressure, defaults.min_size, defaults.spacing)
     }),
@@ -32,7 +32,6 @@ const SECTIONS: [(&str, &str, bool, SectionReset); 6] = [
         (brush.alignment, brush.backface_culling, brush.angle_fade, brush.screen_space, brush.depth) =
             (defaults.alignment, defaults.backface_culling, defaults.angle_fade, defaults.screen_space, defaults.depth)
     }),
-    ("Particles", "Gravity", false, |brush, defaults| brush.particles = defaults.particles),
 ];
 
 /// A valid brush with every section field changed and a custom alpha that resets must preserve
@@ -56,7 +55,6 @@ fn changed_brush() -> BrushSettings {
         backface_culling: false,
         angle_fade: (30.0, 60.0),
         depth: 2.0,
-        particles: Particles { enabled: true, count: 8, lifetime: 12, gravity: 0.5 },
         lazy: 50.0,
         symmetry: Symmetry { x: true, y: true, z: true, radial: 4, axis: 2, ..Symmetry::default() },
         alpha: BrushAlpha::Star,

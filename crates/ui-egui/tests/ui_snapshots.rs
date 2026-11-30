@@ -3507,20 +3507,6 @@ fn paint_tool_properties_snapshots() {
     tool.brush = default_brush;
     tool.values = default_values;
 
-    // The top bar has labels of the same names: Properties is the rightmost
-    let in_properties = |harness: &Harness<'_, TextureCraftApp>, label: &str| {
-        harness.get_all_by_label(label).map(|node| node.rect().center()).max_by(|a, b| a.x.total_cmp(&b.x)).unwrap()
-    };
-
-    harness.get_all_by_label("Particles").max_by(|a, b| a.rect().left().total_cmp(&b.rect().left())).unwrap().scroll_to_me();
-    harness.run_steps(3);
-    let at = in_properties(&harness, "Particles");
-    harness.hover_at(at);
-    for pressed in [true, false] {
-        harness.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
-        harness.run_steps(2);
-    }
-
     let themes = std::env::var_os("TC_UI_THEMES").is_some();
     let shoot = |harness: &mut Harness<'_, TextureCraftApp>, name: &str| {
         save(harness, &output_dir, name);
@@ -3563,7 +3549,7 @@ fn paint_tool_properties_snapshots() {
     open(&mut harness, egui::Role::ComboBox, "Tangent | Wrap");
     shoot(&mut harness, "paint-alignment-open");
     close(&mut harness);
-    harness.get_all_by_label("Particles").max_by(|a, b| a.rect().left().total_cmp(&b.rect().left())).unwrap().scroll_to_me();
+    harness.get_by_role_and_label(egui::Role::Slider, "Stamp depth").scroll_to_me();
     harness.run_steps(6);
     shoot(&mut harness, "paint-brush-scrolled");
 
