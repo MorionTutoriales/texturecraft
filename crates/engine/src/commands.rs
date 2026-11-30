@@ -47,6 +47,7 @@ impl CommandSpec {
             "camera.set",
             "textureSet.settings",
             "resource.status",
+            "resource.normalMaps",
         ];
         const NOTHING_WITHOUT_PARAMS: [&str; 4] = ["layer.blend", "tool.stencil", "tool.fillSelection", "tool.path"];
         !(self.id.ends_with(".list") || NOT_FROM_A_KEY.contains(&self.id) || NOTHING_WITHOUT_PARAMS.contains(&self.id)) && params_all_optional(self.params)
