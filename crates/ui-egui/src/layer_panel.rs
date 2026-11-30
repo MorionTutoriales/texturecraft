@@ -45,6 +45,9 @@ pub struct LayerPanel {
     pictures_begun: bool,
     /// The open stack, with `true` for a layer's mask. This belongs to the panel view.
     pub(crate) expanded_effects: Option<(LayerId, bool)>,
+    /// The selected layer the panel last drew, and the one whose row scrolls into view because the selection moved to it (a pick on the mesh, a command)
+    shown_selection: Option<LayerId>,
+    pub(crate) reveal: Option<LayerId>,
 }
 
 /// How soon to look again for pictures still rendering (milliseconds)
@@ -58,6 +61,13 @@ impl LayerPanel {
     /// Start drawing the panel for this frame.
     pub(crate) fn begin(&mut self, session: &Session, now: f64) {
         self.begin_pictures(session, now);
+
+        // A newly selected layer scrolls into view once
+        let selected = session.selected_layer();
+        if selected != self.shown_selection {
+            self.shown_selection = selected;
+            self.reveal = selected;
+        }
 
         self.expanded_effects = self.expanded_effects.filter(|(layer, _)| session.doc.project.layers.contains_key(layer));
     }

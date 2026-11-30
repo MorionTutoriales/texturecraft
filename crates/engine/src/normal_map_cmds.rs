@@ -51,6 +51,11 @@ fn add(session: &mut Session, params: &Value) -> Result<Value> {
     Ok(json!({ "name": name }))
 }
 
+/// A 0..1 value as a 16-bit sample
+fn sample16(value: f32) -> u16 {
+    (value.clamp(0.0, 1.0) * f32::from(u16::MAX)).round() as u16
+}
+
 /// A library map rendered as the image resource it becomes
 pub(crate) struct Picture {
     file_name: String,
@@ -60,11 +65,15 @@ pub(crate) struct Picture {
 impl Picture {
     pub(crate) fn of(map: &LibraryNormalMap) -> Result<Picture> {
         let pixels = map.render(SIZE_PX as usize, SUPERSAMPLING);
-        let encoded = pixels.iter().map(|texel| {
-            let [x, y, z] = texel.normal.map(|part| part * 0.5 + 0.5);
-            [x, y, z, texel.coverage]
-        });
-        let png = texturecraft_formats::rgba16_png(SIZE_PX, SIZE_PX, encoded).map_err(|error| EngineError::Other(format!("normal map {}: {error}", map.id)))?;
+        let samples: Vec<u16> = pixels
+            .iter()
+            .flat_map(|texel| {
+                let [x, y, z] = texel.normal.map(|part| part * 0.5 + 0.5);
+                [x, y, z, texel.coverage].map(sample16)
+            })
+            .collect();
+        let (png, _) =
+            texturecraft_formats::rgba16_resource(SIZE_PX, SIZE_PX, &samples).map_err(|error| EngineError::Other(format!("normal map {}: {error}", map.id)))?;
         Ok(Picture { file_name: format!("{PREFIX}{}{EXTENSION}", map.id), png })
     }
 

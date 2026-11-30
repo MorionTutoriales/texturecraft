@@ -57,6 +57,50 @@ fn a_held_key_runs_its_command_again() {
 }
 
 #[test]
+fn browser_capture_follows_redo_changes_in_the_stored_keymap() {
+    use texturecraft_ui_egui::keymap::{Keymap, captured, sync_captured};
+
+    let mut keymap = Keymap::from([("edit.undo".into(), String::new())]);
+    let redo_modifiers = Modifiers::COMMAND | Modifiers::SHIFT;
+
+    sync_captured(&keymap);
+    assert!(captured(redo_modifiers, Key::Z));
+
+    keymap.insert("edit.redo".into(), String::new());
+    sync_captured(&keymap);
+    assert!(!captured(redo_modifiers, Key::Z));
+
+    // Fill the shared resolver before the saved file command is admitted
+    for index in 0..craft_keymap::MAX_COMMANDS {
+        keymap.insert(format!("expired.{index}"), String::new());
+    }
+    keymap.insert("file.save".into(), "Ctrl+Shift+Z".into());
+    sync_captured(&keymap);
+
+    assert!(!captured(redo_modifiers, Key::Z), "an ignored binding leaves the browser shortcut free");
+
+    sync_captured(&Keymap::new());
+    assert!(captured(redo_modifiers, Key::Z), "reset restores capture");
+}
+
+#[test]
+fn ctrl_shift_z_redoes_the_undone_step() {
+    let mut harness = harness();
+    texturecraft_engine::execute(&mut harness.state_mut().session, "layer.add.fill", &serde_json::Value::Null).unwrap();
+    let labels_after_add = harness.state().session.history_labels();
+
+    harness.state_mut().session.undo().unwrap();
+    harness.run_steps(2);
+
+    assert_ne!(harness.state().session.history_labels(), labels_after_add, "the step is undone");
+
+    harness.event(press(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT, false));
+    harness.run_steps(2);
+
+    assert_eq!(harness.state().session.history_labels(), labels_after_add);
+}
+
+#[test]
 fn a_shortcut_stored_in_the_settings_replaces_the_default() {
     let mut h = harness();
     assert_ne!(h.state().ui.layout, ViewLayout::Only3D);

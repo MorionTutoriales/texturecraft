@@ -4,6 +4,7 @@
 
 mod draw_placement;
 mod evaluation_inputs;
+mod layers_at;
 pub(crate) mod thumbnail;
 
 use std::borrow::Cow;
@@ -33,6 +34,7 @@ use crate::fill_copies::FillCopies;
 use crate::fill_copy::FillCopy;
 use crate::fill_depth::FillDepth;
 use crate::fill_place::FillPlace;
+use crate::flatten_folder_error::FlattenFolderError;
 use crate::generator_maps::GeneratorMaps;
 use crate::held_fields::HeldFields;
 use crate::mask_gray::MaskGray;
@@ -52,6 +54,7 @@ use crate::wear;
 use crate::wear_inputs::WearInputs;
 use draw_placement::DrawPlacement;
 use evaluation_inputs::EvaluationInputs;
+pub use layers_at::layers_at;
 
 const NCH: usize = Channel::ALL.len();
 
@@ -1419,6 +1422,17 @@ fn below_plan<'a>(
         return Vec::new();
     }
 
+    stack_plan_below(inp, draw, channels, (tile_x, tile_y), fields)
+}
+
+/// Plan the whole stack up to a draw, whatever the draw reads
+fn stack_plan_below<'a>(
+    inp: &EvaluationInputs<'a>,
+    draw: (LayerId, usize),
+    channels: &[Channel],
+    (tile_x, tile_y): (u32, u32),
+    fields: Option<&'a Fields>,
+) -> Vec<Node<'a>> {
     let Ok(set) = inp.project.texture_set(inp.ts) else { return Vec::new() };
     let compare_effects = layer_mask(inp.project, draw.0).into_iter().flat_map(|mask| mask.effects.iter());
     let planned = compared_channels(compare_effects, channels.to_vec());
@@ -3034,6 +3048,7 @@ fn takes_symmetry(proj: &Projection, sampling: Sampling) -> bool {
 }
 
 /// Per-texel context.
+#[derive(Clone)]
 struct Texel<'a, 'b> {
     inp: &'b Inputs<'a>,
     x: u32,
@@ -3061,6 +3076,7 @@ struct Texel<'a, 'b> {
 
 /// What a layer contributes (its mask, its content value and coverage per channel): evaluated
 /// (`Off`), evaluated and recorded, or replayed from a recording.
+#[derive(Clone)]
 enum Tape<'t> {
     Off,
     Record(Vec<f32>),
@@ -3430,11 +3446,20 @@ impl<'a, 'b> Texel<'a, 'b> {
     #[inline(always)]
     fn fill_texel(&mut self, place: FillPlace, source: Option<&Source>, ch: Channel) -> ([f32; 3], f32) {
         let FillPlace { fill, projection, depth, covers_all } = place;
+        let sampling = fill.sampling;
+        let cover = if covers_all { 1.0 } else { self.cover(fill.sources.values(), projection, sampling, depth) };
+        if let Some(Source::Image { name, normal_format }) = source
+            && sampling.alpha_coverage
+            && cover > 0.0
+        {
+            let (value, alpha) = self.image_value::<true>(name, *normal_format, projection, sampling, ch.kind());
+            return (value, cover * alpha);
+        }
+
         let value = match source {
-            Some(source) => self.source(source, projection, fill.sampling, ch.kind()),
+            Some(source) => self.source(source, projection, sampling, ch.kind()),
             None => ch.default_value(),
         };
-        let cover = if covers_all { 1.0 } else { self.cover(fill.sources.values(), projection, fill.sampling, depth) };
         (value, cover)
     }
 
@@ -3466,7 +3491,8 @@ impl<'a, 'b> Texel<'a, 'b> {
         };
 
         let (coords, cover) = self.projected(proj);
-        if projector.crop == ShapeCrop::ExtendsOutside || projector.ignore_image_alpha {
+        // With per-channel alpha the caller applies image coverage
+        if projector.crop == ShapeCrop::ExtendsOutside || projector.ignore_image_alpha || sampling.alpha_coverage {
             return cover * self.tile_cover(proj, &coords, sampling);
         }
 
@@ -3543,47 +3569,59 @@ impl<'a, 'b> Texel<'a, 'b> {
                     mix3(*low, *high, amount)
                 }
             }
-            Source::Image { name, normal_format } => {
-                let Some(image) = self.inp.images.get(name) else { return [0.5; 3] };
-
-                let (coords, _) = self.projected(projection);
-                let samples = self.image_uvs(projection, &coords);
-                let footprints = match sampling.filtering {
-                    Filtering::BilinearHq => self.footprints(projection, &samples, image),
-                    Filtering::BilinearSharp | Filtering::Nearest => [1.0; 3],
-                };
-
-                // Blend projected planes in the same space when any of them reads a linear mip
-                let is_srgb_color = kind == ChannelKind::Color && image.srgb;
-                let planes = samples.into_iter().zip(footprints).filter(|((_, weight), _)| *weight > 0.0);
-                let blend_linear = is_srgb_color && planes.clone().any(|(_, footprint)| crate::store::uses_mips(footprint));
-                let mut rgb = [0.0; 3];
-                for ((uv, weight), footprint) in planes {
-                    let sampled = if blend_linear {
-                        image.sample_srgb_color(uv.x, uv.y, sampling, footprint)
-                    } else {
-                        image.sample_filtered(uv.x, uv.y, sampling, footprint)
-                    };
-
-                    for (total, value) in rgb.iter_mut().zip(sampled) {
-                        *total += value * weight;
-                    }
-                }
-
-                match kind {
-                    ChannelKind::Color if is_srgb_color && !blend_linear => rgb.map(texturecraft_texel::srgb_to_linear),
-
-                    // Normal channels are OpenGL (+Y up the image): a DirectX image's green flips
-                    ChannelKind::NormalMap if *normal_format == NormalFormat::DirectX => [rgb[0], 1.0 - rgb[1], rgb[2]],
-                    ChannelKind::Color | ChannelKind::NormalMap => rgb,
-
-                    // A one-value channel or mask reads the image's gray, so a color image works as a mask
-                    ChannelKind::Scalar => [lum(rgb); 3],
-                    ChannelKind::Signed => [lum(rgb) * 2.0 - 1.0; 3],
-                }
-            }
+            Source::Image { name, normal_format } => self.image_value::<false>(name, *normal_format, projection, sampling, kind).0,
             Source::Anchor { anchor, channel, .. } => self.anchor_value(*anchor, *channel, kind),
         }
+    }
+
+    /// Sample the image through the projection and interpret its color for the requested channel.
+    fn image_value<const WITH_ALPHA: bool>(
+        &mut self,
+        name: &str,
+        normal_format: NormalFormat,
+        projection: &Projection,
+        sampling: Sampling,
+        kind: ChannelKind,
+    ) -> ([f32; 3], f32) {
+        let Some(image) = self.inp.images.get(name) else { return ([0.5; 3], 0.0) };
+
+        let (coords, _) = self.projected(projection);
+        let samples = self.image_uvs(projection, &coords);
+        let footprints = match sampling.filtering {
+            Filtering::BilinearHq => self.footprints(projection, &samples, image),
+            Filtering::BilinearSharp | Filtering::Nearest => [1.0; 3],
+        };
+
+        // Blend projected planes in the same space when any of them reads a linear mip
+        let is_srgb_color = kind == ChannelKind::Color && image.srgb;
+        let planes = samples.into_iter().zip(footprints).filter(|((_, weight), _)| *weight > 0.0);
+        let blend_linear = is_srgb_color && planes.clone().any(|(_, footprint)| crate::store::uses_mips(footprint));
+        let mut rgb = [0.0; 3];
+        let mut alpha = 0.0;
+        for ((uv, weight), footprint) in planes {
+            let sampled =
+                if blend_linear { image.sample_srgb_color(uv.x, uv.y, sampling, footprint) } else { image.sample_filtered(uv.x, uv.y, sampling, footprint) };
+
+            for (total, value) in rgb.iter_mut().zip(sampled) {
+                *total += value * weight;
+            }
+            if WITH_ALPHA {
+                alpha += sampled[3] * weight;
+            }
+        }
+
+        let value = match kind {
+            ChannelKind::Color if is_srgb_color && !blend_linear => rgb.map(texturecraft_texel::srgb_to_linear),
+
+            // Normal channels are OpenGL so a DirectX image's green flips
+            ChannelKind::NormalMap if normal_format == NormalFormat::DirectX => [rgb[0], 1.0 - rgb[1], rgb[2]],
+            ChannelKind::Color | ChannelKind::NormalMap => rgb,
+
+            // Scalar and signed channels read the image's luminance
+            ChannelKind::Scalar => [lum(rgb); 3],
+            ChannelKind::Signed => [lum(rgb) * 2.0 - 1.0; 3],
+        };
+        (value, alpha.clamp(0.0, 1.0))
     }
 
     /// The value anchor point `anchor` recorded for `channel`, read as `kind` (colors read as gray
@@ -5579,6 +5617,149 @@ pub fn flatten_layer(inputs: &Inputs, id: LayerId, tiles: &[(u32, u32)]) -> Opti
         .collect();
 
     Some(out.into_iter().flatten().collect())
+}
+
+/// The premultiplied value and coverage (last) of a Normal layer that shows `shown` over `under`, covering at least `coverage`, with straight values inside `range` (Multiply or Overlay hide each component by a different amount, so the coverage grows where a straight value would leave it); None where it shows the stack as it is
+fn normal_over(under: &[f32; 3], shown: &[f32; 3], coverage: f32, comps: usize, (low, high): (f32, f32)) -> Option<[f32; 4]> {
+    let needed = under.iter().zip(shown).take(comps).fold(coverage, |needed, (under, shown)| {
+        let change = shown - under;
+        let room = if change > 0.0 { high - under } else { under - low };
+        if change.abs() <= f32::EPSILON || room <= 0.0 { needed } else { needed.max(change.abs() / room) }
+    });
+    let coverage = needed.min(1.0);
+    if coverage <= 0.0 {
+        return None;
+    }
+
+    // Over `under`, the layer shows its premultiplied value plus what it leaves of the stack
+    let mut premultiplied = [0.0, 0.0, 0.0, coverage];
+    for ((slot, under), shown) in premultiplied.iter_mut().zip(under).zip(shown).take(comps) {
+        *slot = shown - (1.0 - coverage) * under;
+    }
+    Some(premultiplied)
+}
+
+/// One tile of a flattened folder's mask: (tile, mask value + coverage data)
+pub type FlatMaskTile = ((u32, u32), Vec<u16>);
+
+/// How far past its channel's range a folder's result may sit as rounding noise
+const RANGE_TOLERANCE: f32 = 1e-3;
+
+/// A flattened folder: its content tiles and its mask tiles
+pub type FlattenedFolder = (Vec<FlatTile>, Vec<FlatMaskTile>);
+
+/// Flatten folder `id`: what its visible layers lay down (premultiplied value and coverage tiles per enabled channel and per channel a mask compares, as [`flatten_layer`]) without its mask or opacity, and its mask and submesh limits as mask tiles (none when it has neither)
+pub fn flatten_folder(inputs: &Inputs, id: LayerId, tiles: &[(u32, u32)]) -> Result<FlattenedFolder, FlattenFolderError> {
+    let set = inputs.project.texture_set(inputs.ts).map_err(|_| FlattenFolderError::NotAFolder)?;
+    if !inputs.project.content_layer(id).is_some_and(Layer::is_group) {
+        return Err(FlattenFolderError::NotAFolder);
+    }
+
+    // Force visibility so hidden folders can be flattened
+    let mut forced_visible = inputs.project.clone();
+    if let Some(layer) = forced_visible.layers.get_mut(&id) {
+        layer.visible = true;
+    }
+    let visible_inputs = Inputs { project: &forced_visible, preview: None, block_scales: inputs.block_scales.clone(), ..*inputs };
+    let projectors = ProjectorDepthCache::default();
+    let mut visible_inputs = EvaluationInputs::new(&visible_inputs, &projectors);
+    prepare_generators(&mut visible_inputs, Some(id));
+    let planned_channels = evaluation_channels(&visible_inputs, set.channel_list());
+    let fields = evaluation_fields(&visible_inputs, &planned_channels, tiles);
+
+    // None for a tile where the folder's result leaves the range its image can hold
+    let out: Option<Vec<(Vec<FlatTile>, Option<FlatMaskTile>)>> = tiles
+        .par_iter()
+        .map(|&(tx, ty)| {
+            let nodes = plan(&visible_inputs, &[id], &planned_channels, tx, ty, 0, Some(&fields));
+            let Some(node) = nodes.first() else { return Some((Vec::new(), None)) };
+            let Content::Group(children) = &node.content else { return Some((Vec::new(), None)) };
+
+            let below = stack_plan_below(&visible_inputs, (id, 0), &planned_channels, (tx, ty), Some(&fields));
+
+            // Initialize signed channels at encoded zero
+            let mut buffers: Vec<(Channel, Vec<u16>, bool)> = node
+                .chans
+                .iter()
+                .filter_map(|planned| Channel::ALL.get(planned.ch).map(|channel| (*channel, vec![0u16; TILE_AREA * (planned.comps + 1)], false)))
+                .collect();
+            for (channel, buffer, _) in &mut buffers {
+                if channel.kind() == ChannelKind::Signed {
+                    for pixel in buffer.as_chunks_mut::<2>().0 {
+                        pixel[0] = to_u16_signed(0.0);
+                    }
+                }
+            }
+
+            let masked = node.mask.is_some() || node.parts.is_some();
+            let mut mask = masked.then(|| vec![0u16; TILE_AREA * 2]);
+
+            for (x, y, offset) in tile_texels(inputs.gbuf, tx, ty) {
+                // Evaluate the lower stack once for all three probes
+                let mut over_below = Texel::new(&visible_inputs, x, y, offset, 0.0);
+                over_below.anchors_below(&below, (id, 0));
+                let stack_below = over_below.below.unwrap_or_else(|| Channel::ALL.map(Channel::default_value));
+
+                // Record mask anchors before evaluating children that read them
+                let folder_mask = over_below.node_mask(node);
+
+                // Black and white probes estimate coverage against different backgrounds
+                let over = |mut stack: Acc| {
+                    let mut texel = over_below.clone();
+                    texel.eval(children, &mut stack);
+                    stack
+                };
+                let (low, high, shown) = (over([[0.0; 3]; NCH]), over([[1.0; 3]; NCH]), over(stack_below));
+                for (planned, (channel, buffer, laid_down)) in node.chans.iter().zip(buffers.iter_mut()) {
+                    let (Some(low), Some(high), Some(shown), Some(under)) =
+                        (low.get(planned.ch), high.get(planned.ch), shown.get(planned.ch), stack_below.get(planned.ch))
+                    else {
+                        continue;
+                    };
+                    let comps = planned.comps.min(3);
+                    let hidden = low.iter().zip(high).take(comps).map(|(low, high)| 1.0 - (high - low)).sum::<f32>() / comps as f32;
+                    let range = if channel.kind() == ChannelKind::Signed { (-1.0, 1.0) } else { (0.0, 1.0) };
+                    let premultiplied = normal_over(under, shown, hidden.clamp(0.0, 1.0), comps, range);
+
+                    // Clipping matters only where the folder mask exposes the result
+                    let clipped = match premultiplied {
+                        Some(values) => {
+                            let coverage = values[3];
+                            let min = range.0 * coverage - RANGE_TOLERANCE;
+                            let max = range.1 * coverage + RANGE_TOLERANCE;
+                            values.iter().take(comps).any(|value| *value < min || *value > max)
+                        }
+                        None => shown.iter().zip(under).take(comps).any(|(shown, under)| (shown - under).abs() > RANGE_TOLERANCE),
+                    };
+                    if clipped && folder_mask > 0.0 {
+                        return None;
+                    }
+
+                    let Some(premultiplied) = premultiplied else { continue };
+
+                    *laid_down = true;
+                    let Some(pixel) = buffer.get_mut(offset * (planned.comps + 1)..(offset + 1) * (planned.comps + 1)) else { continue };
+                    let coverage = premultiplied[3];
+                    for (slot, value) in pixel.iter_mut().zip(premultiplied.iter().take(planned.comps)) {
+                        *slot = if channel.kind() == ChannelKind::Signed { to_u16_signed(*value) } else { to_u16(*value) };
+                    }
+                    if let Some(slot) = pixel.get_mut(planned.comps) {
+                        *slot = to_u16(coverage);
+                    }
+                }
+
+                if let Some(pixel) = mask.as_mut().and_then(|mask| mask.get_mut(offset * 2..offset * 2 + 2)) {
+                    pixel.copy_from_slice(&[to_u16(folder_mask), u16::MAX]);
+                }
+            }
+
+            let content = buffers.into_iter().filter(|(_, _, laid_down)| *laid_down).map(|(channel, buffer, _)| (channel, (tx, ty), buffer)).collect();
+            Some((content, mask.map(|mask| ((tx, ty), mask))))
+        })
+        .collect();
+
+    let (content, masks): (Vec<_>, Vec<_>) = out.ok_or(FlattenFolderError::ValueOutOfRange)?.into_iter().unzip();
+    Ok((content.into_iter().flatten().collect(), masks.into_iter().flatten().collect()))
 }
 
 #[cfg(test)]
@@ -7713,6 +7894,42 @@ soft {soft:?}"
         let flattened = mask_texels(&inputs(&fixture, &images, None), top).unwrap();
 
         assert!(raised.iter().zip(flattened).any(|(raised, flat)| (*raised - flat).abs() > 1e-4));
+    }
+
+    #[test]
+    fn a_cropped_framed_fill_applies_its_image_alpha_once_with_alpha_coverage() {
+        let mut f = fixture();
+        let mut images = ImageStore::default();
+        images.insert("half".to_owned(), Arc::new(ImageRes::new(1, 1, vec![[1.0, 1.0, 1.0, 0.5]], false)));
+        let id = fill_layer(&mut f.project, [0.0; 3], 0.5);
+        let LayerKind::Fill(fill) = &mut f.project.layer_mut(id).unwrap().kind else { panic!("fill fixture") };
+        fill.sources.insert(Channel::BaseColor, Source::image("half"));
+        fill.projection = Projection::Planar {
+            scale: 1.0,
+            axis: 1,
+            offset: [0.0; 3],
+            uv: Default::default(),
+            projector: texturecraft_core::Projector { crop: texturecraft_core::ShapeCrop::Cropped, ..Default::default() },
+            placed: Some(texturecraft_core::Decal {
+                center: [0.0; 3],
+                normal: [0.0, 1.0, 0.0],
+                up: [0.0, 0.0, -1.0],
+                size: [4.0, 4.0],
+                rotation: 0.0,
+                offset: [0.0; 2],
+                depth: 1.0,
+                symmetry: None,
+                flip: [false; 2],
+            }),
+        };
+        let plain = run_with_images(&f, None, &images).value(Channel::BaseColor, 32, 32);
+        let LayerKind::Fill(fill) = &mut f.project.layer_mut(id).unwrap().kind else { panic!("fill fixture") };
+        fill.sampling.alpha_coverage = true;
+
+        let covered = run_with_images(&f, None, &images).value(Channel::BaseColor, 32, 32);
+
+        assert!(!close(plain, Channel::BaseColor.default_value()), "the fill lands on the plane");
+        assert!(close(covered, plain), "alpha coverage {covered:?}, image alpha {plain:?}");
     }
 
     #[test]

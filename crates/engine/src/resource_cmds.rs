@@ -55,6 +55,15 @@ pub(crate) fn decoded(d: texturecraft_formats::DecodedImage) -> Arc<ImageRes> {
     Arc::new(ImageRes::new(d.width, d.height, d.rgba, d.srgb))
 }
 
+/// Refuse resource files over [`MAX_BYTES`]
+fn within_byte_limit(file_name: &str, bytes: &[u8]) -> Result<()> {
+    if bytes.len() > MAX_BYTES {
+        return Err(EngineError::Other(format!("{file_name} is larger than {} MB", MAX_BYTES >> 20)));
+    }
+
+    Ok(())
+}
+
 /// Disambiguate a sanitized resource name without losing its archive key on save.
 pub(crate) fn unique_resource_name(base: String, taken: impl Fn(&str) -> bool) -> String {
     if !taken(&base) {
@@ -95,12 +104,23 @@ impl Session {
         self.add_image_resource_prefixed("", file_name, bytes, max_texels)
     }
 
+    /// Store encoded pixels in the document during an edit; the caller can cache the decoded pixels after commit
+    pub(crate) fn add_image_resource_bytes(&mut self, file_name: &str, bytes: Vec<u8>) -> Result<String> {
+        within_byte_limit(file_name, &bytes)?;
+        Ok(self.insert_image_resource_bytes("", file_name, bytes))
+    }
+
     fn add_image_resource_prefixed(&mut self, prefix: &str, file_name: &str, bytes: Vec<u8>, max_texels: u64) -> Result<String> {
-        if bytes.len() > MAX_BYTES {
-            return Err(EngineError::Other(format!("{file_name} is larger than {} MB", MAX_BYTES >> 20)));
-        }
+        within_byte_limit(file_name, &bytes)?;
 
         let image = texturecraft_formats::decode_image_within(&bytes, max_texels).map_err(|error| EngineError::Other(format!("{file_name}: {error}")))?;
+        let name = self.insert_image_resource_bytes(prefix, file_name, bytes);
+        self.images.insert(name.clone(), decoded(image));
+        Ok(name)
+    }
+
+    /// Store `bytes` under a unique, sanitized name from `file_name` and `prefix`; returns the name
+    fn insert_image_resource_bytes(&mut self, prefix: &str, file_name: &str, bytes: Vec<u8>) -> String {
         let leaf = std::path::Path::new(file_name).file_name().and_then(|name| name.to_str()).unwrap_or("image");
         let mut base = sanitize_resource_name(leaf);
 
@@ -116,9 +136,7 @@ impl Session {
         let name = unique_resource_name(base, |name| self.doc.resources.contains_key(name) || crate::fill_alpha::library_alpha_of(name).is_some());
 
         self.doc.resources.insert(name.clone(), Arc::new(bytes));
-        self.images.insert(name.clone(), decoded(image));
-
-        Ok(name)
+        name
     }
 
     /// Decode resources that are not decoded yet and forget removed ones (after undo, redo, load).

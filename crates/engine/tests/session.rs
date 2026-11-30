@@ -1507,3 +1507,25 @@ fn interleaved_sessions_render_depth_from_their_own_mesh() {
     assert!((hidden[0] - hidden[1]).abs() < 0.05, "the rear surface is occluded: {hidden:?}");
     assert!(visible[0] > visible[1] + 0.5, "the rear surface is exposed: {visible:?}");
 }
+
+/// A full history keeps its length and may repeat its newest name, so views follow the count of steps added
+#[test]
+fn a_full_history_still_counts_each_new_step() {
+    let mut session = session();
+    for _ in 0..texturecraft_engine::session::MAX_HISTORY {
+        execute(&mut session, "tool.stroke", &json!({"points": [[180, 200], [220, 200]]})).unwrap();
+    }
+    let (labels, added) = (session.history_labels(), session.steps_added());
+
+    execute(&mut session, "tool.stroke", &json!({"points": [[180, 200], [220, 200]]})).unwrap();
+
+    assert_eq!(session.history_labels(), labels);
+    assert!(session.steps_added() > added);
+
+    // A path preview paints through strokes of its own, none of which is a step
+    let added = session.steps_added();
+    execute(&mut session, "tool.path", &json!({"uvPoints": [[0.2, 0.5], [0.8, 0.5]]})).unwrap();
+
+    assert_eq!(session.history_labels(), labels);
+    assert_eq!(session.steps_added(), added);
+}

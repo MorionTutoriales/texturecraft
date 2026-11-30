@@ -485,6 +485,8 @@ pub struct Session {
     pub caches: Vec<SetCache>,
     pub(crate) undo: Vec<(String, Document)>,
     pub(crate) redo: Vec<(String, Document)>,
+    /// New undo steps so far: it moves even when a full history keeps its length
+    steps_added: u64,
     /// Set by [`crate::execute`] from a command's `merge` param: its edits continue the previous
     /// undo step with the same label (a slider drag is one step however many values it applies).
     pub(crate) merge_edits: bool,
@@ -525,8 +527,10 @@ pub struct Session {
     pub quick_mask: crate::quick_mask::QuickMask,
     /// A path sublayer is being repainted from its paths (the only way to paint into one).
     pub(crate) painting_paths: bool,
-    /// Pixels of the paths below the one being edited, so live edits skip repainting them.
+    /// A path sublayer as last painted, so a repaint skips the paths an edit didn't reach.
     pub(crate) path_cache: Option<crate::path_tool::PathCache>,
+    /// Tiles painted since `render_paths` cleared it (the footprint of one path).
+    pub(crate) path_tiles: std::collections::BTreeSet<(u32, u32)>,
     /// A new path's live preview: the path becomes an undo step only when it is applied
     pub(crate) path_draft: Option<crate::path_draft::PathDraft>,
     /// Point changes of the path being edited: (earlier states for undo, undone states for redo)
@@ -550,7 +554,7 @@ pub struct Session {
     /// are unchanged, so back-to-back dabs start instantly.
     pub(crate) depth_cache: Option<DepthCache>,
     /// Projection fill depth maps shared by this session's tile batches.
-    projector_depth_cache: texturecraft_compose::ProjectorDepthCache,
+    pub(crate) projector_depth_cache: texturecraft_compose::ProjectorDepthCache,
     /// The polygon fill box being dragged
     pub(crate) polygon_fill_drag: Option<crate::polygon_fill_drag::PolygonFillDrag>,
     /// The user's export presets (kept when another project opens).
@@ -593,6 +597,7 @@ impl Session {
             caches,
             undo: Vec::new(),
             redo: Vec::new(),
+            steps_added: 0,
             merge_edits: false,
             tool: ToolState::default(),
             active_set: 0,
@@ -617,6 +622,7 @@ impl Session {
             quick_mask: Default::default(),
             painting_paths: false,
             path_cache: None,
+            path_tiles: Default::default(),
             path_draft: None,
             path_steps: Default::default(),
             path: None,
@@ -820,7 +826,7 @@ impl Session {
         if !self.painting_paths
             && let Some(draft) = self.path_draft.take()
         {
-            self.undo.push((crate::path_tool::NEW_PATH_LABEL.to_string(), draft.base));
+            self.add_step(crate::path_tool::NEW_PATH_LABEL.to_string(), draft.base);
         }
 
         // Point changes of an edited path undo only until another step lands
@@ -830,11 +836,22 @@ impl Session {
 
         self.mark_modified();
         if !(merge && self.undo.last().is_some_and(|(l, _)| l == label)) {
-            self.undo.push((label.to_string(), before));
+            self.add_step(label.to_string(), before);
         }
+
+        self.redo.clear();
+    }
+
+    /// Append an undo step, dropping the oldest ones from a full history
+    pub(crate) fn add_step(&mut self, label: String, before: Document) {
+        self.undo.push((label, before));
         let over = self.undo.len().saturating_sub(MAX_HISTORY);
         self.undo.drain(..over);
-        self.redo.clear();
+
+        // A repaint of paths runs strokes on a temporary history, none of which is a step
+        if !self.painting_paths {
+            self.steps_added = self.steps_added.wrapping_add(1);
+        }
     }
 
     /// A change from `other` to the current document that is not an undo step (a path preview)
@@ -1053,10 +1070,27 @@ impl Session {
 
     /// The undone steps, the next one to redo first.
     pub fn redo_labels(&self) -> Vec<String> {
-        self.redo.iter().rev().map(|(l, _)| l.clone()).collect()
+        self.iter_redo_labels().map(str::to_owned).collect()
     }
+
+    /// Borrow undone step labels, with the next step to redo first
+    pub fn iter_redo_labels(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.redo.iter().rev().map(|(label, _)| label.as_str())
+    }
+
+    /// Changes with every new undo step, not when a merged edit continues one
+    pub fn steps_added(&self) -> u64 {
+        self.steps_added
+    }
+
+    /// The done steps, the oldest first
     pub fn history_labels(&self) -> Vec<String> {
-        self.undo.iter().map(|(l, _)| l.clone()).collect()
+        self.iter_history_labels().map(str::to_owned).collect()
+    }
+
+    /// Borrow the labels of completed steps, oldest first
+    pub fn iter_history_labels(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.undo.iter().map(|(label, _)| label.as_str())
     }
 
     /// Undo a point edit, cancel an uncommitted path, or restore a document snapshot, in that order

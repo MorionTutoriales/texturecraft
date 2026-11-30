@@ -27,6 +27,8 @@ use crate::toolbar::{MAX_BRUSH_SIZE, MIN_BRUSH_SIZE};
 pub const STENCIL_KEY: egui::Key = egui::Key::S;
 /// Hold this key with the Clone tool and click to set the source
 pub const CLONE_SOURCE_KEY: egui::Key = egui::Key::V;
+/// Hold this key with any tool and click the mesh to select the layer laying something down there
+pub const PICK_LAYER_KEY: egui::Key = egui::Key::R;
 
 pub const VIEW_3D: u64 = 1;
 pub const VIEW_2D: u64 = 2;
@@ -164,6 +166,7 @@ pub fn central(app: &mut TextureCraftApp, ui: &mut Ui) {
     }
 
     crate::properties_popup::show(app, ui.ctx());
+    crate::layer_pick_list::show(app, ui.ctx());
 
     if mode == crate::state::Mode::Rendering {
         crate::render_mode::show(app, ui, full);
@@ -914,11 +917,26 @@ fn view_3d(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, sync: &mut Pendin
         app.run("tool.cloneSource", json!({"x": at.x, "y": at.y, "viewport": [viewport.x, viewport.y]}));
     }
 
+    // Layer picking takes precedence over the active painting tool
+    let r_held = layer_pick_key(app, ui);
+    if r_held
+        && !alt
+        && app.layer_pick_list.is_none()
+        && response.clicked_by(PointerButton::Primary)
+        && let Some(pointer) = response.interact_pointer_pos()
+    {
+        crate::layer_pick_list::click(app, pointer, local(pointer), rect);
+    }
+
+    // The layer list consumes clicks before any armed picker
+    let layer_pick_takes_click = r_held || crate::layer_pick_list::blocks_view_input(app);
+
     // A 3D generator's armed point pick: a click sets the point there instead of painting
     let point_pick = crate::generator_point_pick::armed_on(ui.ctx(), &app.session);
     if let Some(pick) = point_pick {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         if !alt
+            && !layer_pick_takes_click
             && response.clicked_by(PointerButton::Primary)
             && let Some(pointer) = response.interact_pointer_pos()
         {
@@ -938,6 +956,7 @@ fn view_3d(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, sync: &mut Pendin
     if picking_focus_distance {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         if !alt
+            && !layer_pick_takes_click
             && response.clicked_by(PointerButton::Primary)
             && let Some(pointer) = response.interact_pointer_pos()
         {
@@ -950,11 +969,11 @@ fn view_3d(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, sync: &mut Pendin
     // A dismissing click cannot paint or place a decal through the rail popup
     let rail_popup = crate::rail_popup::blocks_paint_input(app, ui.ctx());
 
-    crate::properties_popup::open_on_right_click(app, ui, &response, rect, s_held || v_held);
+    crate::properties_popup::open_on_right_click(app, ui, &response, rect, s_held || v_held || r_held);
 
     // A press that closes an open colour picker only closes it: it neither paints nor moves a projection
     let picker = crate::color_picker::blocks_view_press(ui.ctx());
-    let popup = app.properties_popup.is_some() || rail_popup || picker;
+    let popup = app.properties_popup.is_some() || crate::layer_pick_list::blocks_view_input(app) || rail_popup || picker;
 
     // A pending ID color pick or eyedropper takes the next click instead of the brush
     let picking = app.picking_id_color.is_some() || app.picking_color.is_some();
@@ -973,6 +992,7 @@ fn view_3d(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, sync: &mut Pendin
             crate::screen_pick::SwatchColor::over_model(ui.ctx(), *color);
         }
         if !alt
+            && !layer_pick_takes_click
             && response.clicked_by(PointerButton::Primary)
             && let Some(position) = response.interact_pointer_pos()
         {
@@ -985,8 +1005,17 @@ fn view_3d(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, sync: &mut Pendin
     }
 
     // Only a press on a projection handle moves the selected fill
-    let gizmo_free =
-        !adjusting && !alt && !holding && !s_held && !v_held && !focus_pick && !popup && !picking && touch.is_none() && !DecalDrop::blocks_input(ui.ctx());
+    let gizmo_free = !adjusting
+        && !alt
+        && !holding
+        && !s_held
+        && !v_held
+        && !r_held
+        && !focus_pick
+        && !popup
+        && !picking
+        && touch.is_none()
+        && !DecalDrop::blocks_input(ui.ctx());
     let gizmo = ShownGizmo::of(app, rect);
     let began_on_handle = handle_press(ui.ctx(), |at| gizmo.as_ref().is_some_and(|gizmo| gizmo.on_handle(rect, at)));
     let frame_drag = gizmo_free && began_on_handle && ShownGizmo::input(app, ui, &response, rect, gizmo.as_ref());
@@ -1003,6 +1032,7 @@ fn view_3d(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, sync: &mut Pendin
     let plane_pick = !popup
         && !s_held
         && !v_held
+        && !r_held
         && !focus_pick
         && !picking
         && touch.is_none()
@@ -1014,6 +1044,7 @@ fn view_3d(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, sync: &mut Pendin
         && !adjusting
         && !s_held
         && !v_held
+        && !r_held
         && !focus_pick
         && !popup
         && !picking
@@ -1033,6 +1064,7 @@ fn view_3d(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, sync: &mut Pendin
         && !adjusting
         && !s_held
         && !v_held
+        && !r_held
         && !focus_pick
         && !picking
         && touch.is_none()
@@ -1087,11 +1119,14 @@ fn view_3d(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, sync: &mut Pendin
             app.session.continue_stroke(local(pointer), pressure);
             remember_line_anchor(app, local(pointer));
         }
-        if response.drag_stopped_by(PointerButton::Primary)
-            && let Err(error) = app.session.end_stroke()
-        {
-            app.toast(error.to_string(), true);
-        }
+    }
+
+    // Finish a stroke even if a later keypress blocks painting
+    if response.drag_stopped_by(PointerButton::Primary)
+        && app.session.stroke_active()
+        && let Err(error) = app.session.end_stroke()
+    {
+        app.toast(error.to_string(), true);
     }
 
     let set_hover = app
@@ -1110,6 +1145,15 @@ fn view_3d(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, sync: &mut Pendin
     add_callback(app, ui, rect, frame, sync);
     polygon_fill_box_overlay(ui, rect, fill_box);
 
+    // Announce the contributing layer while the pick key is held
+    if r_held
+        && app.layer_pick_list.is_none()
+        && let Some(hover) = response.hover_pos()
+        && let Some(label) = crate::layer_pick_list::hover_label(app, ui, local(hover))
+    {
+        layer_pick_hint(ui, rect, hover, &label);
+    }
+
     // Route shelf drops by asset type to a layer, decal, or brush
     crate::shelf::drop_target(app, ui, &response, crate::shelf::DropZone::View3d);
 
@@ -1117,6 +1161,7 @@ fn view_3d(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, sync: &mut Pendin
     let mut symmetry_cursor = None;
     if tool_acts(app)
         && !navigating
+        && !r_held
         && response.hovered()
         && brush_tool(app.session.tool.tool)
         && (app.session.tool.tool != Tool::Path || adjusting)
@@ -1758,6 +1803,53 @@ fn clone_source_key(app: &TextureCraftApp, ui: &Ui) -> bool {
         && !crate::framework::widget_has_keyboard(ui.ctx())
 }
 
+/// R held over a view in painting mode, outside a text field: clicks select the layer under the cursor
+fn layer_pick_key(app: &TextureCraftApp, ui: &Ui) -> bool {
+    app.ui.mode == crate::state::Mode::Painting && ui.input(|input| input.key_down(PICK_LAYER_KEY)) && !ui.ctx().egui_wants_keyboard_input()
+}
+
+/// The pointing hand and a label beside it naming the layer under it while the layer pick key is held, announced as it changes
+fn layer_pick_hint(ui: &Ui, rect: Rect, hover: Pos2, label: &str) {
+    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    let tokens = Tokens::get(ui.ctx());
+    let painter = ui.painter_at(rect);
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let mut text = egui::text::LayoutJob::simple_singleline(label.to_owned(), font, tokens.text);
+    text.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 2.0 * LAYER_PICK_HINT_PADDING).max(0.0));
+    let galley = painter.layout_job(text);
+
+    let frame = layer_pick_hint_frame(rect, hover, galley.size());
+    let at = frame.min + vec2(LAYER_PICK_HINT_PADDING, LAYER_PICK_HINT_PADDING);
+    painter.rect_filled(frame, egui::CornerRadius::same(LAYER_PICK_HINT_PADDING as u8), tokens.panel);
+    painter.rect_stroke(
+        frame,
+        egui::CornerRadius::same(LAYER_PICK_HINT_PADDING as u8),
+        Stroke::new(LAYER_PICK_HINT_BORDER_WIDTH, tokens.separator),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(at, galley, tokens.text);
+
+    let announced = ui.interact(frame, egui::Id::unique("layer_pick_hint"), egui::Sense::empty());
+    announced.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, label));
+    ui.ctx().accesskit_node_builder(announced.id, |node| node.set_live(egui::accesskit::Live::Polite));
+}
+
+/// The layer pick label's frame around text of `size`: beside the pointer, slid back inside `view` near its edges
+fn layer_pick_hint_frame(view: Rect, hover: Pos2, size: egui::Vec2) -> Rect {
+    let inset = egui::Vec2::splat(LAYER_PICK_HINT_PADDING);
+    let size = (size + 2.0 * inset).min(view.size());
+    let preferred = hover + egui::Vec2::splat(LAYER_PICK_HINT_OFFSET) - inset;
+    let origin = preferred.min(view.max - size).max(view.min);
+    Rect::from_min_size(origin, size)
+}
+
+/// How far the layer pick label sits right of and below the pointer, and the room around its text (points)
+const LAYER_PICK_HINT_OFFSET: f32 = 16.0;
+const LAYER_PICK_HINT_PADDING: f32 = 4.0;
+
+/// Width of the layer pick label's border (points)
+const LAYER_PICK_HINT_BORDER_WIDTH: f32 = 1.0;
+
 /// Crosshair where the Clone tool reads from.
 fn clone_marker(app: &TextureCraftApp, ui: &Ui, rect: Rect, pos: Vec3) {
     if let Some(center) = project(app, rect, pos) {
@@ -2256,6 +2348,7 @@ fn view_2d(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, sync: &mut Pendin
     let painting = tool_acts(app)
         && !projection_hint
         && app.properties_popup.is_none()
+        && !crate::layer_pick_list::blocks_view_input(app)
         && !crate::rail_popup::blocks_paint_input(app, ui.ctx())
         && !crate::color_picker::blocks_view_press(ui.ctx())
         && !alt
@@ -2573,6 +2666,22 @@ fn eyedrop(app: &mut TextureCraftApp, ctx: &egui::Context, bar: egui::Id, pixel:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_layer_pick_label_stays_inside_the_view_at_its_edges() {
+        let view = Rect::from_min_size(pos2(100.0, 50.0), vec2(400.0, 300.0));
+        let size = vec2(120.0, 14.0);
+        for hover in [view.min, view.center(), view.right_center() - vec2(2.0, 0.0), view.max - vec2(2.0, 2.0)] {
+            let frame = layer_pick_hint_frame(view, hover, size);
+
+            assert!(view.contains_rect(frame), "hover {hover:?}: {frame:?}");
+        }
+
+        let wide = layer_pick_hint_frame(view, view.center(), vec2(600.0, 14.0));
+
+        assert!(view.contains_rect(wide), "a label wider than the view still fits: {wide:?}");
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn hovering_a_texture_set_row_previews_it_without_selecting_it() {

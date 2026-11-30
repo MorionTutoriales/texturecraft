@@ -735,6 +735,15 @@ pub struct UiState {
     /// Identity of the log that owns the selected rows.
     #[serde(skip)]
     pub log_id: u64,
+    /// The History panel's last shown container and steps (added so far, done, undone): a change scrolls to the current step
+    #[serde(skip)]
+    pub history_shown: Option<(egui::Id, u64, usize, usize)>,
+    /// The History list's last height in points and whether the current step was on screen in it
+    #[serde(skip)]
+    pub history_view: Option<(f32, bool)>,
+    /// The widest line of each Log tab, measured once per line
+    #[serde(skip)]
+    pub log_widths: crate::log_panel::LogWidthCache,
 }
 
 pub(crate) const MAX_RECENT_PROJECTS: u16 = 100;
@@ -902,6 +911,9 @@ impl Default for UiState {
             log_selection: Default::default(),
             log_anchor: None,
             log_id: 0,
+            history_shown: None,
+            history_view: None,
+            log_widths: Default::default(),
         }
     }
 }

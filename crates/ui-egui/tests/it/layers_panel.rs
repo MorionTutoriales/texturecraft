@@ -2,7 +2,7 @@
 //! document, and the thumbnail images arrive from the worker.
 
 use egui_kittest::Harness;
-use egui_kittest::kittest::{NodeT, Queryable};
+use egui_kittest::kittest::{NodeT, Queryable, by};
 use serde_json::{Value, json};
 use texturecraft_engine::compose::ThumbTarget;
 use texturecraft_engine::core::{Channel, LayerId};
@@ -238,7 +238,8 @@ fn deeply_nested_effect_visibility_is_reachable_in_a_narrow_panel() {
     let row = harness.get_by_label("Effect A").rect();
     assert!(row.width() < 180.0, "the test must use a compact panel: {row:?}");
 
-    let indent = (row.width() - 7.0 - 22.0 - 21.6 - 8.0 - 20.0 - 6.0).max(0.0);
+    // The nesting gives way to the row's edge, eye column, preview, gap, name and remove column
+    let indent = (row.width() - 7.0 - 22.0 - 21.6 - 8.0 - 20.0 - 27.0).max(0.0);
     click(&mut harness, egui::pos2(row.left() + 15.0 + indent, row.center().y));
 
     let content = &harness.state().session.doc.project.layers[&layer].content_effects;
@@ -385,7 +386,7 @@ fn narrow_harness() -> Harness<'static, TextureCraftApp> {
 #[test]
 fn layer_toolbar_stays_on_one_row_in_a_1280_by_800_window() {
     let h = narrow_harness();
-    let buttons = ["Add paint layer", "Add fill layer", "Add folder"].map(|label| h.get_by_label(label).rect());
+    let buttons = ["Add paint layer", "Add fill layer", "Add smart material", "Add folder"].map(|label| h.get_by_label(label).rect());
 
     let wand = h.get_by_label("Add effect").rect();
     let remove = h.query_all_by_label_contains("Remove layer").next().expect("the remove button").rect();
@@ -506,6 +507,19 @@ fn click_eye(h: &mut Harness<'_, TextureCraftApp>, name: &str, modifiers: egui::
     click(h, egui::pos2(row.left() + 17.0, row.center().y));
     h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
     h.run_steps(2);
+}
+
+#[test]
+fn the_row_menu_adds_a_height_combination_to_the_clicked_layers_mask() {
+    let (mut h, layer) = harness();
+    let row = h.get_by_label("Masked fill").rect();
+    right_click(&mut h, row.center());
+    h.get_by_label("Add mask with height combination").click();
+    h.run_steps(3);
+
+    let mask = h.state().session.doc.project.layers[&layer].mask.clone().unwrap();
+    assert_eq!(mask.effects.len(), 2, "the compare lands in the existing mask");
+    assert!(mask.effects.iter().any(|effect| matches!(effect.kind, texturecraft_engine::core::EffectKind::Compare { .. })));
 }
 
 #[test]
@@ -750,4 +764,261 @@ fn dragging_a_row_opacity_adds_one_undo_step() {
 
     assert!(opacity(&h) < before, "the drag lowers the opacity: {}", opacity(&h));
     assert_eq!(h.state().session.history_labels().len(), steps + 1, "every frame of the drag merges into one step");
+}
+
+/// When the selection moves to a layer below the panel's visible rows (a pick on the mesh, a command), its row scrolls into view
+#[test]
+fn a_newly_selected_layer_out_of_view_scrolls_into_view() {
+    let (mut h, _) = harness();
+    for index in 0..20 {
+        execute(&mut h.state_mut().session, "layer.add.fill", &json!({"name": format!("Filler {index}")})).unwrap();
+    }
+    h.run_steps(SETTLE_FRAMES);
+    let bottom = h.state().session.doc.project.texture_sets[h.state().session.ts()].stack[0];
+    let name = h.state().session.doc.project.layers[&bottom].name.clone();
+
+    let before = h.get_by_label(&name).rect();
+    assert!(before.top() > properties_top(&h), "the bottom layer starts out of view");
+    execute(&mut h.state_mut().session, "layer.select", &json!({"layer": bottom.0})).unwrap();
+    h.run_steps(SETTLE_FRAMES);
+
+    let after = h.get_by_label(&name).rect();
+    assert!(after.bottom() <= properties_top(&h), "its row is inside the panel");
+}
+
+/// The top of the Properties tab, which sits under the Layers panel
+fn properties_top(h: &Harness<'_, TextureCraftApp>) -> f32 {
+    h.query_all(by().role(egui::Role::Tab).label_contains("Properties")).next().map(|tab| tab.rect().top()).unwrap_or(f32::MAX)
+}
+
+/// Holding R and clicking the model lists the layers laying something down there instead of painting with the current tool; a row of the list, clicked or reached with the arrow keys and Enter, selects its layer, and Escape closes it
+#[test]
+fn r_and_a_click_on_the_model_list_the_layers_there_and_a_row_selects_one_without_painting() {
+    let (mut h, _) = harness();
+    let session = &mut h.state_mut().session;
+    let lower = LayerId(id(execute(session, "layer.add.fill", &json!({"name": "Lower fill", "color": "#aa3322"})).unwrap(), "layer"));
+    let upper = LayerId(id(execute(session, "layer.add.fill", &json!({"name": "Upper fill", "color": "#2233aa"})).unwrap(), "layer"));
+    let empty = LayerId(id(execute(session, "layer.add.paint", &json!({"name": "Empty on top"})).unwrap(), "layer"));
+    h.run_steps(SETTLE_FRAMES);
+    let steps = h.state().session.history_labels().len();
+    let view = h.state().viewport_rect;
+    let in_list = |h: &Harness<'_, TextureCraftApp>, name: &str| h.get_all_by_label(name).map(|node| node.rect()).find(|rect| view.contains(rect.center()));
+    let open_list = |h: &mut Harness<'_, TextureCraftApp>| {
+        let key = |pressed| egui::Event::Key { key: egui::Key::R, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        h.event(key(true));
+        h.hover_at(view.center());
+        h.run_steps(1);
+        click(h, view.center());
+        h.event(key(false));
+        h.run_steps(SETTLE_FRAMES);
+    };
+
+    open_list(&mut h);
+
+    assert!(in_list(&h, "Upper fill").is_some() && in_list(&h, "Lower fill").is_some(), "both fills under the click are listed over the view");
+    assert!(in_list(&h, "Empty on top").is_none(), "the empty top layer lays nothing down there");
+    assert_eq!(h.state().session.selected_layer(), Some(empty), "opening the list selects nothing yet");
+
+    h.key_press(egui::Key::ArrowDown);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(SETTLE_FRAMES);
+
+    assert_eq!(h.state().session.selected_layer(), Some(lower), "Down from the top row and Enter select the second layer");
+    assert!(h.state().layer_pick_list.is_none(), "picking closes the list");
+
+    open_list(&mut h);
+    let row = in_list(&h, "Upper fill").unwrap().center();
+    click(&mut h, row);
+    h.run_steps(SETTLE_FRAMES);
+
+    assert_eq!(h.state().session.selected_layer(), Some(upper), "the clicked row's layer is selected");
+    assert_eq!(h.state().session.history_labels().len(), steps, "no stroke was painted");
+
+    // The first Escape moves egui's focus off the top row: the list must close on it all the same
+    open_list(&mut h);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(SETTLE_FRAMES);
+
+    assert!(h.state().layer_pick_list.is_none(), "Escape closes the list");
+    assert_eq!(h.state().session.selected_layer(), Some(upper), "and selects nothing");
+}
+
+/// Two fills over the whole model, so R + click opens the list; returns the 3D view
+fn two_fills(h: &mut Harness<'_, TextureCraftApp>) -> egui::Rect {
+    for name in ["Lower fill", "Upper fill"] {
+        execute(&mut h.state_mut().session, "layer.add.fill", &json!({"name": name, "color": "#aa3322"})).unwrap();
+    }
+    h.run_steps(SETTLE_FRAMES);
+    h.state().viewport_rect
+}
+
+/// R + click at the middle of the 3D view
+fn open_pick_list(h: &mut Harness<'_, TextureCraftApp>) {
+    let middle = h.state().viewport_rect.center();
+    let key = |pressed| egui::Event::Key { key: egui::Key::R, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.event(key(true));
+    h.hover_at(middle);
+    h.run_steps(1);
+    click(h, middle);
+    h.event(key(false));
+    h.run_steps(SETTLE_FRAMES);
+    assert!(h.state().layer_pick_list.is_some(), "the list is open");
+}
+
+/// The list opened over an armed point pick is the innermost thing: Escape closes it first, and a press that closes it sets no point
+#[test]
+fn the_layer_pick_list_takes_escape_and_its_closing_press_before_an_armed_point_pick() {
+    let (mut h, _) = harness();
+    let view = two_fills(&mut h);
+    execute(&mut h.state_mut().session, "mask.add.black", &Value::Null).unwrap();
+    let effect = id(execute(&mut h.state_mut().session, "effect.add.generator", &json!({"generator": "3dDistance"})).unwrap(), "effect");
+    h.run_steps(SETTLE_FRAMES);
+    let generator = |h: &Harness<'_, TextureCraftApp>| h.state().session.doc.project.effect(LayerId(effect)).unwrap().1.kind.clone();
+    let armed =
+        |h: &Harness<'_, TextureCraftApp>| h.get_by_label("Pick 3D Position on the mesh").accesskit_node().toggled() == Some(egui::accesskit::Toggled::True);
+    h.get_by_label("Pick 3D Position on the mesh").click();
+    h.run_steps(SETTLE_FRAMES);
+    assert!(armed(&h), "the pick is armed");
+    let before = generator(&h);
+
+    open_pick_list(&mut h);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(SETTLE_FRAMES);
+
+    assert!(h.state().layer_pick_list.is_none(), "Escape closes the list");
+    assert!(armed(&h), "and leaves the point pick armed");
+
+    open_pick_list(&mut h);
+    click(&mut h, view.center() - egui::vec2(60.0, 40.0));
+    h.run_steps(SETTLE_FRAMES);
+
+    assert!(h.state().layer_pick_list.is_none(), "a press outside closes the list");
+    assert_eq!(generator(&h), before, "and sets no point");
+    assert!(armed(&h));
+}
+
+/// The list names layers of the stack it was opened on: an edit, an undo or another project closes it
+#[test]
+fn the_layer_pick_list_closes_when_the_document_changes() {
+    let (mut h, _) = harness();
+    two_fills(&mut h);
+    open_pick_list(&mut h);
+
+    execute(&mut h.state_mut().session, "edit.undo", &Value::Null).unwrap();
+    h.run_steps(SETTLE_FRAMES);
+
+    assert!(h.state().layer_pick_list.is_none());
+}
+
+/// In the split view, a press on the 2D view that closes the list paints nothing there
+#[test]
+fn a_press_on_the_2d_view_that_closes_the_layer_pick_list_does_not_paint() {
+    let (mut h, _) = harness();
+    two_fills(&mut h);
+    execute(&mut h.state_mut().session, "layer.add.paint", &Value::Null).unwrap();
+    h.state_mut().ui.layout = texturecraft_ui_egui::state::ViewLayout::Split;
+    h.run_steps(SETTLE_FRAMES);
+    let view = h.state().viewport_rect;
+    let over_2d = egui::pos2(view.right() + view.width() * 0.5, view.center().y);
+    let steps = h.state().session.history_labels().len();
+    open_pick_list(&mut h);
+
+    click(&mut h, over_2d);
+    h.run_steps(SETTLE_FRAMES);
+
+    assert!(h.state().layer_pick_list.is_none(), "the press closes the list");
+    assert_eq!(h.state().session.history_labels().len(), steps, "and paints no stroke");
+
+    click(&mut h, over_2d);
+    h.run_steps(SETTLE_FRAMES);
+
+    assert!(h.state().session.history_labels().len() > steps, "the next press paints there");
+}
+
+/// The list holds the spot it was opened on: a view that changed size or camera no longer has it under that point
+#[test]
+fn the_layer_pick_list_closes_when_the_view_changes() {
+    let (mut h, _) = harness();
+    two_fills(&mut h);
+    open_pick_list(&mut h);
+
+    h.state_mut().session.camera.yaw += 0.5;
+    h.run_steps(SETTLE_FRAMES);
+
+    assert!(h.state().layer_pick_list.is_none(), "the camera turned");
+
+    open_pick_list(&mut h);
+    h.set_size(egui::vec2(1300.0, 1000.0));
+    h.run_steps(SETTLE_FRAMES);
+
+    assert!(h.state().layer_pick_list.is_none(), "the view was resized");
+}
+
+#[test]
+fn r_and_a_click_leaves_an_armed_eyedropper_armed() {
+    let (mut h, _) = harness();
+    two_fills(&mut h);
+    h.state_mut().picking_color = Some(egui::Id::unique("armed eyedropper"));
+    h.run_steps(SETTLE_FRAMES);
+    assert!(h.state().picking_color.is_some(), "armed before the list opens");
+
+    open_pick_list(&mut h);
+
+    assert!(h.state().picking_color.is_some());
+
+    h.key_press(egui::Key::Escape);
+    h.run_steps(SETTLE_FRAMES);
+
+    assert!(h.state().layer_pick_list.is_none(), "Escape closes the list first");
+    assert!(h.state().picking_color.is_some(), "and leaves the eyedropper armed");
+}
+
+#[test]
+fn a_stroke_released_while_r_is_held_ends() {
+    let (mut h, _) = harness();
+    execute(&mut h.state_mut().session, "layer.add.paint", &Value::Null).unwrap();
+    h.run_steps(SETTLE_FRAMES);
+    let middle = h.state().viewport_rect.center();
+    let end = middle + egui::vec2(60.0, 0.0);
+    h.drag_at(middle);
+    h.run_steps(1);
+    h.hover_at(middle + egui::vec2(30.0, 0.0));
+    h.run_steps(1);
+    assert!(h.state().session.stroke_active(), "the stroke is under way");
+
+    h.event(egui::Event::Key { key: egui::Key::R, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+    h.hover_at(end);
+    h.run_steps(1);
+    h.drop_at(end);
+    h.run_steps(SETTLE_FRAMES);
+
+    assert!(!h.state().session.stroke_active());
+}
+
+#[test]
+fn the_label_under_the_pointer_is_announced_while_r_is_held() {
+    let (mut h, _) = harness();
+    let view = two_fills(&mut h);
+    h.event(egui::Event::Key { key: egui::Key::R, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+    h.hover_at(view.center());
+    h.run_steps(SETTLE_FRAMES);
+
+    let announced = h.query_all(by().label_contains("Upper fill  +")).any(|node| node.accesskit_node().live() == egui::accesskit::Live::Polite);
+
+    assert!(announced, "the layer's name is announced without moving the focus");
+}
+
+#[test]
+fn a_long_layer_pick_hint_stays_inside_the_viewport() {
+    let (mut harness, _) = harness();
+    let view = two_fills(&mut harness);
+    let layer_name = "Wide fill ".repeat(24);
+    execute(&mut harness.state_mut().session, "layer.rename", &json!({"name": layer_name})).unwrap();
+
+    harness.event(egui::Event::Key { key: egui::Key::R, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+    harness.hover_at(view.center());
+    harness.run_steps(SETTLE_FRAMES);
+
+    let hint = harness.query_all(by().label_contains(layer_name.trim())).find(|node| node.accesskit_node().live() == egui::accesskit::Live::Polite).unwrap();
+    assert!(view.contains_rect(hint.rect()), "the whole hint fits in the viewport");
 }

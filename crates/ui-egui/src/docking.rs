@@ -585,6 +585,9 @@ struct Panels<'a> {
 /// Room between a panel's edges and its contents
 const PANEL_BODY_MARGIN: Margin = Margin::symmetric(8, 4);
 
+/// Room around a panel of full-width list rows: none at the sides
+pub(crate) const LIST_PANEL_MARGIN: Margin = Margin::symmetric(0, 4);
+
 /// Narrowest Properties panel and so its dock column: the 300 point design width plus the solid scroll bar; narrower, the 3D projection settings' X, Y, Z fields (the widest row) overlap
 pub const PROPERTIES_MIN_WIDTH: f32 = 310.0;
 
@@ -615,8 +618,13 @@ pub(crate) fn panel_body(app: &mut TextureCraftApp, ui: &mut Ui, panel: Panel) {
         return;
     }
 
-    // Properties draws full-width bands and tabs, so it keeps its own margins
-    let margin = if panel == Panel::Properties { Margin::ZERO } else { PANEL_BODY_MARGIN };
+    // Let panels with full-width content set their own side margins
+    let margin = match panel {
+        Panel::Properties => Margin::ZERO,
+        Panel::History | Panel::Log => LIST_PANEL_MARGIN,
+        _ => PANEL_BODY_MARGIN,
+    };
+
     egui::Frame::new().inner_margin(margin).show(ui, |ui| match panel {
         Panel::MeshMapSettings => crate::bake_mode::mesh_map_settings_panel(app, ui),
         Panel::Assets => crate::shelf::body(app, ui),
@@ -629,7 +637,7 @@ pub(crate) fn panel_body(app: &mut TextureCraftApp, ui: &mut Ui, panel: Panel) {
         Panel::TextureSetSettings => crate::dock::texture_set_settings(app, ui),
         Panel::Properties => crate::dock::properties(app, ui),
 
-        // Display and Shader Settings scroll one page under their section tabs; History and Log scroll their own lists
+        // Each of these panels owns its scroll area
         Panel::Display => crate::display_settings::body(app, ui),
         Panel::Shader => crate::shader_settings::body(app, ui),
         Panel::History => crate::windows::history(app, ui),

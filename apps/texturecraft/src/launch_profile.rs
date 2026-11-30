@@ -110,14 +110,22 @@ mod tests {
             let plain = craft_nightly::parse_startup(BuildFlavor::NightlyV1, &spec, args(&[flag]), &StartupOptions::new()).unwrap();
             assert!(plain.is_version_query(), "plain {flag}");
 
-            let launcher = craft_nightly::parse_startup(
-                BuildFlavor::NightlyV1,
-                &spec,
-                args(&["--launch-profile", craft_nightly::NIGHTLY_V1_CONTRACT, "--profile-root", absolute(), flag]),
-                &StartupOptions::new(),
-            )
-            .unwrap();
-            assert!(launcher.is_version_query(), "launcher {flag}");
+            for header in [
+                ["--launch-profile", craft_nightly::NIGHTLY_V1_CONTRACT, "--profile-root", absolute()],
+                ["--profile-root", absolute(), "--launch-profile", craft_nightly::NIGHTLY_V1_CONTRACT],
+            ] {
+                let mut query = args(&header);
+                query.push(flag.into());
+                assert!(
+                    craft_nightly::parse_startup(BuildFlavor::NightlyV1, &spec, query, &StartupOptions::new()).unwrap().is_version_query(),
+                    "launcher {flag}"
+                );
+                let mut gpu = args(&header);
+                gpu.extend(args(&["--gpu", "nvidia", flag]));
+                let launch = craft_nightly::parse_startup(BuildFlavor::NightlyV1, &spec, gpu, &StartupOptions::new()).unwrap();
+                assert!(!launch.is_version_query());
+                assert_eq!(launch.passthrough_args, args(&["--gpu", "nvidia", flag]));
+            }
         }
 
         let file_named_version = craft_nightly::parse_startup(BuildFlavor::NightlyV1, &spec, args(&["--", "--version"]), &StartupOptions::new()).unwrap();

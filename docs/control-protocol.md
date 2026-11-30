@@ -22,7 +22,8 @@ Submitting the current name leaves history unchanged. The project file keeps its
 `effect.histogram {effect, channel?, bins?}` counts the values an effect reads (a levels
 effect's input), so an agent can pick its input range from the data. `effect.move {effect,
 index}` reorders an effect within its stack (0 = bottom) and `effect.duplicate {effect}` copies
-one just above itself. `effect.copy {effect?}` and `effect.cut {effect?}` put an effect on the
+one just above itself. `effect.moveUp {effect?}` / `effect.moveDown {effect?}` move the named (or
+selected) effect one place and reply `{moved}` (false at that end). `effect.copy {effect?}` and `effect.cut {effect?}` put an effect on the
 layer clipboard, and `effect.paste {layer?, target?}` adds it to another layer's content or mask.
 `layer.select {layers: [id], layer?}` selects several layers of one texture set at once (`layer`
 is the active one), and `{layer, range: true}` / `{layer, toggle: true}` do what Shift+click and
@@ -37,7 +38,18 @@ layer, the others in stack order; `layer.duplicate` puts the copies in one block
 topmost selected layer. Without `layer`, `layer.remove`, `layer.duplicate`,
 `layer.group` and `layer.visible` act on every selected layer; each of them and `layer.move
 {layers, above | index}` also take an explicit `layers` list. `session.inspect` lists the
-selection as `selectedLayers` (top row first).
+selection as `selectedLayers` (top row first). A command that takes `layer` is checked against
+the named layer of the active texture set, so it runs even with nothing selected.
+
+`layer.layersAt {x, y, viewport?}` lists the layers laying something down where the mesh is under a
+viewport point, top first (`{layers: [{layer, name, channels}]}`, in the shown channels).
+`layer.pickAt {x, y, viewport?, layer?}` selects the top one, or `layer` if it is listed there.
+Both commands skip hidden texture sets and respect solo. A folder instance is listed by its own
+row, with the channels drawn by its source.
+`layer.flatten {layer}` on a folder replies with a new fill layer above it holding the folder's
+result as image resources, and hides the folder; it is refused for a texture set with several UV
+tiles, for a visible folder holding an anchor point that a layer outside it reads, and for a
+folder whose layers' blend modes go past a channel's range (an image would clip the result).
 
 `mask.export {layer?, path}` writes the layer's evaluated mask as a 16-bit grayscale PNG at the
 texture set's resolution: black where the mesh does not cover the texture, with the orientation

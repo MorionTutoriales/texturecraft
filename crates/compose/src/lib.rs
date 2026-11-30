@@ -27,6 +27,7 @@ pub mod fill_copies;
 pub mod fill_copy;
 mod fill_depth;
 mod fill_place;
+mod flatten_folder_error;
 pub mod frame_placement;
 mod fur_lock;
 mod generator_maps;
@@ -78,9 +79,10 @@ pub use display::{DisplayKind, kinds_for, tile_bytes};
 pub use effect_histogram::EffectHistogram;
 pub use eval::{
     BLOCK, Composite, Inputs, MASK_CHANNEL, PaintTarget, Stencil, StrokePreview, all_tiles, compare_histograms, composite_tiles, composite_tiles_cached,
-    composite_tiles_with_projectors, covered_tiles, effect_histogram, flatten_layer, mask_at, mask_image, mask_texels, mask_values, pad_tiles,
-    stack_reads_neighbours,
+    composite_tiles_with_projectors, covered_tiles, effect_histogram, flatten_folder, flatten_layer, layers_at, mask_at, mask_image, mask_texels, mask_values,
+    pad_tiles, stack_reads_neighbours,
 };
+pub use flatten_folder_error::FlattenFolderError;
 pub use mask_gray::MaskGray;
 pub use padding_maps::PaddingMaps;
 pub use pattern_context::PatternContext;

@@ -568,14 +568,18 @@ impl Session {
         self.stroke.is_some()
     }
 
-    /// Commit the active stroke (one undo step).
+    /// Commit the active stroke as one undo step
     pub fn end_stroke(&mut self) -> Result<()> {
         let Some(mut stroke) = self.stroke.take() else { return Ok(()) };
+
         let size = (stroke.canvas.alpha.width(), stroke.canvas.alpha.height());
         if stroke.canvas.dirty.is_empty() {
             // Nothing painted: drop any mask effect the stroke created
             self.doc = stroke.before;
             return Ok(());
+        }
+        if self.painting_paths {
+            self.path_tiles.extend(stroke.canvas.dirty.iter().copied());
         }
 
         let gbuf = self.caches.get(stroke.ts).map(|c| c.gbuf.clone());
@@ -587,6 +591,7 @@ impl Session {
 
         let mesh = self.mesh.clone();
         let mut staging = std::mem::take(&mut stroke.staging);
+
         match stroke.target {
             Some(PaintTarget::Layer(id)) => {
                 let pixels = &mut self.doc.pixels;
@@ -605,10 +610,8 @@ impl Session {
                 return Ok(());
             }
         }
-        self.undo.push((stroke.label.clone(), stroke.before));
-        if self.undo.len() > crate::session::MAX_HISTORY {
-            self.undo.remove(0);
-        }
+
+        self.add_step(stroke.label, stroke.before);
         self.redo.clear();
         self.mark_modified();
 
@@ -695,6 +698,9 @@ impl Session {
 
     /// Commit a one-shot fill with the tool's material (one undo step), or into the quick mask.
     pub(crate) fn commit_fill(&mut self, label: &str, ts: usize, canvas: &StrokeCanvas, gray: &MaskGray) -> Result<()> {
+        if self.painting_paths {
+            self.path_tiles.extend(canvas.dirty.iter().copied());
+        }
         if self.quick_mask.editing {
             return self.paint_fill(ts, canvas, gray);
         }

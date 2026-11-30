@@ -397,7 +397,7 @@ fn grid(app: &mut TextureCraftApp, ui: &mut Ui, entries: &[(ShelfEntry, Option<u
 }
 
 /// Whether a library file is a saved smart mask (not a smart material)
-fn is_saved_mask(path: &std::path::Path) -> bool {
+pub(crate) fn is_saved_mask(path: &std::path::Path) -> bool {
     path.extension().is_some_and(|extension| extension == texturecraft_engine::smart_masks::SMART_MASK_EXT)
 }
 
@@ -440,7 +440,7 @@ pub(crate) fn tiles(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
 
 /// Read the user's saved smart materials (desktop library folder and the added library locations) unless they are already listed
 #[cfg(not(target_arch = "wasm32"))]
-fn scan_library(app: &mut TextureCraftApp) {
+pub(crate) fn scan_library(app: &mut TextureCraftApp) {
     if app.library.is_some() {
         return;
     }
@@ -466,10 +466,10 @@ fn scan_library(app: &mut TextureCraftApp) {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn scan_library(_: &mut TextureCraftApp) {}
+pub(crate) fn scan_library(_: &mut TextureCraftApp) {}
 
 /// A saved smart material's name: its file name without the extension
-fn saved_material_name(path: &std::path::Path) -> &str {
+pub(crate) fn saved_material_name(path: &std::path::Path) -> &str {
     path.file_stem().and_then(|stem| stem.to_str()).unwrap_or(SAVED_MATERIAL_NAME)
 }
 

@@ -198,7 +198,9 @@ mod tests {
         }
 
         assert_eq!(validate_and_prepare_root(&private, &spec).expect("reopen populated profile"), private);
-        assert_eq!(std::fs::read(private.join("app.ron")).unwrap(), b"saved profile data");
+        for name in ["app.ron", "ui.json", "errors.log", "nightly-session.lock", "nightly-session.json"] {
+            assert_eq!(std::fs::read(private.join(name)).unwrap(), b"saved profile data", "{name} remains intact after reopen");
+        }
 
         for name in PROFILE_FOLDERS {
             let path = private.join(name);

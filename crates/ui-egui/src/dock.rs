@@ -215,7 +215,7 @@ const SELECTED_LAYER_TINT: f32 = 0.3;
 const EYE_CHIP_INSET: f32 = 1.0;
 const EYE_CHIP_ROUNDING: f32 = 4.0;
 /// An effect thumbnail's corner rounding and border, the strike across a hidden effect's, and the line marking where a drag drops.
-const THUMBNAIL_ROUNDING: f32 = 2.0;
+pub(crate) const THUMBNAIL_ROUNDING: f32 = 2.0;
 const THUMBNAIL_BORDER_WIDTH: f32 = 1.0;
 const HIDDEN_STRIKE_WIDTH: f32 = 1.5;
 const DROP_LINE_WIDTH: f32 = 2.0;
@@ -280,6 +280,8 @@ const EFFECT_ROW_SHADES: [f32; 2] = [0.2, 0.5];
 /// Width of the blend mode and opacity pair at the right of an effect row (a gap between them), and of its opacity part.
 const EFFECT_BLEND_WIDTH: f32 = 82.0;
 const EFFECT_OPACITY_WIDTH: f32 = 36.0;
+/// Width of the column at an effect row's right end holding its remove cross
+const EFFECT_REMOVE_WIDTH: f32 = 17.0;
 /// Hover tint of alternating layer rows
 const ALTERNATE_LAYER_SHADE: f32 = 0.45;
 /// Maximum layer-tree nesting shown by the dock
@@ -309,7 +311,8 @@ fn layer_name_layout(rect: Rect, left: f32) -> (Rect, bool) {
 
 /// Preserve the effect eye, preview and a readable name before spending space on nesting.
 fn effect_row_indent(width: f32, level: usize, preview: f32) -> f32 {
-    (level as f32 * INDENT).min((width - ROW_LEFT_PADDING - EYE_COLUMN_WIDTH - preview - THUMBNAIL_GAP - MIN_NAME_WIDTH - ROW_RIGHT_PADDING).max(0.0))
+    let remove_column = ROW_CONTROL_GAP + EFFECT_REMOVE_WIDTH + ROW_RIGHT_PADDING;
+    (level as f32 * INDENT).min((width - ROW_LEFT_PADDING - EYE_COLUMN_WIDTH - preview - THUMBNAIL_GAP - MIN_NAME_WIDTH - remove_column).max(0.0))
 }
 
 /// X of the centre of the eye column at indent `level` in a row spanning from `left`.
@@ -400,6 +403,10 @@ fn layer_row(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, depth: usize
     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), row_height));
     let row = ui.interact(rect, ui.scope_id().with(("layer_row", layer.id.0)), Sense::click_and_drag());
     row.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, highlighted, &layer.name));
+    if app.layer_panel.reveal == Some(layer.id) {
+        app.layer_panel.reveal = None;
+        row.scroll_to_me(None);
+    }
 
     let painter = ui.painter().clone();
 
@@ -924,7 +931,7 @@ fn blend_controls(
     (picked, field.changed().then_some((percent / 100.0, merge)))
 }
 
-/// Effect `effect` of `stack` (a layer's content or, with `in_mask`, mask effects) at indent `level`.
+/// Effect `effect` of `stack` (a layer's content or, with `in_mask`, mask effects) at indent `level`
 #[allow(clippy::too_many_arguments)]
 fn effect_row(
     app: &mut TextureCraftApp,
@@ -983,11 +990,20 @@ fn effect_row(
         painter.line_segment([thumbnail.left_bottom(), thumbnail.right_top()], Stroke::new(HIDDEN_STRIKE_WIDTH, tokens.text_dim));
     }
 
-    // Hide blend controls when the name needs the room
+    // Keep the remove hitbox clear of the overlay scrollbar
+    let remove =
+        Rect::from_min_max(pos2(rect.right() - ROW_CONTROL_GAP - EFFECT_REMOVE_WIDTH, rect.top()), pos2(rect.right() - ROW_CONTROL_GAP, rect.bottom()));
+    let remove_hit = Rect::from_min_max(remove.min, pos2(remove.right().min(rect.right() - ui.spacing().scroll.bar_width), remove.bottom()));
+    let remove_response = ui.interact(remove_hit, ui.scope_id().with(("eff_remove", effect_id.0)), Sense::click()).on_hover_text(tr("Remove effect"));
+    remove_response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, trf("Remove effect {name}", &[("name", &effect.name)])));
+    let remove_color = if remove_response.hovered() { tokens.text } else { tokens.text_dim };
+    painter.text(remove.center(), egui::Align2::CENTER_CENTER, ic::X, egui::FontId::proportional(EYE_FONT_SIZE), remove_color);
+
+    // Show blending controls only when the name has room
     let name_left = thumbnail.right() + THUMBNAIL_GAP;
-    let controls_left = rect.right() - ROW_CONTROL_GAP - EFFECT_BLEND_WIDTH;
+    let controls_left = remove.left() - ROW_CONTROL_GAP - EFFECT_BLEND_WIDTH;
     let show_blend = controls_left - ROW_CONTROL_GAP - name_left >= MIN_NAME_WIDTH;
-    let name_right = if show_blend { controls_left - ROW_CONTROL_GAP } else { rect.right() - ROW_RIGHT_PADDING };
+    let name_right = if show_blend { controls_left - ROW_CONTROL_GAP } else { remove.left() - ROW_RIGHT_PADDING };
     let name_color = if visible { tokens.text } else { tokens.text_dim };
     let renaming = app.ui.rename.as_ref().is_some_and(|(id, _)| *id == effect_id.0);
     if renaming {
@@ -1022,6 +1038,9 @@ fn effect_row(
 
     if eye_response.clicked() {
         app.run("effect.set", json!({"effect": effect_id.0, "visible": !visible}));
+    } else if remove_response.clicked() {
+        app.run("effect.remove", json!({"effect": effect_id.0}));
+        return;
     } else if row.double_clicked() && !renaming {
         app.ui.rename = Some((effect_id.0, effect.name.clone()));
     } else if row.clicked() {
@@ -1078,6 +1097,23 @@ fn effect_row(
                 app.run("layer.select", json!({"layer": layer.id.0, "target": effect_id.0}));
                 app.run(command, json!({"effect": effect_id.0}));
                 ui.close();
+            }
+        }
+
+        // Rows list the stack top first and index 0 is its bottom, so up is one index higher
+        ui.separator();
+        if let Some(index) = position(effect_id.0) {
+            let top = stack.len() - 1;
+            for (label, to, enabled) in [
+                (tr("Move up"), index + 1, index < top),
+                (tr("Move down"), index.saturating_sub(1), index > 0),
+                (tr("Move to top"), top, index < top),
+                (tr("Move to bottom"), 0, index > 0),
+            ] {
+                if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                    app.run("effect.move", json!({"effect": effect_id.0, "index": to}));
+                    ui.close();
+                }
             }
         }
 
@@ -1316,6 +1352,7 @@ fn layer_context_menu(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, con
     run(app, ui, tr("Add white mask"), "mask.add.white", json!({"layer": layer_id}), layer.mask.is_none());
     run(app, ui, tr("Add black mask"), "mask.add.black", json!({"layer": layer_id}), layer.mask.is_none());
     run(app, ui, tr("Add mask with color selection"), "mask.add.colorSelection", json!({"layer": layer_id}), true);
+    run(app, ui, tr("Add mask with height combination"), "mask.add.heightCombination", json!({"layer": layer_id}), true);
     if !content_thumbnail {
         ui.separator();
         mask_management_menu(app, ui, layer, false);
@@ -1325,7 +1362,8 @@ fn layer_context_menu(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, con
     ui.separator();
     solo_menu(app, ui, layer.id);
     ui.separator();
-    run(app, ui, tr("Flatten layer"), "layer.flatten", json!({"layer": layer_id}), !layer.is_group());
+    let flatten = if layer.is_group() { tr("Flatten folder") } else { tr("Flatten layer") };
+    run(app, ui, flatten, "layer.flatten", json!({"layer": layer_id}), true);
     #[cfg(not(target_arch = "wasm32"))]
     if ui.button(tr("Create smart material")).clicked() {
         let file = crate::library_dir().join(format!("{}.tcmat", texturecraft_engine::formats::sanitize_resource_name(&layer.name)));
@@ -2705,11 +2743,13 @@ mod layer_layout_tests {
             for level in 0..=14 {
                 for preview in [18.0, 21.6, 28.0] {
                     let indent = effect_row_indent(width, level, preview);
-                    let eye_right = 7.0 + indent + 16.0;
-                    let preview_left = 7.0 + indent + 22.0;
-                    let name_left = preview_left + preview + 8.0;
+                    let eye_right = ROW_LEFT_PADDING + indent + EYE_SIZE;
+                    let preview_left = ROW_LEFT_PADDING + indent + EYE_COLUMN_WIDTH;
+                    let name_left = preview_left + preview + THUMBNAIL_GAP;
+                    let name_end = width - ROW_CONTROL_GAP - EFFECT_REMOVE_WIDTH - ROW_RIGHT_PADDING;
+
                     assert!(eye_right < preview_left);
-                    assert!(name_left + 20.0 <= width - 6.0 + 0.001);
+                    assert!(name_left + MIN_NAME_WIDTH <= name_end + 0.001, "width {width}, level {level}, preview {preview}");
                 }
             }
         }
