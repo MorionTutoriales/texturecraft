@@ -11,6 +11,7 @@ use texturecraft_engine::core::{Channel, CookResolution, LayerId, LayerKind, Lin
 use texturecraft_ui_egui::TextureCraftApp;
 use texturecraft_ui_egui::screen_pick::{PickOutcome, ScreenPick};
 use texturecraft_ui_egui::shelf::{Asset, ShelfDrag};
+use texturecraft_ui_egui::shelf_drag_ghost::{ShelfDragVerdict, shown};
 
 use crate::fill_support::{click_node, fill_app, fill_of};
 use crate::filter_support::{along, click_at, drag, undo_depth};
@@ -782,7 +783,7 @@ fn a_plain_fill_picks_one_whole_material_from_its_card_and_clears_it() {
 /// Drops shelf `asset` on the middle of the `role` named `label`, as a drag from the Assets panel ends there
 fn drop_on(harness: &mut Harness<'_, TextureCraftApp>, asset: Asset, role: Role, label: &str) {
     let position = harness.get_by_role_and_label(role, label).rect().center();
-    egui::DragAndDrop::set_payload(&harness.ctx, ShelfDrag { asset, label: "Dragged".into() });
+    egui::DragAndDrop::set_payload(&harness.ctx, ShelfDrag { asset, label: "Dragged".into(), thumb: None });
     harness.hover_at(position);
     harness.run_steps(2);
 
@@ -805,6 +806,38 @@ fn a_material_dropped_on_the_orb_or_the_material_card_becomes_the_fills_material
 
     assert_eq!(whole_material(&harness, layer).as_deref(), Some("steel"), "so does the material card");
     assert_eq!(harness.state().session.doc.project.layers.len(), layers, "the drop edits the fill: no layer is added");
+}
+
+/// What the drag badge says while `asset` hovers the middle of the `role` named `label`; the drag is then dropped nowhere
+fn verdict_over(harness: &mut Harness<'_, TextureCraftApp>, asset: Asset, role: Role, label: &str) -> ShelfDragVerdict {
+    let position = harness.get_by_role_and_label(role, label).rect().center();
+    egui::DragAndDrop::set_payload(&harness.ctx, ShelfDrag { asset, label: "Dragged".into(), thumb: None });
+    harness.hover_at(position);
+    harness.run_steps(2);
+    let verdict = shown(&harness.ctx).expect("the dragged asset follows the pointer").verdict;
+
+    egui::DragAndDrop::clear_payload(&harness.ctx);
+    harness.run_steps(SETTLE_FRAMES);
+    verdict
+}
+
+#[test]
+fn the_drag_badge_says_the_orb_and_the_material_card_take_a_plain_material_only() {
+    let (mut harness, layer) = app_with_fill(json!({}));
+
+    for (role, label) in [(Role::Image, "Material"), (Role::ComboBox, "None")] {
+        let plain = verdict_over(&mut harness, Asset::Material("copper_hammered"), role, label);
+        let smart = verdict_over(&mut harness, Asset::Material("steel_painted_worn"), role, label);
+
+        assert_eq!((plain, smart), (ShelfDragVerdict::Valid, ShelfDragVerdict::NotValid), "over {label}");
+    }
+
+    link_fill(&mut harness, layer, Vec::new(), &[]);
+    harness.state_mut().toasts.clear();
+
+    let linked = verdict_over(&mut harness, Asset::Material("copper_hammered"), Role::Image, "Material");
+
+    assert_eq!(linked, ShelfDragVerdict::NotValid, "a linked material's orb takes nothing");
 }
 
 #[test]

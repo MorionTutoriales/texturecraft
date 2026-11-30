@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use egui::{Color32, Painter, Rect, Response, Stroke, StrokeKind, Ui};
+use egui::{Color32, Painter, Rect, Response, Ui};
 use egui_phosphor::regular as ic;
 use serde_json::{Value, json};
 use texturecraft_engine::Session;
@@ -40,12 +40,6 @@ use crate::state::UiState;
 use crate::theme::Tokens;
 use crate::tile_picture::TilePicture;
 use crate::widgets::{dnd_release, press_edit};
-
-/// Width of the outline round a place that takes the dragged material
-const DROP_STROKE_WIDTH: f32 = 2.0;
-
-/// Corner rounding of that outline
-const DROP_ROUNDING: f32 = 3.0;
 
 /// Decimals a linked material's number input shows
 const FLOAT_DECIMALS: usize = 2;
@@ -126,8 +120,7 @@ fn material_drop(app: &mut TextureCraftApp, ui: &Ui, response: &Response, base: 
         return;
     }
 
-    let accent = Tokens::get(ui.ctx()).accent;
-    ui.painter().rect_stroke(response.rect, DROP_ROUNDING, Stroke::new(DROP_STROKE_WIDTH, accent), StrokeKind::Inside);
+    crate::shelf_drag_ghost::outline_target(ui, response.rect);
     if let Some(material) = dnd_release::<ShelfDrag>(response).and_then(|drag| plain(&drag)) {
         app.run("layer.fill.material", with(base, json!({"material": material.id})));
     }
