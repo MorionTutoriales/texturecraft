@@ -87,8 +87,8 @@ mod native {
     const RECORD_EXT: &str = "origin.json";
     /// The largest record read: it holds one path
     const MAX_RECORD_BYTES: u64 = 64 << 10;
-    /// The most folder entries looked at
-    const MAX_ENTRIES: usize = 10_000;
+    /// The most copies listed
+    const MAX_COPIES: usize = 10_000;
 
     #[derive(Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -142,13 +142,20 @@ mod native {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(error),
         };
-        let mut found: Vec<(SystemTime, PathBuf)> = entries
-            .take(MAX_ENTRIES)
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.extension().is_some_and(|extension| extension == PROJECT_EXT))
-            .filter_map(|path| Some((file_time(&path)?, path)))
-            .collect();
+        let mut found: Vec<(SystemTime, PathBuf)> = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            if path.extension().is_some_and(|extension| extension == PROJECT_EXT)
+                && let Some(time) = file_time(&path)
+            {
+                found.push((time, path));
+            }
+        }
+
+        // A listing that left copies out would look complete
+        if found.len() > MAX_COPIES {
+            return Err(std::io::Error::other(format!("more than {MAX_COPIES} autosave copies")));
+        }
         found.sort_by(|(first_time, first), (second_time, second)| second_time.cmp(first_time).then_with(|| first.cmp(second)));
 
         Ok(found
@@ -157,8 +164,8 @@ mod native {
                 let (saved_project, session) =
                     read_record(&path.with_extension(RECORD_EXT)).map_or((None, None), |record| (record.saved_project, record.session));
 
-                // Only a saved project written since the copy was made is known to hold its work
-                let newer = saved_project.as_deref().and_then(|saved| file_time(Path::new(saved))).is_none_or(|saved_time| time > saved_time);
+                // Only a saved project written after the copy was made is known to hold its work
+                let newer = saved_project.as_deref().and_then(|saved| file_time(Path::new(saved))).is_none_or(|saved_time| time >= saved_time);
                 AutosaveCopy {
                     name: path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default(),
                     path: path.display().to_string(),

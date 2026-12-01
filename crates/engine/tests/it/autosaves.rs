@@ -51,6 +51,13 @@ fn a_copy_is_newer_until_its_project_is_saved_after_it() {
         written(&copy, hour * age);
         record_origin(&copy, saved.map(PathBuf::as_path), None).unwrap();
     }
+    // A project saved at the very moment of the copy is not known to hold its work
+    let (tied, moment) = (folder.join("tied.saved"), SystemTime::now() - hour * 6);
+    for path in [&tied, &folder.join("tied.tcraft")] {
+        std::fs::write(path, b"project").unwrap();
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(moment).unwrap();
+    }
+    record_origin(&folder.join("tied.tcraft"), Some(&tied), None).unwrap();
     // A copy an earlier version wrote has no record
     written(&folder.join("old.tcraft"), hour * 5);
 
@@ -59,7 +66,7 @@ fn a_copy_is_newer_until_its_project_is_saved_after_it() {
     let states: Vec<(&str, bool, bool)> = copies.iter().map(|(name, newer, saved)| (name.as_str(), *newer, saved.is_some())).collect();
     assert_eq!(
         states,
-        [("behind", true, true), ("ahead", false, true), ("gone", true, true), ("unsaved", true, false), ("old", true, false)],
+        [("behind", true, true), ("ahead", false, true), ("gone", true, true), ("unsaved", true, false), ("old", true, false), ("tied", true, true)],
         "newest first; only the project saved after its copy covers it"
     );
     std::fs::remove_dir_all(&folder).unwrap();
