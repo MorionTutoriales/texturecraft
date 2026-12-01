@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+use texturecraft_engine::autosave_cmds::held_by_another_run;
 use texturecraft_engine::core::PROJECT_EXT;
 use texturecraft_engine::formats::export::sanitize_file_stem;
 
@@ -18,17 +19,21 @@ const COPY_MARK: &str = "copy";
 /// The longest stem kept, so the suffix and the temporary files of a save still fit a file name
 const MAX_STEM_CHARS: usize = 170;
 
+/// The most names tried for a saved project's copy while other runs hold the earlier ones
+const MAX_COPY_NAMES: u32 = 64;
+
 impl TextureCraftApp {
     /// Detach a recovered project because the original can overwrite its autosave copy.
     pub(crate) fn detach_autosave_copy(&mut self) -> bool {
-        let Some(path) = self.session.path.as_deref() else {
+        let Some(path) = self.session.path.as_deref().map(PathBuf::from) else {
             return false;
         };
 
-        if !is_copy_in(Path::new(path), &user_dir("autosave")) {
+        if !is_copy_in(&path, &user_dir("autosave")) {
             return false;
         }
 
+        self.answer_recovery(&path);
         self.session.path = None;
         self.session.modified = true;
         true
@@ -45,7 +50,8 @@ impl TextureCraftApp {
     }
 
     /// The open project's autosave file in `folder`. A saved project's copy is named after its file and stays the
-    /// same across restarts; an unsaved project's copy keeps its first autosave name until the project is saved
+    /// same across restarts, unless another run holds it ([`held_by_another_run`]): then the next free name is taken.
+    /// An unsaved project's copy keeps its first autosave name until the project is saved
     pub(crate) fn autosave_path(&mut self, folder: &Path) -> PathBuf {
         let Some(saved) = self.session.path.as_deref() else {
             let project = self.session.project_id;
@@ -63,8 +69,23 @@ impl TextureCraftApp {
 
         let saved = absolute(Path::new(saved));
         let stem = saved.file_stem().map_or_else(|| self.session.doc.project.name.clone(), |stem| stem.to_string_lossy().into_owned());
-        folder.join(file_name(&stem, hash(saved.as_os_str().as_encoded_bytes())))
+        let key = saved.as_os_str().as_encoded_bytes();
+        let own = self.session_marker.as_ref().map(|marker| marker.id());
+
+        (0..MAX_COPY_NAMES)
+            .map(|attempt| folder.join(file_name(&stem, copy_suffix(key, attempt))))
+            .find(|copy| !held_by_another_run(copy, own))
+            .unwrap_or_else(|| folder.join(file_name(&stem, new_suffix(self.session.project_id))))
     }
+}
+
+/// The project part of a copy's file stem, without the mark and suffix; any other stem as it is
+pub(crate) fn project_stem(stem: &str) -> &str {
+    stem.rsplit_once('-')
+        .filter(|(_, suffix)| suffix.len() == SUFFIX_DIGITS && suffix.bytes().all(|digit| digit.is_ascii_hexdigit()))
+        .and_then(|(prefix, _)| prefix.rsplit_once('-'))
+        .filter(|(_, mark)| mark.eq_ignore_ascii_case(COPY_MARK))
+        .map_or(stem, |(project, _)| project)
 }
 
 fn file_name(stem: &str, suffix: u64) -> String {
@@ -126,6 +147,16 @@ fn is_copy_in(path: &Path, folder: &Path) -> bool {
     same_location(path, &folder.join(generated_name))
 }
 
+/// The suffix of the `attempt`th name for the copy of the saved project file `key`
+fn copy_suffix(key: &[u8], attempt: u32) -> u64 {
+    if attempt == 0 {
+        return hash(key);
+    }
+
+    // A path holds no zero byte, so no other project's file gives these bytes
+    hash(&[key, &[0], &attempt.to_le_bytes()].concat())
+}
+
 /// A suffix for the unsaved project `project`: from this process and the moment, so another instance or a later run
 /// takes a different one
 fn new_suffix(project: u64) -> u64 {
@@ -146,7 +177,9 @@ fn hash(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use texturecraft_engine::Session;
+    use texturecraft_engine::autosave_cmds::record_origin;
     use texturecraft_engine::geom::primitives;
+    use texturecraft_engine::session_marker::SessionMarker;
 
     use super::*;
 
@@ -213,6 +246,35 @@ mod tests {
         assert_ne!(first, second);
         assert_ne!(first, same_name_elsewhere, "files of one name in two folders keep two copies");
         assert_eq!(copy_of("work/Hero_v1.tcraft"), first, "a later run finds the same copy");
+    }
+
+    #[test]
+    fn an_autosave_never_writes_over_a_copy_an_unfinished_run_left() {
+        let folder = tempfile::tempdir().unwrap();
+        let saved_app = || {
+            let mut app = app(project("hero"));
+            app.session.path = Some("work/hero.tcraft".to_string());
+            app
+        };
+        let left = saved_app().autosave_path(folder.path());
+        let crashed = SessionMarker::start(folder.path()).unwrap();
+        std::fs::write(&left, b"unsaved work").unwrap();
+        record_origin(&left, None, Some(crashed.id())).unwrap();
+        drop(crashed);
+
+        let mut later = saved_app();
+        later.session_marker = Some(SessionMarker::start(folder.path()).unwrap());
+        let other = later.autosave_path(folder.path());
+        assert_ne!(other, left);
+
+        std::fs::write(&other, b"later work").unwrap();
+        record_origin(&other, None, later.session_marker.as_ref().map(SessionMarker::id)).unwrap();
+        assert_eq!(later.autosave_path(folder.path()), other, "a run keeps replacing its own copy");
+
+        for marker in SessionMarker::claim_interrupted(folder.path()) {
+            marker.retire().unwrap();
+        }
+        assert_eq!(saved_app().autosave_path(folder.path()), left, "the name is free once that run is finished with");
     }
 
     #[test]

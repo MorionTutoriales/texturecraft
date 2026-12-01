@@ -90,6 +90,8 @@ pub mod resource_status;
 pub mod resource_update_cmds;
 pub mod session;
 mod session_log;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod session_marker;
 pub mod set_cmds;
 pub mod shader_parameters;
 pub mod smart_masks;

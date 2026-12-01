@@ -750,10 +750,24 @@ In the app, `viewport.frame` also resets the 2D view (pan, zoom and rotation), a
 
 `project.autosaves {dir?}` lists the autosave copies, newest first: `path`, `name`, `modified`
 (RFC 3339, UTC), `savedProject` (the project file the copy was made from; null for a project never
-saved, or a copy without a record) and `newer` (false once that file has been saved after the copy).
+saved, or a copy without a record), `newer` (false once that file has been saved after the copy) and
+`session` (the app run that wrote it, or null).
 The desktop app lists its own `autosave` folder; elsewhere give `dir`. Automation clients are refused
 `dir`, as every host folder. Beside each copy the app keeps `<copy>.origin.json` with the saved
-project's path.
+project's path and the run.
+
+`project.autosave.discard {path, dir?}` deletes a copy and its record; it refuses anything that is
+not a project file directly inside that folder. Automation clients are refused it, as it takes a host
+path.
+
+While it runs, the desktop app holds a lock on `<run>.running` in the autosave folder and deletes it
+on a normal quit. At startup, copies that are `newer` and were written by a run that left its marker
+are offered in **Recover Unsaved Work**: Recover (`file.open`, as an unsaved project), Show in folder
+and Discard. Copies left unanswered are offered again at the next start. Runs started with
+`--control` do none of this.
+
+An autosave never writes over a copy of another run whose marker is still there: a saved project's
+copy then takes another name, until that run quits or what it left has been answered.
 
 ## Camera views and projection
 

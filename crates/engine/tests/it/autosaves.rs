@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime};
 use serde_json::{Value, json};
 use texturecraft_engine::autosave_cmds::record_origin;
 use texturecraft_engine::geom::primitives;
+use texturecraft_engine::session_marker::SessionMarker;
 use texturecraft_engine::{Session, execute};
 
 fn folder(tag: &str) -> PathBuf {
@@ -48,7 +49,7 @@ fn a_copy_is_newer_until_its_project_is_saved_after_it() {
     for (name, age, saved) in [("behind", 1, Some(&behind)), ("ahead", 2, Some(&ahead)), ("gone", 3, Some(&gone)), ("unsaved", 4, None)] {
         let copy = folder.join(format!("{name}.tcraft"));
         written(&copy, hour * age);
-        record_origin(&copy, saved.map(PathBuf::as_path)).unwrap();
+        record_origin(&copy, saved.map(PathBuf::as_path), None).unwrap();
     }
     // A copy an earlier version wrote has no record
     written(&folder.join("old.tcraft"), hour * 5);
@@ -93,5 +94,54 @@ fn the_apps_folder_is_the_default_and_stays_when_another_project_opens() {
     for hostile in [json!({"dir": 3}), json!({"dir": ""}), json!({"dir": folder.join("hero.tcraft")})] {
         assert!(execute(&mut app, "project.autosaves", &hostile).is_err(), "{hostile}");
     }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn only_a_run_that_ended_without_retiring_its_marker_is_claimed_once() {
+    let folder = folder("markers");
+    let running = SessionMarker::start(&folder).unwrap();
+    let quit = SessionMarker::start(&folder).unwrap();
+    quit.retire().unwrap();
+    let crashed = SessionMarker::start(&folder).unwrap();
+    let crashed_id = crashed.id().to_owned();
+    drop(crashed);
+    // A marker another run is still making, and a file that is no marker
+    std::fs::write(folder.join("starting.running"), b"").unwrap();
+    std::fs::write(folder.join("notes.txt"), b"x").unwrap();
+
+    let claimed = SessionMarker::claim_interrupted(&folder);
+
+    let ids: Vec<&str> = claimed.iter().map(SessionMarker::id).collect();
+    assert_eq!(ids, [crashed_id.as_str()]);
+    assert!(SessionMarker::claim_interrupted(&folder).is_empty(), "a second app leaves a claimed marker alone");
+    drop(claimed);
+    assert_eq!(SessionMarker::claim_interrupted(&folder).len(), 1, "an unresolved marker is offered again");
+    running.retire().unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn discard_deletes_only_a_copy_of_the_autosave_folder() {
+    let folder = folder("discard");
+    let inside = folder.join("autosave");
+    std::fs::create_dir(&inside).unwrap();
+    let (copy, outside, notes) = (inside.join("hero.tcraft"), folder.join("hero.tcraft"), inside.join("notes.txt"));
+    for path in [&copy, &outside, &notes] {
+        written(path, Duration::ZERO);
+    }
+    record_origin(&copy, None, Some("run")).unwrap();
+    let mut app = session();
+    app.autosave_dir = Some(inside.clone());
+
+    let sideways = inside.join("..").join("hero.tcraft");
+    for refused in [json!({}), json!({"path": outside}), json!({"path": notes}), json!({"path": inside}), json!({"path": sideways})] {
+        assert!(execute(&mut app, "project.autosave.discard", &refused).is_err(), "{refused}");
+    }
+    assert!(outside.exists() && notes.exists() && copy.exists());
+
+    execute(&mut app, "project.autosave.discard", &json!({"path": copy})).unwrap();
+
+    assert!(!copy.exists() && !inside.join("hero.origin.json").exists());
     std::fs::remove_dir_all(&folder).unwrap();
 }

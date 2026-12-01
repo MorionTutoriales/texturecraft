@@ -245,6 +245,8 @@ impl eframe::App for Shell {
     }
 
     fn on_exit(&mut self) {
+        // A normal quit: what this run autosaved needs no recovery
+        self.app.finish_session();
         if let Some(hook) = self.exit_hook.take() {
             hook();
         }
@@ -483,6 +485,9 @@ fn main() {
             app.set_startup_update_check(checks_for_updates_at_start(control));
             if let Some(port) = control {
                 app.control = Some(control_server::start(port, cc.egui_ctx.clone()));
+            } else {
+                // A scripted run gets no recovery dialog over its window
+                app.watch_sessions();
             }
             if previous_nightly_unclean || session_health_warning {
                 use texturecraft_ui_egui::i18n::tr;

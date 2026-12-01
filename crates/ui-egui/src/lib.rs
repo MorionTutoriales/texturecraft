@@ -17,6 +17,8 @@ mod auto_rebake;
 mod autosave_name;
 #[cfg(not(target_arch = "wasm32"))]
 mod autosave_notice;
+#[cfg(not(target_arch = "wasm32"))]
+mod autosave_recovery;
 mod bake_job;
 pub mod bake_mode;
 mod bake_preset;
@@ -410,6 +412,12 @@ pub struct TextureCraftApp {
     project_name_editor_opening: Option<u64>,
     #[cfg(not(target_arch = "wasm32"))]
     autosave_notice: autosave_notice::AutosaveNotice,
+    /// This run's marker in the autosave folder; None until [`TextureCraftApp::watch_sessions`]
+    #[cfg(not(target_arch = "wasm32"))]
+    session_marker: Option<texturecraft_engine::session_marker::SessionMarker>,
+    /// What interrupted runs left to recover
+    #[cfg(not(target_arch = "wasm32"))]
+    autosave_recovery: Option<autosave_recovery::AutosaveRecovery>,
     /// The brightness and accent the style was last built for.
     styled: Option<(theme::Brightness, theme::Accent)>,
     /// Whether the window had focus last frame.
@@ -567,6 +575,10 @@ impl TextureCraftApp {
             project_name_editor_opening: None,
             #[cfg(not(target_arch = "wasm32"))]
             autosave_notice: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            session_marker: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            autosave_recovery: None,
             styled: None,
             focused: true,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1237,6 +1249,7 @@ impl TextureCraftApp {
         let path = self.autosave_path(&dir);
         let snapshot = self.session.project_snapshot();
         let saved_project = self.session.path.clone().map(std::path::PathBuf::from);
+        let run = self.session_marker.as_ref().map(|marker| marker.id().to_owned());
         let reporter = self.autosave_notice.reporter(ctx);
         let spawn_reporter = self.autosave_notice.reporter(ctx);
         let target = path.clone();
@@ -1246,7 +1259,7 @@ impl TextureCraftApp {
             drop(snapshot);
 
             if result.is_ok()
-                && let Err(e) = texturecraft_engine::autosave_cmds::record_origin(&path, saved_project.as_deref())
+                && let Err(e) = texturecraft_engine::autosave_cmds::record_origin(&path, saved_project.as_deref(), run.as_deref())
             {
                 log::warn!("could not record which project {} was made from: {e}", path.display());
             }
