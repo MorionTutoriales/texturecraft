@@ -46,9 +46,10 @@ mod native {
     use std::time::SystemTime;
 
     use chrono::{DateTime, SecondsFormat, Utc};
-    use serde::{Deserialize, Serialize};
     use texturecraft_core::PROJECT_EXT;
 
+    use crate::autosave_copy::AutosaveCopy;
+    use crate::autosave_record::AutosaveRecord;
     use crate::{EngineError, Result};
 
     /// A copy's record is its file name with this extension
@@ -58,34 +59,18 @@ mod native {
     /// The most copies listed
     const MAX_COPIES: usize = 10_000;
 
-    #[derive(Serialize, Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Record {
-        saved_project: Option<String>,
-    }
-
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    pub(super) struct Listed {
-        path: String,
-        name: String,
-        modified: String,
-        saved_project: Option<String>,
-        newer: bool,
-    }
-
     /// Record beside the autosave `copy` the project file `saved_project` it was made from (None: never saved)
     pub fn record_origin(copy: &Path, saved_project: Option<&Path>) -> Result<()> {
         let saved_project = saved_project.map(absolute);
 
         // A path that is not Unicode cannot be kept in the record: the copy then reads as unsaved, and stays offered
-        let record = Record { saved_project: saved_project.and_then(|path| path.to_str().map(str::to_owned)) };
+        let record = AutosaveRecord { saved_project: saved_project.and_then(|path| path.to_str().map(str::to_owned)) };
         let bytes = serde_json::to_vec(&record).map_err(|error| EngineError::Other(error.to_string()))?;
         texturecraft_formats::write_atomic(&copy.with_extension(RECORD_EXT), &bytes).map_err(|error| EngineError::Other(error.to_string()))
     }
 
     /// The project files of `folder`, newest first; a folder not made yet holds none
-    pub(super) fn copies(folder: &Path) -> std::io::Result<Vec<Listed>> {
+    pub(super) fn copies(folder: &Path) -> std::io::Result<Vec<AutosaveCopy>> {
         let entries = match std::fs::read_dir(folder) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -114,7 +99,7 @@ mod native {
 
                 // Only a saved project written after the copy was made is known to hold its work
                 let newer = saved_project.as_deref().and_then(|saved| file_time(Path::new(saved))).is_none_or(|saved_time| time >= saved_time);
-                Listed {
+                AutosaveCopy {
                     name: path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default(),
                     path: path.display().to_string(),
                     modified: DateTime::<Utc>::from(time).to_rfc3339_opts(SecondsFormat::Secs, true),
@@ -131,7 +116,7 @@ mod native {
         if metadata.is_file() { metadata.modified().ok() } else { None }
     }
 
-    fn read_record(path: &Path) -> Option<Record> {
+    fn read_record(path: &Path) -> Option<AutosaveRecord> {
         file_time(path)?;
         let mut bytes = Vec::new();
         std::fs::File::open(path).ok()?.take(MAX_RECORD_BYTES).read_to_end(&mut bytes).ok()?;
