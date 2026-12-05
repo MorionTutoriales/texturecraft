@@ -17,6 +17,8 @@ pub mod alpha_params;
 pub mod alphas;
 pub mod brush;
 pub mod commit;
+mod library_normal_map;
+mod normal_map_texel;
 pub mod normal_maps;
 pub mod path;
 pub mod pickup;

@@ -11,8 +11,9 @@ use texturecraft_core::{
 use texturecraft_geom::glam::{Quat, Vec2, Vec3};
 
 use crate::commands::{CommandSpec, always, bad, boolp, channel_param, f32p, layer_param, strp, u64p, vec3};
+use crate::decal_image::DecalImage;
 use crate::layer_cmds::{FULL_TURN_DEGREES, MAX_PROJECTION_DEPTH};
-use crate::normal_map_cmds::{Picture, map_param};
+use crate::normal_map_picture::NormalMapPicture;
 use crate::tool_cmds::{pair, viewport_of};
 use crate::{Result, Session, StackTarget, cmd};
 
@@ -155,50 +156,6 @@ fn carried_up(s: &Session, from: (Vec3, Vec3), to: Vec3) -> Vec3 {
     Quat::from_rotation_arc(old_normal, new_normal) * old_up
 }
 
-/// What a new decal projects
-enum DecalImage {
-    /// An image resource of the project, by name
-    Resource(String),
-    /// A library normal map, added to the project with the decal
-    NormalMap { label: &'static str, picture: Picture },
-}
-
-impl DecalImage {
-    /// The params' `image` or `normalMap`, and the image's width over its height
-    fn param(session: &Session, command: &str, params: &Value) -> Result<(DecalImage, f32)> {
-        if params.get("normalMap").is_some() {
-            if params.get("image").is_some() {
-                return Err(bad(command, "give `image` or `normalMap`, not both"));
-            }
-
-            let map = map_param(command, params, "normalMap")?;
-
-            // Library maps are square
-            return Ok((DecalImage::NormalMap { label: map.label, picture: Picture::of(map)? }, 1.0));
-        }
-
-        let image = strp(params, "image").ok_or_else(|| bad(command, "`image` or `normalMap` is required"))?.to_string();
-        let resource = session.images.get(&image).ok_or_else(|| bad(command, format!("no image resource `{image}` (import it first)")))?;
-        let aspect = resource.width as f32 / resource.height.max(1) as f32;
-        Ok((DecalImage::Resource(image), aspect))
-    }
-
-    fn default_channel(&self) -> Channel {
-        match self {
-            DecalImage::Resource(_) => Channel::BaseColor,
-            DecalImage::NormalMap { .. } => Channel::Normal,
-        }
-    }
-
-    /// The name a decal layer takes when the params give none
-    fn layer_name(&self) -> String {
-        match self {
-            DecalImage::Resource(image) => std::path::Path::new(image).file_stem().and_then(|stem| stem.to_str()).unwrap_or("Decal").to_string(),
-            DecalImage::NormalMap { label, .. } => (*label).to_string(),
-        }
-    }
-}
-
 fn add(session: &mut Session, params: &Value) -> Result<Value> {
     let command = "layer.add.decal";
     let (picked, aspect) = DecalImage::param(session, command, params)?;
@@ -209,7 +166,7 @@ fn add(session: &mut Session, params: &Value) -> Result<Value> {
         Some("mask") => None,
         _ => Some(channel_param(command, params, "channel")?.unwrap_or_else(|| picked.default_channel())),
     };
-    if matches!(picked, DecalImage::NormalMap { .. }) && target != Some(Channel::Normal) {
+    if matches!(picked, DecalImage::NormalMap(_)) && target != Some(Channel::Normal) {
         return Err(bad(command, "a library normal map goes on the Normal channel"));
     }
     let set_channels = session.doc.project.texture_set(texture_set)?.channel_list();
@@ -240,6 +197,12 @@ fn add(session: &mut Session, params: &Value) -> Result<Value> {
         symmetry: symmetry_param(command, params, None, bounds)?,
     };
 
+    // Made only once the placement is accepted: the first use of a library map renders it
+    let picture = match &picked {
+        DecalImage::Resource(_) => None,
+        DecalImage::NormalMap(map) => Some(NormalMapPicture::of(map)?),
+    };
+
     // A decal dropped on another texture set goes there and selects it, as a dropped material does
     if texture_set != session.ts() {
         crate::set_cmds::select_set(session, texture_set)?;
@@ -248,9 +211,10 @@ fn add(session: &mut Session, params: &Value) -> Result<Value> {
     let base = strp(params, "name").map(str::to_string).unwrap_or_else(|| picked.layer_name());
     let name = session.doc.project.next_layer_name(texture_set, &base);
     let (id, mask_effect) = session.edit("Add decal", |session| {
-        let image = match picked {
-            DecalImage::Resource(image) => image,
-            DecalImage::NormalMap { picture, .. } => picture.add_to(session)?,
+        let image = match (picture, picked) {
+            (Some(picture), _) => picture.add_to(session)?,
+            (None, DecalImage::Resource(image)) => image,
+            (None, DecalImage::NormalMap(map)) => NormalMapPicture::of(map)?.add_to(session)?,
         };
         let id = session.doc.project.alloc_id();
         let Some(channel) = target else {

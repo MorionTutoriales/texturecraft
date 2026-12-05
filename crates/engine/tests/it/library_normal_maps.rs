@@ -86,6 +86,10 @@ fn a_map_placed_as_a_decal_changes_only_its_shape_in_one_undo_step() {
     let reloaded = &mut Session::from_project_bytes(&session.to_project_bytes().unwrap()).unwrap();
     assert_eq!(normals(reloaded), after, "a saved project shows the same normals");
 
+    execute(&mut session, "layer.add.decal", &front_decal("button_round")).unwrap();
+    assert_eq!(session.doc.resources.len(), resources + 1, "a second placement reuses the image");
+
+    session.undo().unwrap();
     session.undo().unwrap();
     assert_eq!(session.doc.resources.len(), resources, "undo takes the image back too");
     assert_eq!(normals(&mut session), before);
