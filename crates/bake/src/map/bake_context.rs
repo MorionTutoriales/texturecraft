@@ -11,6 +11,8 @@ use texturecraft_core::{
 use texturecraft_geom::{Hit, Surface, surface_at};
 
 const CURVATURE_CHUNK: usize = 1 << 15;
+/// Most rays traced in one curvature chunk, so a high ray count shrinks the chunk instead of growing its ray and hit buffers
+const CURVATURE_RAYS_PER_CHUNK: usize = 1 << 20;
 
 /// Height relative to the rays divides by the ray's length; this keeps a zero-length ray from dividing by zero
 const SHORTEST_RAY: f32 = 1e-20;
@@ -166,39 +168,34 @@ impl<'a> BakeContext<'a> {
                     ANY
                 }
             };
-            let chunk_size = CURVATURE_CHUNK.min((1_048_576 / rays_per_sample).max(1));
+            let chunk_size = CURVATURE_CHUNK.min((CURVATURE_RAYS_PER_CHUNK / rays_per_sample).max(1));
             for chunk in chosen.chunks(chunk_size) {
                 let mut rays: Vec<Ray> = bytemuck::zeroed_vec(chunk.len() * rays_per_sample);
                 rays.par_chunks_mut(rays_per_sample)
                     .zip(chunk)
                     .for_each(|(output, (_, surface, texel))| curvature.rays(tuning, surface, *texel, key_for(surface), output));
                 let hits = scene.closest(mesh, &rays, false)?;
+                drop(rays);
+
                 let walls =
                     |chunk_index: usize| hits.get(chunk_index * rays_per_sample..chunk_index * rays_per_sample + curvature.wall_count).unwrap_or_default();
-                let grounds: Vec<Ray> = chunk
-                    .par_iter()
-                    .enumerate()
-                    .flat_map_iter(|(chunk_index, (_, surface, texel))| {
-                        let mut value = Vec::new();
-                        curvature.ground_rays(surface, *texel, key_for(surface), walls(chunk_index), &mut value);
-                        value
-                    })
-                    .collect();
+                let mut grounds = Vec::new();
+                let mut ground_offsets = Vec::with_capacity(chunk.len() + 1);
+                for (index, (_, surface, texel)) in chunk.iter().enumerate() {
+                    ground_offsets.push(grounds.len());
+                    curvature.ground_rays(surface, *texel, key_for(surface), walls(index), &mut grounds);
+                }
+                ground_offsets.push(grounds.len());
+
                 let ground_hits = scene.closest(mesh, &grounds, false)?;
-                let ground_offsets: Vec<usize> = (0..chunk.len())
-                    .scan(0, |first, chunk_index| {
-                        let offset = *first;
-                        *first += walls(chunk_index).iter().flatten().count();
-                        Some(offset)
-                    })
-                    .collect();
+                drop(grounds);
+
                 let values: Vec<(usize, f32)> = chunk
                     .par_iter()
-                    .zip(&ground_offsets)
+                    .zip(ground_offsets.par_windows(2))
                     .enumerate()
-                    .map(|(chunk_index, ((sample_index, surface, texel), first))| {
-                        let ground_count = walls(chunk_index).iter().flatten().count();
-                        let sample_ground_hits = ground_hits.get(*first..*first + ground_count).unwrap_or_default();
+                    .map(|(chunk_index, ((sample_index, surface, texel), offsets))| {
+                        let sample_ground_hits = ground_hits.get(offsets[0]..offsets[1]).unwrap_or_default();
                         let sample_hits = hits.get(chunk_index * rays_per_sample..(chunk_index + 1) * rays_per_sample).unwrap_or_default();
                         (*sample_index, curvature.value(tuning, source, surface, *texel, sample_hits, sample_ground_hits))
                     })
@@ -210,6 +207,7 @@ impl<'a> BakeContext<'a> {
                 }
             }
         }
+
         Ok(output)
     }
 

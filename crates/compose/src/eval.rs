@@ -18,7 +18,7 @@ use texturecraft_core::{
     GrayscaleConversionParameters, HeightMask, HeightToNormal, HeightToNormalMethod, HighpassSpace, ImageInput, KindControls, Layer, LayerId, LayerKind, Mask,
     MaskBackground, MaskOutline, Mirror, NormalFormat, PreparedColorMatch, PreparedGradient, Project, Projection, RepeatMode, Sampling, SectionParameters,
     ShapeCrop, Source, SourceColorMode, SourceSlopeBlur, SourceWarp, StylizedShading, TargetColorMode, TextureSet, TileGrid, TileTransform, WarpSourceMode,
-    WearParameters, blend1, blend3, lum, mix3, per_unit, posterize, udim_at,
+    WearParameters, blend1, blend3, lum, mix3, per_unit, posterize,
 };
 use texturecraft_geom::glam::{Vec2, Vec3};
 use texturecraft_geom::{Mesh, NO_TRI, Surface, UvGBuffer};
@@ -80,7 +80,7 @@ const HEIGHT_RELIEF: f32 = 1.0 / 32.0;
 const ENVIRONMENT_HEIGHT_UNIT: f32 = 4.0;
 
 /// What a live stroke paints into.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PaintTarget {
     /// A paint layer's channels.
     Layer(LayerId),
@@ -108,6 +108,8 @@ pub struct Stencil {
     pub tile: bool,
     /// The Projection tool paints the image's colors; every other tool paints through its gray
     pub colors: bool,
+    /// Stroke-local RGB and mask factor where several surfaces share one texture coordinate.
+    pub surface_samples: Option<Arc<crate::stencil_samples::StencilSamples>>,
 }
 
 impl Stencil {
@@ -129,6 +131,15 @@ impl Stencil {
     /// The paint a stroke receives at world point `point`: the stencil's color (Projection only) and the factor scaling the stroke there, None where nothing is painted
     pub fn paint_world(&self, point: Vec3) -> Option<(Option<[f32; 3]>, f32)> {
         if self.colors { self.sample_world(point).map(|(color, alpha)| (Some(color), alpha)) } else { Some((None, self.mask_world(point))) }
+    }
+
+    /// Sample a painted texel using its contributing surfaces when the world rasterizer supplied them.
+    pub fn paint_texel(&self, x: u32, y: u32, world: impl FnOnce() -> Option<Vec3>) -> Option<(Option<[f32; 3]>, f32)> {
+        if let Some([red, green, blue, factor]) = self.surface_samples.as_ref().and_then(|samples| samples.get(x, y)) {
+            return Some((self.colors.then_some([red, green, blue]), factor));
+        }
+
+        self.paint_world(world()?)
     }
 
     /// The stored image value under world point `point` (None outside the image)
@@ -172,6 +183,9 @@ pub struct StrokePreview {
     pub stencil: Option<Stencil>,
     /// Clone and smudge: straight values per channel carried by the stroke (replace `values`).
     pub carried: BTreeMap<Channel, TileImage>,
+    /// Smudge of one layer: per channel, the stroke alpha that replaces `alpha` (empty: every
+    /// channel uses `alpha`).
+    pub carried_alpha: BTreeMap<Channel, TileImage>,
     /// Mask coverage sampled by a mask pickup.
     pub carried_mask: Option<TileImage>,
 }
@@ -194,7 +208,7 @@ pub struct Inputs<'a> {
 
 impl Inputs<'_> {
     /// The UV tile grid of a UV-tiled set (the mesh's UVs for this set are in atlas space).
-    fn tile_grid(&self) -> Option<TileGrid> {
+    pub(crate) fn tile_grid(&self) -> Option<TileGrid> {
         self.project.texture_set(self.ts).ok().and_then(TextureSet::tile_grid)
     }
 
@@ -208,28 +222,6 @@ impl Inputs<'_> {
     fn block_size(&self) -> [u32; 2] {
         let (cols, rows) = self.tile_grid().map_or((1, 1), |g| (g.cols.max(1), g.rows.max(1)));
         [self.gbuf.width / cols, self.gbuf.height / rows]
-    }
-
-    /// The current UV tile can occupy only part of its atlas block
-    fn tile_res_at(&self, x: u32, y: u32) -> u32 {
-        ((self.tile_res() as f32 * self.block_scales.at(x, y)).round() as u32).max(1)
-    }
-
-    /// Mesh UV units per atlas texel along each axis, within the tile containing `(x, y)`.
-    fn mesh_uv_step(&self, x: u32, y: u32) -> Vec2 {
-        let atlas_step = Vec2::new(self.gbuf.width.max(1) as f32, self.gbuf.height.max(1) as f32).recip();
-        let Ok(set) = self.project.texture_set(self.ts) else { return atlas_step };
-        let Some(grid) = set.tile_grid() else { return atlas_step };
-
-        let grid_step = atlas_step * Vec2::new(grid.cols as f32, grid.rows as f32);
-        if set.tile_resolutions.is_empty() {
-            return grid_step;
-        }
-
-        // Locate the atlas cell before undoing the tile scale
-        let atlas_uv = Vec2::new(x as f32 + 0.5, y as f32 + 0.5) * atlas_step;
-        let tile_scale = udim_at(grid.from_atlas(atlas_uv.to_array())).map_or(1.0, |tile| set.tile_scale(tile));
-        grid_step / tile_scale
     }
 }
 
@@ -618,6 +610,44 @@ pub fn stack_reads_neighbours(project: &Project, texture_set_index: usize) -> bo
     })
 }
 
+/// Conservative output halo in tiles for an edit to painted pixels. Without anchors each
+/// filtered field reads its own effect stack. Linked filtered fields use whole-set
+/// invalidation until their combined dependency range is known.
+pub fn painted_tile_margin(project: &Project, ts: usize, target: PaintTarget) -> Option<u32> {
+    let set = project.texture_sets.get(ts)?;
+    let (width, height) = set.size();
+    let resolution = set.block_resolution();
+    let (PaintTarget::Layer(id) | PaintTarget::Mask(id)) = target;
+    let owner = project.effect(id).map_or(id, |(owner, _)| owner);
+    let mut max_reach = 0;
+
+    for layer in project.render_tree(&set.stack).iter().filter_map(|id| project.layers.get(id)) {
+        // Anchors, Compare masks and material lighting can read the stack below
+        let lit = layer.content_effects.iter().any(|effect| effect.visible && lights_material(&effect.kind));
+        if layer.reads_stack() || lit {
+            return (!stack_reads_neighbours(project, ts)).then_some(0);
+        }
+
+        if owner == layer.id {
+            let effects = match target {
+                PaintTarget::Layer(_) => layer.content_effects.as_slice(),
+                PaintTarget::Mask(_) => layer.mask.as_ref().map_or(&[][..], |mask| mask.effects.as_slice()),
+            };
+
+            // A local halo cannot include the opposite edge read by a wrapping filter
+            if neighbourhood_filters(effects, resolution, None).any(|(index, _, _)| wraps(effects, index)) {
+                return None;
+            }
+
+            max_reach = neighbourhood_filters(effects, resolution, None)
+                .map(|(_, radius, op)| filter_reach(radius, op, width.max(height), width.max(height)).1)
+                .fold(0u32, u32::saturating_add);
+        }
+    }
+
+    Some(max_reach.div_ceil(TILE))
+}
+
 /// A neighbourhood radius that reaches the whole set ([`filter_extent`] caps it at the set's longest side)
 const WHOLE_SET: f32 = 65_536.0;
 
@@ -649,8 +679,14 @@ const MAP_GAIN: f32 = 2.0;
 /// Gain per texel of a detail size: blurring spreads an edge over about twice its radius, so wider sizes need proportionally more to reach full strength.
 const GAIN_PER_DETAIL_TEXEL: f32 = 2.0 * std::f32::consts::SQRT_2;
 
-/// Samples along a directional or slope blur at most (beyond, samples spread out).
-pub(crate) const LINE_SAMPLES: i32 = 24;
+/// Texels between two reads along a directional or slope blur: the reads grow with the reach, so
+/// wide blurs at 4K and 8K show no steps (neighbourhood.wgsl `LINE_READ_STRIDE` matches it)
+pub const TEXELS_PER_LINE_READ: f32 = 2.0;
+
+/// Reads along a line of `reach` texels each side, at least one
+pub fn line_reads(reach: f32) -> u32 {
+    (reach / TEXELS_PER_LINE_READ).ceil().max(1.0) as u32
+}
 
 /// Fractal noise over texel position `(x, y)` (`res` texels per UV unit, `scale` features per
 /// UV unit), shifted by `d` in noise space.
@@ -686,7 +722,7 @@ fn gather(
         _ => Vec::new(),
     };
 
-    // The filter's image input at absolute texel position (fx, fy), bilinear over the covered texels; None off them
+    // Sample covered input texels bilinearly in absolute coordinates
     let input = |fx: f32, fy: f32| -> Option<f32> {
         if !(fx.is_finite() && fy.is_finite()) {
             return None;
@@ -743,12 +779,14 @@ fn gather(
 
             let (x, y) = ((x0 as usize + col) as f32, (y0 as usize + row) as f32);
             let mut acc = [0.0f32; 5];
-            let n = (r.ceil() as i32).clamp(1, LINE_SAMPLES);
+            let n = line_reads(r) as i32;
             let step = r / n as f32;
             match op {
                 Op::Line(d) => {
+                    // Sample the midpoint of each stride to blend adjacent texels
+                    let middle = (step - 1.0).max(0.0) / 2.0;
                     for s in -n..=n {
-                        let t = s as f32 * step;
+                        let t = s as f32 * step - s.signum() as f32 * middle;
                         sample(x + d[0] * t, y + d[1] * t, &mut acc);
                     }
                 }
@@ -1644,14 +1682,19 @@ fn unpad(data: &[f32], comps: usize, (w, h): (usize, usize), (pad_x, pad_y): (us
 /// A neighbourhood filter's radius in whole texels and how many texels around a texel it reads
 fn filter_extent(radius: f32, op: Op, inputs: &Inputs) -> (u32, u32) {
     let longest_side = inputs.gbuf.width.max(inputs.gbuf.height);
+    let block_reach = inputs.block_size().into_iter().max().unwrap_or(longest_side);
+    filter_reach(radius, op, longest_side, block_reach)
+}
 
+/// [`filter_extent`] for a set whose longest side is `longest_side`, where a repeated sampled source can reach `block_reach` texels
+fn filter_reach(radius: f32, op: Op, longest_side: u32, block_reach: u32) -> (u32, u32) {
     // Clamped so a hostile radius can't overflow the region arithmetic
     let radius_texels = radius.round().clamp(1.0, longest_side as f32) as u32;
 
     // Three box passes reach three radii and gathering filters reach one radius plus a bilinear texel
     // Mirror and transform can read across the whole block
     let reach = match op {
-        Op::Mirror { .. } | Op::Transform { .. } => (radius_texels + 1).max(inputs.block_size().into_iter().max().unwrap_or(0)),
+        Op::Mirror { .. } | Op::Transform { .. } => (radius_texels + 1).max(block_reach),
         _ if is_box_blur(op) => 3 * radius_texels,
         _ => radius_texels + 1,
     };
@@ -1668,11 +1711,8 @@ fn filter_extent(radius: f32, op: Op, inputs: &Inputs) -> (u32, u32) {
         Op::SourceSlopeBlur(slope) => Some(slope.source),
         _ => None,
     };
-    let source_reach = if tiled_source.is_some_and(|source| source.mode != WarpSourceMode::DefaultNoise && source.tiling_factor() != 1.0) {
-        inputs.tile_grid().map_or(longest_side, |_| inputs.block_size().into_iter().max().unwrap_or(0))
-    } else {
-        0
-    };
+    let source_reach =
+        if tiled_source.is_some_and(|source| source.mode != WarpSourceMode::DefaultNoise && source.tiling_factor() != 1.0) { block_reach } else { 0 };
 
     (radius_texels, (reach + moved).max(source_reach))
 }
@@ -2008,7 +2048,7 @@ fn filter_region(
 }
 
 /// Where working texel (`x`, `y`) of `inp` is, for pattern evaluation (as [`Texel::coords`] sees it outside a fill copy)
-pub(crate) fn texel_coords(inp: &Inputs, x: u32, y: u32) -> Coords {
+pub(crate) fn texel_coords(inp: &Inputs, grid: Option<TileGrid>, x: u32, y: u32) -> Coords {
     let gbuf = inp.gbuf;
     let mut coords = match gbuf.surface(inp.mesh, (y * gbuf.width + x) as usize) {
         Some(surface) => {
@@ -2019,8 +2059,8 @@ pub(crate) fn texel_coords(inp: &Inputs, x: u32, y: u32) -> Coords {
     };
 
     // UV-tiled sets: projections see the mesh's own UVs (patterns repeat per tile)
-    if let Ok(set) = inp.project.texture_set(inp.ts)
-        && let Some(grid) = set.tile_grid()
+    if let Some(grid) = grid
+        && let Ok(set) = inp.project.texture_set(inp.ts)
     {
         coords.uv = Vec2::from(set.from_atlas(&grid, coords.uv.to_array()));
     }
@@ -2421,7 +2461,7 @@ fn fields_of(inp: &EvaluationInputs, channels: &[Channel], (list, around): (&[La
         }
 
         if !layer.is_group() && neighbourhood(&layer.content_effects, working_width).is_some() {
-            for channel in channels.iter().filter(|channel| layer.channels.contains_key(channel)) {
+            for channel in field_channel_order(layer, channels).iter().filter(|channel| layer.channels.contains_key(channel)) {
                 let mut key = FieldKey::content(id, *channel, place.offset);
                 if place.instance != 0 {
                     let reads_anchor = matches!(&layer.kind, LayerKind::Fill(fill) if fill.sources.get(channel).is_some_and(|source| source.reads_anchor(None)))
@@ -2448,6 +2488,29 @@ fn fields_of(inp: &EvaluationInputs, channels: &[Channel], (list, around): (&[La
     }
 
     out
+}
+
+/// The order a layer's content fields are built in: the set's channels, with Height before Normal
+/// when a Height To Normal reads the layer's Height (its Normal stage reads the Height's field),
+/// and Base Color last when it is lit by the layer's material (a stage after the lighting reads
+/// the other channels' fields, see `lit_prefix`)
+fn field_channel_order(layer: &Layer, channels: &[Channel]) -> Vec<Channel> {
+    let mut ordered = channels.to_vec();
+    let reads_height = layer.content_effects.iter().any(|effect| effect.visible && matches!(effect.kind, EffectKind::Filter(Filter::HeightToNormal(_))));
+    if let (true, Some(normal), Some(height)) =
+        (reads_height, ordered.iter().position(|&channel| channel == Channel::Normal), ordered.iter().position(|&channel| channel == Channel::Height))
+        && height > normal
+    {
+        let moved = ordered.remove(height);
+        ordered.insert(normal, moved);
+    }
+
+    let lit = layer.content_effects.iter().any(|effect| effect.visible && lights_material(&effect.kind));
+    if let (true, Some(base_color)) = (lit, ordered.iter().position(|&channel| channel == Channel::BaseColor)) {
+        let moved = ordered.remove(base_color);
+        ordered.push(moved);
+    }
+    ordered
 }
 
 /// Store a filtered mask once per transform, or per draw when it reads the stack.
@@ -2485,9 +2548,6 @@ fn prepare_curvature_sizes(inp: &EvaluationInputs, layers: &[LayerId]) {
     prepare_mask_curvature_sizes(inp, masks);
 }
 
-/// Retain up to this many bytes of whole-map fields while planning tiles
-const EVALUATION_FIELD_BYTES: usize = 256 << 20;
-
 /// Generators whose fitted signal depends on a precomputed whole-atlas field
 fn whole_map_generator(kind: GeneratorKind) -> bool {
     matches!(kind, GeneratorKind::UvBorderDistance | GeneratorKind::DrippingRust | GeneratorKind::UvRandomColor | GeneratorKind::UvChecker)
@@ -2522,6 +2582,9 @@ fn prepare_generators(inp: &mut EvaluationInputs, requested_mask: Option<LayerId
     let field_bytes = (inp.gbuf.width as usize).saturating_mul(inp.gbuf.height as usize).saturating_mul(size_of::<f32>());
     let mut retained_bytes = 0usize;
 
+    // Share the remaining cache budget across whole-map fields
+    let field_budget_bytes = crate::cache_budget::headroom();
+
     for (index, &(id, place)) in order.iter().enumerate() {
         let visible = inp.project.layers.get(&id).is_some_and(|layer| layer.visible);
         let draw = (id, place.instance);
@@ -2545,7 +2608,7 @@ fn prepare_generators(inp: &mut EvaluationInputs, requested_mask: Option<LayerId
                 }
 
                 if whole_map_generator(generator.kind)
-                    && retained_bytes.saturating_add(field_bytes) <= EVALUATION_FIELD_BYTES
+                    && retained_bytes.saturating_add(field_bytes) <= field_budget_bytes
                     && considered_fields.insert(effect.id)
                 {
                     let maps = GeneratorMaps::of(inp, generator, &curvature_sizes_in_use(generator), None, || inp.field_identity());
@@ -2903,7 +2966,7 @@ fn plan_node<'a>(
 }
 
 /// Whether a base colour effect reads the layer's other channels as its material: Baked Lighting Stylized's highlights, Environment Lighting, PBR Validate's metal
-pub(crate) fn lights_material(kind: &EffectKind) -> bool {
+pub fn lights_material(kind: &EffectKind) -> bool {
     match kind {
         EffectKind::Filter(filter @ Filter::BakedLighting { .. }) => filter.stylized_lighting().is_some_and(|(stylized, _)| stylized.output.specular()),
         EffectKind::Filter(Filter::EnvironmentLighting { .. } | Filter::PbrValidate(_)) => true,
@@ -3050,7 +3113,7 @@ fn takes_symmetry(proj: &Projection, sampling: Sampling) -> bool {
 /// Per-texel context.
 #[derive(Clone)]
 struct Texel<'a, 'b> {
-    inp: &'b Inputs<'a>,
+    inp: &'b EvaluationInputs<'a>,
     x: u32,
     y: u32,
     /// Offset of this texel inside a tile (in texels).
@@ -3107,7 +3170,7 @@ impl<'t> Tape<'t> {
 type ChannelContents = [Option<([f32; 3], f32)>; NCH];
 
 impl<'a, 'b> Texel<'a, 'b> {
-    fn new(inp: &'b Inputs<'a>, x: u32, y: u32, o: usize, stroke: f32) -> Self {
+    fn new(inp: &'b EvaluationInputs<'a>, x: u32, y: u32, o: usize, stroke: f32) -> Self {
         Texel {
             inp,
             x,
@@ -3203,7 +3266,7 @@ impl<'a, 'b> Texel<'a, 'b> {
     #[inline(always)]
     fn tile_uv(&self, mut c: Coords) -> Coords {
         if let Ok(set) = self.inp.project.texture_set(self.inp.ts)
-            && let Some(grid) = set.tile_grid()
+            && let Some(grid) = self.inp.tile_grid
         {
             c.uv = Vec2::from(set.from_atlas(&grid, c.uv.to_array()));
         }
@@ -3268,7 +3331,7 @@ impl<'a, 'b> Texel<'a, 'b> {
 
     /// What the live stroke's `stencil` lets through here, sampled once for all of the texel's channels
     fn stencil_paint(&mut self, stencil: &Stencil) -> StencilPaint {
-        let sample = |texel: &Self| texel.world().and_then(|world| stencil.paint_world(world));
+        let sample = |texel: &Self| stencil.paint_texel(texel.x, texel.y, || texel.world());
 
         // A symmetric fill's copy sees another surface point, so only the texel's own sample is kept
         if self.copy.is_some() {
@@ -3376,7 +3439,7 @@ impl<'a, 'b> Texel<'a, 'b> {
     fn height_slope(&self) -> Option<[f32; 2]> {
         let (width, height) = (self.res, self.inp.gbuf.height);
         let at = |x: u32, y: u32| self.inp.baked.sample_working(BakedMap::Height, x, y, (width, height), &self.inp.block_scales).map(|h| h[0]);
-        let (origin_x, origin_y, tile_width, tile_height) = if let Some(grid) = self.inp.tile_grid() {
+        let (origin_x, origin_y, tile_width, tile_height) = if let Some(grid) = self.inp.tile_grid {
             let block_width = (width / grid.cols.max(1)).max(1);
             let block_height = (height / grid.rows.max(1)).max(1);
             let scale = self.inp.block_scales.at(self.x, self.y);
@@ -3396,6 +3459,7 @@ impl<'a, 'b> Texel<'a, 'b> {
         let (up, down) = (self.y.saturating_sub(1).max(origin_y), (self.y + 1).min(last_y));
         let du = (at(right, self.y)? - at(left, self.y)?) / (right - left).max(1) as f32 * tile_width as f32;
         let dv = (at(self.x, down)? - at(self.x, up)?) / (down - up).max(1) as f32 * tile_height as f32;
+
         Some([du, dv]).filter(|slope| slope.iter().all(|s| s.is_finite()))
     }
 
@@ -3447,12 +3511,20 @@ impl<'a, 'b> Texel<'a, 'b> {
     fn fill_texel(&mut self, place: FillPlace, source: Option<&Source>, ch: Channel) -> ([f32; 3], f32) {
         let FillPlace { fill, projection, depth, covers_all } = place;
         let sampling = fill.sampling;
+
+        // A UV tile without its image leaves this channel to the layers below
+        if let Some(Source::ImageTiles { tiles, .. }) = source
+            && self.tile_image(tiles).is_empty()
+        {
+            return (ch.default_value(), 0.0);
+        }
+
         let cover = if covers_all { 1.0 } else { self.cover(fill.sources.values(), projection, sampling, depth) };
-        if let Some(Source::Image { name, normal_format }) = source
+        if let Some((name, normal_format)) = source.and_then(|source| self.image_read(source))
             && sampling.alpha_coverage
             && cover > 0.0
         {
-            let (value, alpha) = self.image_value::<true>(name, *normal_format, projection, sampling, ch.kind());
+            let (value, alpha) = self.image_value::<true>(name, normal_format, projection, sampling, ch.kind());
             return (value, cover * alpha);
         }
 
@@ -3491,16 +3563,14 @@ impl<'a, 'b> Texel<'a, 'b> {
         };
 
         let (coords, cover) = self.projected(proj);
+
         // With per-channel alpha the caller applies image coverage
         if projector.crop == ShapeCrop::ExtendsOutside || projector.ignore_image_alpha || sampling.alpha_coverage {
             return cover * self.tile_cover(proj, &coords, sampling);
         }
 
         // Cropped to its shape, a framed projection takes the shape of its image too
-        let image = sources.find_map(|source| match source {
-            Source::Image { name, .. } => self.inp.images.get(name),
-            _ => None,
-        });
+        let image = sources.find_map(|source| self.image_read(source).and_then(|(name, _)| self.inp.images.get(name)));
         let samples = self.image_uvs(proj, &coords);
         let [(uv, _), ..] = samples;
 
@@ -3570,8 +3640,36 @@ impl<'a, 'b> Texel<'a, 'b> {
                 }
             }
             Source::Image { name, normal_format } => self.image_value::<false>(name, *normal_format, projection, sampling, kind).0,
+            Source::ImageTiles { tiles, normal_format } => {
+                let name = self.tile_image(tiles);
+                self.image_value::<false>(name, *normal_format, projection, sampling, kind).0
+            }
             Source::Anchor { anchor, channel, .. } => self.anchor_value(*anchor, *channel, kind),
         }
+    }
+
+    /// The image resource and normal map convention `source` reads at this texel, if it is an image source
+    fn image_read<'s>(&self, source: &'s Source) -> Option<(&'s str, NormalFormat)> {
+        match source {
+            Source::Image { name, normal_format } => Some((name, *normal_format)),
+            Source::ImageTiles { tiles, normal_format } => Some((self.tile_image(tiles), *normal_format)),
+            Source::Uniform(_) | Source::Procedural { .. } | Source::Anchor { .. } => None,
+        }
+    }
+
+    /// The image of `tiles` for the UV tile whose atlas block holds this texel (empty when that tile has none)
+    fn tile_image<'s>(&self, tiles: &'s BTreeMap<u32, String>) -> &'s str {
+        let found = match self.inp.tile_grid {
+            Some(grid) => {
+                let block_column = (self.x / (self.inp.gbuf.width / grid.cols).max(1)).min(grid.cols - 1);
+                let block_row = (self.y / (self.inp.gbuf.height / grid.rows).max(1)).min(grid.rows - 1);
+                tiles.get(&grid.udim(block_column, block_row))
+            }
+
+            // A set without UV tiles is the one tile 1001
+            None => tiles.get(texturecraft_core::UDIM_RANGE.start()).or_else(|| tiles.values().next()),
+        };
+        found.map_or("", String::as_str)
     }
 
     /// Sample the image through the projection and interpret its color for the requested channel.
@@ -4065,6 +4163,13 @@ impl<'a, 'b> Texel<'a, 'b> {
                 EffectKind::Fill { source, projection, sampling } => {
                     let projection = effect.projection.as_ref().unwrap_or(projection);
                     let once = |texel: &mut Self| {
+                        // A UV tile without its image covers nothing, as in a fill layer
+                        if let Source::ImageTiles { tiles, .. } = source
+                            && texel.tile_image(tiles).is_empty()
+                        {
+                            return ([0.0; 3], 0.0);
+                        }
+
                         let fill = texel.source(source, projection, *sampling, ChannelKind::Scalar);
                         let cover = if effect.covers_all { 1.0 } else { texel.cover(std::iter::once(source), projection, *sampling, effect.depth.as_deref()) };
                         (fill, cover)
@@ -4402,9 +4507,13 @@ impl<'a, 'b> Texel<'a, 'b> {
         const MIN_COVERAGE: f32 = 1e-5;
 
         let stroke_preview = if preview { self.inp.preview } else { None };
-        let mut stroke_alpha = stroke_preview.map(|stroke| (self.stroke * stroke.opacity).clamp(0.0, 1.0)).unwrap_or(0.0);
+        let channel = Channel::ALL.get(chan_plan.ch);
+        let mut stroke_alpha = stroke_preview.map_or(0.0, |stroke| {
+            let strength = channel.and_then(|channel| stroke.carried_alpha.get(channel)).map_or(self.stroke, |alpha| from_u16(alpha.get(self.x, self.y)[0]));
+            (strength * stroke.opacity).clamp(0.0, 1.0)
+        });
 
-        // The stencil shapes the stroke; on the Projection tool its color is the base color
+        // Projection also uses the stencil color as base color
         let stencil_color = match stroke_preview.and_then(|stroke| stroke.stencil.as_ref()) {
             Some(stencil) if stroke_alpha > 0.0 => {
                 let stencil_paint = self.stencil_paint(stencil);
@@ -4428,9 +4537,12 @@ impl<'a, 'b> Texel<'a, 'b> {
             && stroke_alpha > 0.0
         {
             if stroke.erase {
-                value = value.map(|component| component * (1.0 - stroke_alpha));
-                coverage *= 1.0 - stroke_alpha;
-            } else if let Some(channel) = Channel::ALL.get(chan_plan.ch)
+                // Match the commit, which erases every painted channel when none are listed
+                if stroke.values.is_empty() || channel.is_some_and(|channel| stroke.values.contains_key(channel)) {
+                    value = value.map(|component| component * (1.0 - stroke_alpha));
+                    coverage *= 1.0 - stroke_alpha;
+                }
+            } else if let Some(channel) = channel
                 && let Some(stroke_value) = stroke.values.get(channel)
             {
                 let stroke_value = match stencil_color {
@@ -4449,6 +4561,7 @@ impl<'a, 'b> Texel<'a, 'b> {
                 coverage = stroke_alpha + coverage * (1.0 - stroke_alpha);
             }
         }
+
         if coverage <= 0.0 {
             return ([0.0; 3], 0.0);
         }
@@ -4625,11 +4738,65 @@ pub fn composite_tiles_with_projectors(
     composite_evaluation_tiles(&mut inputs, out, tiles, below);
 }
 
-fn composite_evaluation_tiles(inp: &mut EvaluationInputs, out: &mut Composite, tiles: &[(u32, u32)], mut below: Option<&mut BelowCache>) {
-    let Ok(set) = inp.project.texture_set(inp.ts) else { return };
+fn composite_evaluation_tiles(inp: &mut EvaluationInputs, out: &mut Composite, tiles: &[(u32, u32)], below: Option<&mut BelowCache>) {
     if (inp.gbuf.width, inp.gbuf.height) != (out.resolution, out.height) {
         return;
     }
+
+    evaluate_tiles(
+        inp,
+        tiles,
+        below,
+        || false,
+        |value, lane, output| {
+            let stored = crate::channel_store::stored(lane.format, lane.signed, value, lane.n);
+            for (component, slot) in stored.into_iter().zip(output) {
+                *slot = if lane.signed { to_u16_signed(component) } else { to_u16(component) };
+            }
+        },
+        |(tx, ty), channels, data| {
+            for (channel, tile) in channels.iter().zip(data) {
+                if let Some(image) = out.channels.get_mut(channel) {
+                    image.set_tile(tx, ty, tile);
+                }
+            }
+        },
+    );
+}
+
+/// Evaluate the material in `inputs` into unquantized channel tiles for another compositor.
+/// The caller supplies the stack it wants to evaluate and uses channel defaults for empty tiles.
+pub fn composite_linear_tiles(
+    inputs: &Inputs<'_>,
+    projectors: &ProjectorDepthCache,
+    tiles: &[(u32, u32)],
+    cancelled: impl Fn() -> bool,
+    consume: impl FnMut((u32, u32), &[Channel], Vec<Option<Arc<Vec<f32>>>>),
+) {
+    let mut inputs = EvaluationInputs::new(inputs, projectors).of_the_session_stack();
+    evaluate_tiles(
+        &mut inputs,
+        tiles,
+        None,
+        cancelled,
+        |value, _, output| {
+            for (component, slot) in value.into_iter().zip(output) {
+                *slot = component;
+            }
+        },
+        consume,
+    );
+}
+
+fn evaluate_tiles<T: Copy + Default + Send + Sync>(
+    inp: &mut EvaluationInputs,
+    tiles: &[(u32, u32)],
+    mut below: Option<&mut BelowCache>,
+    cancelled: impl Fn() -> bool,
+    encode: impl Fn([f32; 3], &Lane, &mut [T]) + Sync,
+    mut consume: impl FnMut((u32, u32), &[Channel], Vec<Option<Arc<Vec<T>>>>),
+) {
+    let Ok(set) = inp.project.texture_set(inp.ts) else { return };
 
     if !tiles.is_empty() {
         prepare_generators(inp, None);
@@ -4667,6 +4834,10 @@ fn composite_evaluation_tiles(inp: &mut EvaluationInputs, out: &mut Composite, t
     }
 
     for (block_index, block) in &blocks {
+        if cancelled() {
+            break;
+        }
+
         let uncached = |tile: &(u32, u32)| below.as_deref().zip(split.as_deref()).is_none_or(|(cache, _)| cache.tile(*tile).is_none());
         let fresh: Vec<(u32, u32)> = block.iter().copied().filter(uncached).collect();
         let held = below.as_deref().and_then(|cache| cache.held.as_ref()).filter(|held| {
@@ -4709,7 +4880,7 @@ fn composite_evaluation_tiles(inp: &mut EvaluationInputs, out: &mut Composite, t
         };
 
         let cached = below.as_deref().zip(split.as_deref());
-        let records = composite_block(inp, (&set.stack, &channels), out, block, cached, quota, &fields);
+        let records = composite_block(inp, (&set.stack, &channels), block, cached, quota, &fields, (&encode, &mut consume));
         if let Some(b) = below.as_deref_mut() {
             for t in block {
                 b.touch(*t);
@@ -4785,25 +4956,25 @@ const BAND: u32 = 16;
 
 /// One band of a tile: per-channel buffers, what to cache of it (when recorded) and whether
 /// any texel is covered.
-type BandResult = (Vec<Vec<u16>>, Option<Band>, bool);
+type BandResult<T> = (Vec<Vec<T>>, Option<Band>, bool);
 
 /// Per-channel tiles of one composited tile and whether any texel is covered.
-type Joined = (Vec<Option<std::sync::Arc<Vec<u16>>>>, bool);
+type Joined<T> = (Vec<Option<Arc<Vec<T>>>>, bool);
 
 /// Composite one block of tiles, split along the path to the hot layer when `below` holds it;
 /// returns what to cache (for at most `quota` tiles).
-fn composite_block(
+fn composite_block<T: Copy + Default + Send + Sync>(
     inp: &EvaluationInputs,
     (stack, planned_channels): (&[LayerId], &[Channel]),
-    out: &mut Composite,
     tiles: &[(u32, u32)],
     below: Option<(&BelowCache, &[Level])>,
     quota: usize,
     fields: &Fields,
+    (encode, consume): (&(impl Fn([f32; 3], &Lane, &mut [T]) + Sync), &mut impl FnMut((u32, u32), &[Channel], Vec<Option<Arc<Vec<T>>>>)),
 ) -> Vec<((u32, u32), Vec<Band>)> {
     let formats: Vec<(Channel, ChannelFormat)> = inp.project.texture_set(inp.ts).map(TextureSet::formats).unwrap_or_default();
     let channels: Vec<Channel> = formats.iter().map(|(c, _)| *c).collect();
-    let (w, h) = (out.resolution, out.height);
+    let (w, h) = (inp.gbuf.width, inp.gbuf.height);
     let split = below.map(|(_, l)| l);
     let cached = |t: (u32, u32)| below.and_then(|(b, _)| b.tile(t));
     let fresh: Vec<(u32, u32)> = tiles.iter().copied().filter(|t| cached(*t).is_none()).collect();
@@ -4817,7 +4988,7 @@ fn composite_block(
     // Tiles split into bands of rows, so a handful of tiles still keeps every thread busy
     let bands = TILE / BAND;
     let tasks: Vec<((u32, u32), u32)> = tiles.iter().flat_map(|t| (0..bands).map(move |b| (*t, b))).collect();
-    let mut results: Vec<BandResult> = tasks
+    let mut results: Vec<BandResult<T>> = tasks
         .par_iter()
         .map(|&((tx, ty), band)| {
             let warm = cached((tx, ty)).and_then(|b| b.get(band as usize));
@@ -4844,7 +5015,7 @@ fn composite_block(
             }
             let slots = stored.iter().filter(|s| **s).count() * stride;
             let preview_tile = inp.preview.and_then(|p| p.alpha.tile(tx, ty));
-            let mut channel_buffers: Vec<Vec<u16>> = channels.iter().map(|c| vec![0u16; rows * c.components()]).collect();
+            let mut channel_buffers: Vec<Vec<T>> = channels.iter().map(|c| vec![T::default(); rows * c.components()]).collect();
             let mut anchors = Vec::new();
             let mut any = false;
             for ly in band * BAND..(band + 1) * BAND {
@@ -4897,13 +5068,10 @@ fn composite_block(
                         anchors = texel.anchors;
                         anchors.clear();
                     }
-                    for (l, buf) in lanes.iter().zip(&mut channel_buffers) {
-                        let v = crate::channel_store::stored(l.format, l.signed, acc.get(l.ch).copied().unwrap_or([0.0; 3]), l.n);
-                        for (k, x) in v.iter().take(l.n).enumerate() {
-                            let encoded = if l.signed { to_u16_signed(*x) } else { to_u16(*x) };
-                            if let Some(slot) = buf.get_mut(band_offset * l.n + k) {
-                                *slot = encoded;
-                            }
+                    for (lane, buffer) in lanes.iter().zip(&mut channel_buffers) {
+                        let start = band_offset * lane.n;
+                        if let Some(output) = buffer.get_mut(start..start + lane.n) {
+                            encode(acc.get(lane.ch).copied().unwrap_or([0.0; 3]), lane, output);
                         }
                     }
                 }
@@ -4914,7 +5082,7 @@ fn composite_block(
         .collect();
 
     // Join the bands of each tile (in parallel; uncovered tiles are freed)
-    let joined: Vec<Joined> = results
+    let joined: Vec<Joined<T>> = results
         .par_chunks_mut(bands as usize)
         .map(|parts| {
             let any = parts.iter().any(|p| p.2);
@@ -4940,11 +5108,7 @@ fn composite_block(
         .collect();
     let mut records = Vec::new();
     for ((&(tx, ty), (data, any)), parts) in tiles.iter().zip(joined).zip(results.chunks_mut(bands as usize)) {
-        for (c, d) in channels.iter().zip(data) {
-            if let Some(img) = out.channels.get_mut(c) {
-                img.set_tile(tx, ty, d);
-            }
-        }
+        consume((tx, ty), &channels, data);
 
         // Tiles without covered texels cost nothing to composite: not worth caching
         if any && let Some(bands) = parts.iter_mut().map(|p| p.1.take()).collect::<Option<Vec<Band>>>() {
@@ -5121,8 +5285,14 @@ pub fn mask_texels(inputs: &Inputs, id: LayerId) -> Option<Vec<f32>> {
 /// Keep preview tiles at 8 bits instead of retaining the export's full float atlas
 /// Returns None without an enabled mask or when the pixel count exceeds the supported range
 pub fn mask_image(inputs: &Inputs, id: LayerId, size: u32) -> Option<Vec<u8>> {
-    let size = size.max(1);
-    let pixel_count = usize::try_from(size.checked_mul(size)?).ok()?;
+    mask_image_sized(inputs, id, (size, size))
+}
+
+/// [`mask_image`] at `extent` (width, height): output texel (x, y) shows the set's texel
+/// (x · width / extent width, y · height / extent height)
+pub fn mask_image_sized(inputs: &Inputs, id: LayerId, extent: (u32, u32)) -> Option<Vec<u8>> {
+    let (columns, rows) = (extent.0.max(1), extent.1.max(1));
+    let pixel_count = usize::try_from(columns.checked_mul(rows)?).ok()?;
     let projectors = ProjectorDepthCache::default();
     let inputs = &mut EvaluationInputs::new(inputs, &projectors);
     let mask = layer_mask(inputs.project, id).filter(|mask| mask.enabled)?;
@@ -5135,8 +5305,8 @@ pub fn mask_image(inputs: &Inputs, id: LayerId, size: u32) -> Option<Vec<u8>> {
     prepare_mask_curvature_sizes(inputs, std::iter::once(mask));
 
     let fields = evaluation_fields(inputs, &channels, &coordinates);
-    if size <= width.min(height) && (width != size || height != size) {
-        return Some(downsample_mask(inputs, id, mask, &channels, &fields, size));
+    if columns <= width && rows <= height && (width, height) != (columns, rows) {
+        return Some(downsample_mask(inputs, id, mask, &channels, &fields, (columns, rows)));
     }
 
     let width_usize = width as usize;
@@ -5157,19 +5327,19 @@ pub fn mask_image(inputs: &Inputs, id: LayerId, size: u32) -> Option<Vec<u8>> {
         }
     });
 
-    if width == size && height == size {
+    if (width, height) == (columns, rows) {
         return Some(atlas);
     }
 
     let mut output = Vec::new();
     output.try_reserve_exact(pixel_count).ok()?;
     output.resize(pixel_count, 0);
-    for y in 0..size {
-        for x in 0..size {
-            let sample_x = (u64::from(x) * u64::from(width) / u64::from(size)) as u32;
-            let sample_y = (u64::from(y) * u64::from(height) / u64::from(size)) as u32;
+    for y in 0..rows {
+        for x in 0..columns {
+            let sample_x = (u64::from(x) * u64::from(width) / u64::from(columns)) as u32;
+            let sample_y = (u64::from(y) * u64::from(height) / u64::from(rows)) as u32;
             if let Some(value) = atlas.get(sample_y as usize * width_usize + sample_x as usize)
-                && let Some(destination) = output.get_mut((y * size + x) as usize)
+                && let Some(destination) = output.get_mut((y * columns + x) as usize)
             {
                 *destination = *value;
             }
@@ -5179,20 +5349,21 @@ pub fn mask_image(inputs: &Inputs, id: LayerId, size: u32) -> Option<Vec<u8>> {
 }
 
 /// Sample a smaller mask image directly into disjoint output row groups
-fn downsample_mask(inputs: &EvaluationInputs, id: LayerId, mask: &Mask, channels: &[Channel], fields: &Fields, size: u32) -> Vec<u8> {
+fn downsample_mask(inputs: &EvaluationInputs, id: LayerId, mask: &Mask, channels: &[Channel], fields: &Fields, extent: (u32, u32)) -> Vec<u8> {
     let (width, height) = (inputs.gbuf.width, inputs.gbuf.height);
-    let source_at = |pixel, span| ((u64::from(pixel) * u64::from(span)) / u64::from(size)) as u32;
-    let first_output = |source, span| (u64::from(source) * u64::from(size)).div_ceil(u64::from(span)).min(u64::from(size)) as u32;
-    let mut output = vec![0; size as usize * size as usize];
+    let (columns, row_count) = extent;
+    let source_at = |pixel, span, size| ((u64::from(pixel) * u64::from(span)) / u64::from(size)) as u32;
+    let first_output = |source, span, size| (u64::from(source) * u64::from(size)).div_ceil(u64::from(span)).min(u64::from(size)) as u32;
+    let mut output = vec![0; columns as usize * row_count as usize];
     let mut destination = output.as_mut_slice();
     let mut bands = Vec::with_capacity(height.div_ceil(TILE) as usize);
 
     // Partition rows by the tile that contains each row's source texels
     for tile_y in 0..height.div_ceil(TILE) {
-        let first_row = first_output(tile_y * TILE, height);
-        let past_row = first_output((tile_y + 1) * TILE, height);
+        let first_row = first_output(tile_y * TILE, height, row_count);
+        let past_row = first_output((tile_y + 1) * TILE, height, row_count);
         if past_row > first_row {
-            let (rows, rest) = destination.split_at_mut((past_row - first_row) as usize * size as usize);
+            let (rows, rest) = destination.split_at_mut((past_row - first_row) as usize * columns as usize);
             bands.push((tile_y, first_row, past_row, rows));
             destination = rest;
         }
@@ -5200,18 +5371,18 @@ fn downsample_mask(inputs: &EvaluationInputs, id: LayerId, mask: &Mask, channels
 
     bands.into_par_iter().for_each(|(tile_y, first_row, past_row, rows)| {
         for tile_x in 0..width.div_ceil(TILE) {
-            let first_column = first_output(tile_x * TILE, width);
-            let past_column = first_output((tile_x + 1) * TILE, width);
+            let first_column = first_output(tile_x * TILE, width, columns);
+            let past_column = first_output((tile_x + 1) * TILE, width, columns);
             if first_column == past_column {
                 continue;
             }
 
             let offsets = (first_row..past_row).flat_map(|row| {
-                let y = source_at(row, height) % TILE;
-                (first_column..past_column).map(move |column| (y * TILE + source_at(column, width) % TILE) as usize)
+                let y = source_at(row, height, row_count) % TILE;
+                (first_column..past_column).map(move |column| (y * TILE + source_at(column, width, columns) % TILE) as usize)
             });
             let texels = mask_tile(inputs, id, mask, channels, fields, (tile_x, tile_y), offsets);
-            let pixels = rows.chunks_exact_mut(size as usize).flat_map(|row| &mut row[first_column as usize..past_column as usize]);
+            let pixels = rows.chunks_exact_mut(columns as usize).flat_map(|row| &mut row[first_column as usize..past_column as usize]);
             for (pixel, (_, value)) in pixels.zip(texels) {
                 *pixel = (value * 255.0 + 0.5) as u8;
             }
@@ -5547,7 +5718,8 @@ pub type FlatTile = (Channel, (u32, u32), Vec<u16>);
 
 /// Flatten one paint or fill layer: its content (with content effects) times its mask, as
 /// premultiplied (value, coverage) tiles per enabled channel, ready to become a plain paint
-/// layer. Groups are not supported (None).
+/// layer. The layer and the folders holding it count as shown, so a layer in a hidden folder
+/// reads the stack below it as it draws with the folder shown. Groups are not supported (None).
 pub fn flatten_layer(inputs: &Inputs, id: LayerId, tiles: &[(u32, u32)]) -> Option<Vec<FlatTile>> {
     let set = inputs.project.texture_set(inputs.ts).ok()?;
     if inputs.project.content_layer(id)?.is_group() {
@@ -5557,10 +5729,7 @@ pub fn flatten_layer(inputs: &Inputs, id: LayerId, tiles: &[(u32, u32)]) -> Opti
     let channels: Vec<Channel> = set.channel_list();
 
     // Plan the layer forced visible so hidden layers flatten too
-    let mut solo = inputs.project.clone();
-    if let Some(l) = solo.layers.get_mut(&id) {
-        l.visible = true;
-    }
+    let solo = shown_in_place(inputs.project, id);
     let visible_inputs = Inputs { project: &solo, preview: None, block_scales: inputs.block_scales.clone(), ..*inputs };
     let projectors = ProjectorDepthCache::default();
     let mut visible_inputs = EvaluationInputs::new(&visible_inputs, &projectors);
@@ -5573,6 +5742,7 @@ pub fn flatten_layer(inputs: &Inputs, id: LayerId, tiles: &[(u32, u32)]) -> Opti
         .map(|&(tx, ty)| {
             let nodes = plan(&visible_inputs, &[id], &channels, tx, ty, 0, Some(&fields));
             let Some(n) = nodes.first() else { return Vec::new() };
+
             let full = below_plan(&visible_inputs, (id, 0), &planned_channels, (tx, ty), Some(&fields), n.lights);
             let mut buffers: Vec<(Channel, Vec<u16>, bool)> =
                 n.chans.iter().filter_map(|c| Channel::ALL.get(c.ch).map(|ch| (*ch, vec![0u16; TILE_AREA * (c.comps + 1)], false))).collect();
@@ -5619,6 +5789,12 @@ pub fn flatten_layer(inputs: &Inputs, id: LayerId, tiles: &[(u32, u32)]) -> Opti
     Some(out.into_iter().flatten().collect())
 }
 
+/// Whether texture set `texture_set_index` lights a visible layer with the viewport environment
+/// (Baked Lighting Environment): its material changes when the environment turns or changes.
+pub fn lit_by_environment(project: &Project, texture_set_index: usize) -> bool {
+    project.texture_set(texture_set_index).is_ok_and(|set| uses_environment(project, &set.stack, 0))
+}
+
 /// The premultiplied value and coverage (last) of a Normal layer that shows `shown` over `under`, covering at least `coverage`, with straight values inside `range` (Multiply or Overlay hide each component by a different amount, so the coverage grows where a straight value would leave it); None where it shows the stack as it is
 fn normal_over(under: &[f32; 3], shown: &[f32; 3], coverage: f32, comps: usize, (low, high): (f32, f32)) -> Option<[f32; 4]> {
     let needed = under.iter().zip(shown).take(comps).fold(coverage, |needed, (under, shown)| {
@@ -5639,6 +5815,43 @@ fn normal_over(under: &[f32; 3], shown: &[f32; 3], coverage: f32, comps: usize, 
     Some(premultiplied)
 }
 
+/// One channel of a flattened folder at one texel, from the folder's children over black, over
+/// white and over the stack below, and the stack below alone (`[low, high, shown, under]`): the
+/// premultiplied value and coverage it lays down (None where it shows the stack as it is), and
+/// whether the result leaves the channel's range
+pub fn folder_texel([low, high, shown, under]: [&[f32; 3]; 4], comps: usize, signed: bool) -> (Option<[f32; 4]>, bool) {
+    let comps = comps.clamp(1, 3);
+    let hidden = low.iter().zip(high).take(comps).map(|(low, high)| 1.0 - (high - low)).sum::<f32>() / comps as f32;
+    let range = if signed { (-1.0, 1.0) } else { (0.0, 1.0) };
+    let premultiplied = normal_over(under, shown, hidden.clamp(0.0, 1.0), comps, range);
+    let clipped = match premultiplied {
+        Some(values) => {
+            let coverage = values[3];
+            let min = range.0 * coverage - RANGE_TOLERANCE;
+            let max = range.1 * coverage + RANGE_TOLERANCE;
+            values.iter().take(comps).any(|value| *value < min || *value > max)
+        }
+        None => shown.iter().zip(under).take(comps).any(|(shown, under)| (shown - under).abs() > RANGE_TOLERANCE),
+    };
+    (premultiplied, clipped)
+}
+
+/// `project` with layer `id` and the folders holding it forced visible: a flatten gives what the
+/// layer draws where it is, over the stack below it, as when they are all shown
+fn shown_in_place(project: &Project, id: LayerId) -> Project {
+    let mut shown = project.clone();
+    let mut layer = Some(id);
+    for _ in 0..=texturecraft_core::project::MAX_DEPTH + 1 {
+        let Some(id) = layer else { break };
+        if let Some(own) = shown.layers.get_mut(&id) {
+            own.visible = true;
+        }
+        layer = project.locate(id).and_then(|(_, parent, _)| parent);
+    }
+
+    shown
+}
+
 /// One tile of a flattened folder's mask: (tile, mask value + coverage data)
 pub type FlatMaskTile = ((u32, u32), Vec<u16>);
 
@@ -5656,10 +5869,7 @@ pub fn flatten_folder(inputs: &Inputs, id: LayerId, tiles: &[(u32, u32)]) -> Res
     }
 
     // Force visibility so hidden folders can be flattened
-    let mut forced_visible = inputs.project.clone();
-    if let Some(layer) = forced_visible.layers.get_mut(&id) {
-        layer.visible = true;
-    }
+    let forced_visible = shown_in_place(inputs.project, id);
     let visible_inputs = Inputs { project: &forced_visible, preview: None, block_scales: inputs.block_scales.clone(), ..*inputs };
     let projectors = ProjectorDepthCache::default();
     let mut visible_inputs = EvaluationInputs::new(&visible_inputs, &projectors);
@@ -5716,21 +5926,10 @@ pub fn flatten_folder(inputs: &Inputs, id: LayerId, tiles: &[(u32, u32)]) -> Res
                     else {
                         continue;
                     };
-                    let comps = planned.comps.min(3);
-                    let hidden = low.iter().zip(high).take(comps).map(|(low, high)| 1.0 - (high - low)).sum::<f32>() / comps as f32;
-                    let range = if channel.kind() == ChannelKind::Signed { (-1.0, 1.0) } else { (0.0, 1.0) };
-                    let premultiplied = normal_over(under, shown, hidden.clamp(0.0, 1.0), comps, range);
+
+                    let (premultiplied, clipped) = folder_texel([low, high, shown, under], planned.comps, channel.kind() == ChannelKind::Signed);
 
                     // Clipping matters only where the folder mask exposes the result
-                    let clipped = match premultiplied {
-                        Some(values) => {
-                            let coverage = values[3];
-                            let min = range.0 * coverage - RANGE_TOLERANCE;
-                            let max = range.1 * coverage + RANGE_TOLERANCE;
-                            values.iter().take(comps).any(|value| *value < min || *value > max)
-                        }
-                        None => shown.iter().zip(under).take(comps).any(|(shown, under)| (shown - under).abs() > RANGE_TOLERANCE),
-                    };
                     if clipped && folder_mask > 0.0 {
                         return None;
                     }
@@ -5813,6 +6012,32 @@ mod tests {
     }
 
     #[test]
+    fn linear_tiles_preserve_values_between_storage_steps() {
+        let mut fixture = fixture();
+        assert!(fixture.project.texture_sets[0].set_channel_format(Channel::BaseColor, ChannelFormat::Rgb8));
+        let color = [0.101, 0.202, 0.303];
+        fill_layer(&mut fixture.project, color, 0.5);
+        let images = ImageStore::default();
+        let inputs = inputs(&fixture, &images, None);
+        let mut linear = None;
+
+        composite_linear_tiles(
+            &inputs,
+            &ProjectorDepthCache::default(),
+            &[(0, 0)],
+            || false,
+            |_, channels, tiles| {
+                let base_color = channels.iter().position(|&channel| channel == Channel::BaseColor).unwrap();
+                linear = tiles[base_color].as_ref().map(|tile| <[f32; 3]>::try_from(&tile[..3]).unwrap());
+            },
+        );
+        let stored = run(&fixture, None).value(Channel::BaseColor, 0, 0);
+
+        assert!(linear.unwrap().iter().zip(color).all(|(value, expected)| (value - expected).abs() < f32::EPSILON));
+        assert!((stored[0] - color[0]).abs() > f32::EPSILON, "the ordinary composite still uses the channel format");
+    }
+
+    #[test]
     fn a_mirror_on_a_wide_set_reflects_across_its_own_height() {
         let mirror = Mirror { mode: texturecraft_core::MirrorMode::AxisY, ..Mirror::LIBRARY };
         let (size, near_bottom) = ([256, 128], 120.0);
@@ -5862,6 +6087,35 @@ mod tests {
     }
 
     #[test]
+    fn a_wide_directional_blur_reaches_every_texel_along_its_line() {
+        const RADIUS: f32 = 100.0;
+        let width = 301;
+        let mut gray = vec![0.0; width as usize];
+        gray[width as usize / 2] = 1.0;
+        let coverage = vec![1.0; width as usize];
+
+        let blurred = gather(Op::Line([1.0, 0.0]), (&gray, &coverage, &[]), 1, (0, 0, width, 1), RADIUS, (width, [width, 1], [width, 1]), 1.0);
+
+        let reach = (width / 2 - RADIUS as u32 + 1) as usize..=(width / 2 + RADIUS as u32 - 1) as usize;
+
+        assert!(blurred[reach].iter().all(|value| *value > 0.0), "a gap between reads leaves a dark texel inside the blur's reach");
+    }
+
+    #[test]
+    fn line_blur_reads_grow_with_the_reach() {
+        let reaches = [1.0, 48.0, 512.0, 4096.0];
+
+        let reads = reaches.map(line_reads);
+
+        assert_eq!(reads[0], 1, "at least one read each side");
+        for (reach, reads) in reaches.iter().zip(reads) {
+            assert!(reads as f32 * TEXELS_PER_LINE_READ >= *reach, "{reads} reads leave gaps wider than the stride along {reach} texels");
+        }
+
+        assert!(reads.windows(2).all(|pair| pair[1] > pair[0]), "a wider blur reads more: {reads:?}");
+    }
+
+    #[test]
     fn a_rectangular_height_filter_tilts_equally_for_equal_uv_slopes() {
         let (width, height) = (16, 32);
         let texels = (width * height) as usize;
@@ -5899,6 +6153,8 @@ mod tests {
         fixture.baked.maps.insert(BakedMap::Height, Arc::new(heights));
         let images = ImageStore::default();
         let inputs = inputs(&fixture, &images, None);
+        let projectors = ProjectorDepthCache::default();
+        let inputs = EvaluationInputs::new(&inputs, &projectors);
 
         for y in [block_height - 1, block_height] {
             let slope = Texel::new(&inputs, 10, y, 0, 0.0).height_slope();
@@ -5919,6 +6175,8 @@ mod tests {
         fixture.baked.maps.insert(BakedMap::Height, Arc::new(heights));
         let images = ImageStore::default();
         let inputs = inputs(&fixture, &images, None);
+        let projectors = ProjectorDepthCache::default();
+        let inputs = EvaluationInputs::new(&inputs, &projectors);
 
         for (x, y) in [(24, 10), (63, 10), (64, 0), (95, 31)] {
             let slope = Texel::new(&inputs, x, y, 0, 0.0).height_slope();
@@ -5949,6 +6207,8 @@ mod tests {
             images: &images,
             bounds: fixture.mesh.bounds(),
         };
+        let projectors = ProjectorDepthCache::default();
+        let inputs = EvaluationInputs::new(&inputs, &projectors);
 
         assert_eq!(inputs.tile_res_at(0, 0), 64);
         assert_eq!(inputs.tile_res_at(64, 0), 32);
@@ -6136,6 +6396,115 @@ mod tests {
         assert!(close(out.value(Channel::BaseColor, 5, 5), [0.0, 0.0, 0.0]));
     }
 
+    /// Height To Normal reads its layer's Height after the Height's own neighbourhood stages,
+    /// whatever order the set lists Normal and Height in.
+    #[test]
+    fn height_to_normal_reads_the_blurred_height_in_any_channel_order() {
+        let normals = |height_first: bool, blurred: bool| {
+            let mut f = fixture();
+            if height_first {
+                let channels = &mut f.project.texture_sets[0].channels;
+                let height = channels.iter().position(|(channel, _)| *channel == Channel::Height).unwrap();
+                let entry = channels.remove(height);
+                channels.insert(0, entry);
+            }
+            let id = f.project.alloc_id();
+            let channels = [Channel::Normal, Channel::Height];
+            let mut layer = Layer::new(id, "Paint", LayerKind::Paint, &channels);
+            if blurred {
+                let mut blur = Effect::new(f.project.alloc_id(), EffectKind::Filter(Filter::Blur { radius: 160.0, wrap: false }));
+                blur.off_channels.insert(Channel::Normal);
+                layer.content_effects.push(blur);
+            }
+            layer.content_effects.push(Effect::new(f.project.alloc_id(), EffectKind::Filter(Filter::HeightToNormal(HeightToNormal::LIBRARY))));
+            f.project.insert_layer(0, layer, None, false).unwrap();
+
+            // A step in the height: only the blurred step slopes away from the edge
+            for y in 0..64 {
+                for x in 0..64 {
+                    f.pixels.layer_mut(id, Channel::Normal, (64, 64)).set(x, y, &[to_u16(0.5), to_u16(0.5), u16::MAX, u16::MAX]);
+                    let height = if x >= 32 { 0.4 } else { 0.0 };
+                    f.pixels.layer_mut(id, Channel::Height, (64, 64)).set(x, y, &[to_u16_signed(height), u16::MAX]);
+                }
+            }
+            let out = run(&f, None);
+            (24..40).map(|x| out.value(Channel::Normal, x, 20)).collect::<Vec<_>>()
+        };
+
+        let (default_order, height_first) = (normals(false, true), normals(true, true));
+
+        assert_eq!(default_order, height_first, "the Normal stage reads the blurred Height in the default order too");
+        assert_ne!(height_first, normals(true, false), "the blur changes the normal");
+    }
+
+    /// Lighting before a Base Color stage (`lit_prefix`) reads its layer's material after the
+    /// material's own neighbourhood stages (a Blur on Metallic, Roughness, Normal and Height),
+    /// whatever order the set lists Base Color in.
+    #[test]
+    fn lighting_before_a_stage_reads_the_blurred_material_in_any_channel_order() {
+        use texturecraft_core::StylizedLighting;
+
+        let stylized = Filter::BakedLighting {
+            azimuth: 30.0,
+            elevation: 50.0,
+            light: 1.0,
+            ambient: 1.0,
+            occlusion: 0.0,
+            stylized: Some(Box::new(StylizedLighting::library())),
+        };
+        let environment = Filter::EnvironmentLighting {
+            horizontal: 0.0,
+            vertical: 0.0,
+            exposure: 0.0,
+            height_intensity: 1.0,
+            ambient_occlusion: 1.0,
+            specular_occlusion: 1.0,
+        };
+        let lit = |lighting: &Filter, base_color_last: bool, blurred: bool| {
+            let mut f = fixture();
+            if base_color_last {
+                let channels = &mut f.project.texture_sets[0].channels;
+                let base_color = channels.iter().position(|(channel, _)| *channel == Channel::BaseColor).unwrap();
+                let entry = channels.remove(base_color);
+                channels.push(entry);
+            }
+            let id = f.project.alloc_id();
+            let channels = [Channel::BaseColor, Channel::Metallic, Channel::Roughness, Channel::Normal, Channel::Height];
+            let mut layer = Layer::new(id, "Paint", LayerKind::Paint, &channels);
+            let on = |filter: Filter, only: &[Channel], f: &mut Fixture| {
+                let mut effect = Effect::new(f.project.alloc_id(), EffectKind::Filter(filter));
+                effect.off_channels = channels.into_iter().filter(|channel| !only.contains(channel)).collect();
+                effect
+            };
+            if blurred {
+                layer.content_effects.push(on(Filter::Blur { radius: 160.0, wrap: false }, &channels[1..], &mut f));
+            }
+            layer.content_effects.push(on(lighting.clone(), &[Channel::BaseColor], &mut f));
+            layer.content_effects.push(on(Filter::Blur { radius: 4.0, wrap: false }, &[Channel::BaseColor], &mut f));
+            f.project.insert_layer(0, layer, None, false).unwrap();
+
+            // Steps in the material: only the blurred steps change it away from the edge
+            for y in 0..64 {
+                for x in 0..64 {
+                    let right = x >= 32;
+                    f.pixels.layer_mut(id, Channel::BaseColor, (64, 64)).set(x, y, &[to_u16(0.6), to_u16(0.45), to_u16(0.3), u16::MAX]);
+                    f.pixels.layer_mut(id, Channel::Metallic, (64, 64)).set(x, y, &[to_u16(if right { 1.0 } else { 0.0 }), u16::MAX]);
+                    f.pixels.layer_mut(id, Channel::Roughness, (64, 64)).set(x, y, &[to_u16(if right { 0.2 } else { 0.8 }), u16::MAX]);
+                    f.pixels.layer_mut(id, Channel::Normal, (64, 64)).set(x, y, &[to_u16(0.5), to_u16(0.5), u16::MAX, u16::MAX]);
+                    f.pixels.layer_mut(id, Channel::Height, (64, 64)).set(x, y, &[to_u16_signed(if right { 0.4 } else { 0.0 }), u16::MAX]);
+                }
+            }
+            let out = run(&f, None);
+            (24..40).map(|x| out.value(Channel::BaseColor, x, 20)).collect::<Vec<_>>()
+        };
+
+        for lighting in [stylized, environment] {
+            let base_color_last = lit(&lighting, true, true);
+            assert_eq!(lit(&lighting, false, true), base_color_last, "{lighting:?}: the default order reads the blurred material too");
+            assert_ne!(base_color_last, lit(&lighting, true, false), "{lighting:?}: the blur changes the lit base color");
+        }
+    }
+
     #[test]
     fn paint_layers_unpremultiply_and_preview_and_masks() {
         let mut f = fixture();
@@ -6147,6 +6516,7 @@ mod tests {
         let img = f.pixels.layer_mut(id, Channel::BaseColor, (64, 64));
         img.set(3, 3, &[to_u16(0.5), 0, 0, to_u16(0.5)]);
         let out = run(&f, None);
+
         assert!(close(out.value(Channel::BaseColor, 3, 3), [0.75, 0.25, 0.25]));
         assert!(close(out.value(Channel::BaseColor, 4, 3), [0.5; 3]));
 
@@ -6162,15 +6532,52 @@ mod tests {
             mask_gray: MaskGray::Value(1.0),
             stencil: None,
             carried: BTreeMap::new(),
+            carried_alpha: BTreeMap::new(),
             carried_mask: None,
         };
         let out = run(&f, Some(&preview));
+
         assert!(close(out.value(Channel::BaseColor, 4, 3), [0.0, 0.0, 1.0]));
 
         // A black mask hides the layer
         f.project.layer_mut(id).unwrap().mask = Some(Mask::new(MaskBackground::Black));
         let out = run(&f, None);
+
         assert!(close(out.value(Channel::BaseColor, 3, 3), [0.5; 3]));
+    }
+
+    /// A live erase previews the channels its commit erases: the listed ones, or every painted one.
+    #[test]
+    fn a_live_erase_previews_only_the_channels_it_erases() {
+        let mut f = fixture();
+        let id = f.project.alloc_id();
+        f.project.insert_layer(0, Layer::new(id, "Paint", LayerKind::Paint, &[Channel::BaseColor, Channel::Height]), None, false).unwrap();
+        f.pixels.layer_mut(id, Channel::BaseColor, (64, 64)).set(4, 3, &[to_u16(0.8), 0, 0, to_u16(1.0)]);
+        f.pixels.layer_mut(id, Channel::Height, (64, 64)).set(4, 3, &[to_u16_signed(0.6), to_u16(1.0)]);
+        let mut alpha = TileImage::new(64, 64, 1);
+        alpha.set(4, 3, &[to_u16(1.0)]);
+        let erase = |values: BTreeMap<Channel, [f32; 3]>| StrokePreview {
+            target: PaintTarget::Layer(id),
+            alpha: alpha.clone(),
+            opacity: 1.0,
+            erase: true,
+            values,
+            mask_gray: MaskGray::Value(1.0),
+            stencil: None,
+            carried: BTreeMap::new(),
+            carried_alpha: BTreeMap::new(),
+            carried_mask: None,
+        };
+        let before = run(&f, None);
+
+        let height_only = run(&f, Some(&erase(BTreeMap::from([(Channel::Height, [0.0; 3])]))));
+        let every_channel = run(&f, Some(&erase(BTreeMap::new())));
+
+        let (color, height) = (before.value(Channel::BaseColor, 4, 3), before.value(Channel::Height, 4, 3));
+
+        assert!(close(height_only.value(Channel::BaseColor, 4, 3), color), "an unlisted channel keeps its paint");
+        assert!(!close(height_only.value(Channel::Height, 4, 3), height), "a listed channel is erased");
+        assert!(!close(every_channel.value(Channel::BaseColor, 4, 3), color), "with none listed every painted channel is erased");
     }
 
     #[test]
@@ -6639,6 +7046,8 @@ mod tests {
         generator.inputs.insert(BakedMap::AmbientOcclusion, Source::image("ao"));
         let fixture = fixture();
         let inp = inputs(&fixture, &images, None);
+        let projectors = ProjectorDepthCache::default();
+        let inp = EvaluationInputs::new(&inp, &projectors);
 
         let read = Texel::new(&inp, 20, 20, 0, 0.0).generator_input(&generator, BakedMap::AmbientOcclusion);
 
@@ -7959,6 +8368,7 @@ soft {soft:?}"
             mask_gray: MaskGray::Value(1.0),
             stencil: None,
             carried: BTreeMap::new(),
+            carried_alpha: BTreeMap::new(),
             carried_mask: None,
         };
         let mut projectors = ProjectorDepthCache::default();
@@ -8207,8 +8617,12 @@ soft {soft:?}"
 
     #[test]
     fn a_whole_map_field_read_again_outlives_fields_built_before_it() {
-        let fields_kept = crate::field_cache::CACHE_ENTRIES as u32;
-        let cache = crate::field_cache::FieldCache::new();
+        const FIELDS_KEPT: u32 = 8;
+
+        // counted_build makes fields of four floats; the system tells nothing, so only the cap evicts
+        let ledger = crate::cache_budget::CacheLedger::new(Box::new(|| crate::cache_budget::Memory { total: 0, available: 0 }));
+        ledger.set_cap_bytes(Some(FIELDS_KEPT as usize * 4 * size_of::<f32>()));
+        let cache = crate::field_cache::FieldCache::with_ledger(ledger);
         let builds = std::cell::Cell::new(0);
         let fixture = fixture();
         let images = ImageStore::default();
@@ -8217,9 +8631,9 @@ soft {soft:?}"
         let field = |settings: u32| {
             cache.get_or_build(&inputs, coverage, &[], vec![settings], counted_build(&builds));
         };
-        (0..fields_kept).for_each(field);
+        (0..FIELDS_KEPT).for_each(field);
         field(0);
-        field(fields_kept);
+        field(FIELDS_KEPT);
         let built = builds.get();
         field(0);
 

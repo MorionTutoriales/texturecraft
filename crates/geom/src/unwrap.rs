@@ -306,9 +306,7 @@ impl Mesh {
         if !self.indices.len().is_multiple_of(3) || self.indices.iter().any(|i| *i as usize >= n) {
             return Err(GeomError::Invalid("mesh indices are out of range".into()));
         }
-        if self.triangle_count() > crate::MAX_TRIANGLES {
-            return Err(GeomError::Invalid(format!("mesh has more than {} triangles", crate::MAX_TRIANGLES)));
-        }
+
         Ok(())
     }
 }

@@ -11,24 +11,26 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use texturecraft_compose::cache_budget::LedgerShare;
 use texturecraft_compose::{ImageRes, PaintTarget, PixelStore};
 use texturecraft_core::{Channel, Effect, EffectKind, LayerId, LayerKind, Mask, MaskBackground, PathShape};
 use texturecraft_geom::glam::{Mat3, Vec2, Vec3};
 use texturecraft_geom::{OrbitCamera, surface_at};
-use texturecraft_paint::{BrushSettings, Lasso, PickCtx, fill_coverage, pick, spline_segments_with_corners, spline_with_corners};
+use texturecraft_paint::{BrushSettings, Lasso, PickCtx, fill_coverage, fill_coverage_surfaces, pick_filtered, spline_segments_stream, spline_with_corners};
 use texturecraft_texel::TileImage;
 
 use crate::commands::{CommandSpec, always, bad, boolp, has_layer, u64p};
 use crate::path_draft::PathDraft;
 use crate::session::{StackTarget, Tool};
+use crate::stroke_view::{StrokeView, visible_bvh};
 use crate::tool_cmds::{points_param, set_tool, viewport_of};
 use crate::{Document, EngineError, Result, Session, cmd};
 
-/// Control points kept at most.
-pub const MAX_PATH_POINTS: usize = 4096;
-/// Bytes of tiles the path cache's snapshots may hold (plus the edited path's); the oldest go
-/// first.
-const CACHE_BYTES: usize = 256 << 20;
+mod surface_path;
+mod surface_sample;
+
+use surface_path::SurfacePath;
+pub(crate) use surface_sample::SurfaceSample;
 /// The undo step that adds a new path
 pub(crate) const NEW_PATH_LABEL: &str = "Path";
 /// Curve sampling step in viewport pixels (3D view) and texture units (2D view).
@@ -79,11 +81,9 @@ impl PathState {
             self.corners.clear();
             self.uv = uv;
         }
-        if self.points.len() < MAX_PATH_POINTS {
-            self.points.push(point);
-            if !self.corners.is_empty() {
-                self.corners.resize(self.points.len(), false);
-            }
+        self.points.push(point);
+        if !self.corners.is_empty() {
+            self.corners.resize(self.points.len(), false);
         }
     }
 
@@ -110,7 +110,7 @@ impl PathState {
 
     /// Insert a control point before point `at` (on the segment ending there) and select it; None when it can't
     pub fn insert(&mut self, at: usize, point: Vec3) -> Option<usize> {
-        if at > self.points.len() || self.points.len() >= MAX_PATH_POINTS {
+        if at > self.points.len() {
             return None;
         }
 
@@ -171,6 +171,8 @@ pub(crate) struct PathCache {
     shapes: Vec<Painted>,
     snaps: Vec<Option<Snap>>,
     tiles: Vec<BTreeSet<(u32, u32)>>,
+    /// The snapshots' bytes in the cache ledger, which drops them when memory gets tight
+    pub(crate) ledger: LedgerShare,
 }
 
 /// The identities of the tile buffers and tile tables `snap` holds, added to `seen`; returns the
@@ -225,32 +227,9 @@ fn evict(snaps: &mut [Option<Snap>], budget: usize, edited: usize) -> usize {
     bytes
 }
 
-/// Runs [`evict`] only when the snapshots may have outgrown the budget. `evict` charges every
-/// kept snapshot, so calling it after each appended path made a repaint of n paths cost n
-/// scans of up to n snapshots. A snapshot differs from the one before it only in the tiles its
-/// path painted, so those tiles bound what it adds: `held` is an upper bound on the bytes
-/// charged, and the scan runs once it passes the budget (then `held` is exact again).
-struct EvictPacer {
-    held: usize,
-}
+mod evict_pacer;
 
-impl EvictPacer {
-    /// Scan the snapshots kept from the previous repaint once, trimming them to the budget.
-    fn start(snaps: &mut [Option<Snap>], edited: usize) -> Self {
-        Self { held: evict(snaps, CACHE_BYTES, edited) }
-    }
-
-    /// A snapshot was appended after a path that painted `tiles` tile positions of `state`'s images.
-    fn appended(&mut self, snaps: &mut [Option<Snap>], edited: usize, state: &Snap, tiles: usize) {
-        let tile_bytes: usize = state.values().map(|image| texturecraft_texel::TILE_AREA * image.comps() * 2).sum();
-        // The new snapshot may also own a table per image (a write after the clone copies it).
-        let table_bytes: usize = state.values().map(TileImage::table_bytes).sum();
-        self.held = self.held.saturating_add(tiles.saturating_mul(tile_bytes)).saturating_add(table_bytes);
-        if self.held > CACHE_BYTES {
-            self.held = evict(snaps, CACHE_BYTES, edited);
-        }
-    }
-}
+use evict_pacer::EvictPacer;
 
 fn same_handle<T>(a: Option<&Arc<T>>, b: Option<&Arc<T>>) -> bool {
     match (a, b) {
@@ -304,6 +283,9 @@ struct PathPaint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mask_image: Option<String>,
     camera: OrbitCamera,
+    // Older paths were painted with every material available
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    hidden_materials: BTreeSet<usize>,
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -354,34 +336,22 @@ fn path(s: &mut Session, p: &Value) -> Result<Value> {
     let clear = boolp(p, "clear") == Some(true);
 
     let placed = match (points_param(CMD, p, "points")?, points_param(CMD, p, "uvPoints")?) {
-        (Some(pixels), _) => {
-            if pixels.len() > MAX_PATH_POINTS {
-                return Err(bad(CMD, format!("at most {MAX_PATH_POINTS} control points")));
-            }
-
-            Some((
-                pixels
-                    .iter()
-                    .enumerate()
-                    .map(|(i, pixel)| s.pick(*pixel, viewport).map(|hit| hit.pos).ok_or_else(|| bad(CMD, format!("point {i} misses the mesh"))))
-                    .collect::<Result<Vec<_>>>()?,
-                false,
-            ))
-        }
-        (None, Some(uvs)) => {
-            if uvs.len() > MAX_PATH_POINTS {
-                return Err(bad(CMD, format!("at most {MAX_PATH_POINTS} control points")));
-            }
-
-            Some((uvs.iter().map(|uv| uv.clamp(Vec2::ZERO, Vec2::ONE).extend(0.0)).collect(), true))
-        }
+        (Some(pixels), _) => Some((
+            pixels
+                .iter()
+                .enumerate()
+                .map(|(i, pixel)| s.pick(*pixel, viewport).map(|hit| hit.pos).ok_or_else(|| bad(CMD, format!("point {i} misses the mesh"))))
+                .collect::<Result<Vec<_>>>()?,
+            false,
+        )),
+        (None, Some(uvs)) => Some((uvs.iter().map(|uv| uv.clamp(Vec2::ZERO, Vec2::ONE).extend(0.0)).collect(), true)),
         (None, None) => None,
     };
     let point_count = placed.as_ref().map_or(if clear { 0 } else { s.tool.path.points.len() }, |(points, _)| points.len());
     let corners = match p.get("corners") {
         Some(value) => {
             let flags = value.as_array().ok_or_else(|| bad(CMD, "`corners` must be an array of booleans"))?;
-            if flags.len() > point_count || flags.len() > MAX_PATH_POINTS {
+            if flags.len() > point_count {
                 return Err(bad(CMD, "`corners` has more flags than control points"));
             }
 
@@ -425,6 +395,7 @@ fn path(s: &mut Session, p: &Value) -> Result<Value> {
 
     let path = &s.tool.path;
     let editing = path.editing.map(|(e, i)| json!({ "effect": e.0, "index": i }));
+
     Ok(json!({ "points": path.points.len(), "uv": path.uv, "closed": path.closed, "fill": path.fill, "editing": editing, "committed": committed }))
 }
 
@@ -523,9 +494,9 @@ pub(crate) fn rename_path_images(kind: &mut EffectKind, from: &str, to: &str) {
     }
 }
 
-/// The Path tool state showing a stored path (finite points only, at most [`MAX_PATH_POINTS`])
+/// The Path tool state showing a stored path (finite points only)
 fn state_of(shape: &PathShape) -> PathState {
-    let points = shape.points.iter().filter(|p| p.iter().all(|v| v.is_finite())).take(MAX_PATH_POINTS).map(|p| Vec3::from_array(*p)).collect();
+    let points = shape.points.iter().filter(|p| p.iter().all(|v| v.is_finite())).map(|p| Vec3::from_array(*p)).collect();
 
     // Points dropped as unreadable shift the later flags with them
     let corners = if shape.corners.is_empty() {
@@ -536,7 +507,6 @@ fn state_of(shape: &PathShape) -> PathState {
             .iter()
             .zip(shape.corners.iter().copied().chain(std::iter::repeat(false)))
             .filter(|(p, _)| p.iter().all(|v| v.is_finite()))
-            .take(MAX_PATH_POINTS)
             .map(|(_, c)| c)
             .collect()
     };
@@ -584,6 +554,35 @@ fn to_pixels(ndc: Vec2, viewport: Vec2) -> Vec2 {
     Vec2::new((ndc.x * 0.5 + 0.5) * viewport.x, (0.5 - ndc.y * 0.5) * viewport.y)
 }
 
+fn path_surface_positions(context: PickCtx, points: &[Vec3], corners: &[bool], closed: bool, hidden_materials: &BTreeSet<usize>) -> Vec<Vec<Option<Vec3>>> {
+    let path = SurfacePath::new(context, points, corners, closed, hidden_materials);
+    path.segments(SURFACE_STEP_PX)
+        .enumerate()
+        .map(|(index, (world, samples))| std::iter::once(path.control_sample(index, world)).chain(samples).map(|sample| path.position(sample)).collect())
+        .collect()
+}
+
+fn lasso_surface_positions(context: PickCtx, path: &PathState, hidden_materials: &BTreeSet<usize>) -> Vec<Vec<Option<Vec3>>> {
+    let viewport = context.viewport;
+    let aspect = viewport.x.max(1.0) / viewport.y.max(1.0);
+    let Some(screen) =
+        path.points.iter().map(|point| context.camera.project(*point, aspect).map(|point| to_pixels(point.truncate(), viewport))).collect::<Option<Vec<_>>>()
+    else {
+        return Vec::new();
+    };
+
+    let hit = |point| {
+        pick_filtered(&context, point, &|triangle| {
+            hidden_materials.is_empty() || !hidden_materials.contains(&context.mesh.material_of(triangle as usize).unwrap_or(0))
+        })
+        .map(|hit| hit.pos)
+    };
+    spline_segments_stream(&screen, &path.corners, path.closed, SURFACE_STEP_PX)
+        .zip(&screen)
+        .map(|(samples, &first)| std::iter::once(first).chain(samples).map(hit).collect())
+        .collect()
+}
+
 impl Session {
     /// The path's control points in view space: viewport pixels for a 3D path (None behind the
     /// camera), texture coordinates for a 2D one.
@@ -611,7 +610,7 @@ impl Session {
     }
 
     /// The Path tool's curve with the current brush and material, as painted from `camera`.
-    fn path_shape(&self, camera: OrbitCamera, viewport: Vec2) -> PathShape {
+    fn path_shape(&self, camera: OrbitCamera, viewport: Vec2, hidden_materials: BTreeSet<usize>) -> PathShape {
         let (t, path) = (&self.tool, &self.tool.path);
         let paint = PathPaint {
             brush: t.brush.clone(),
@@ -620,6 +619,7 @@ impl Session {
             mask_value: t.mask_value,
             mask_image: t.mask_image.clone(),
             camera,
+            hidden_materials,
         };
         PathShape {
             points: path.points.iter().map(|p| p.to_array()).collect(),
@@ -656,6 +656,8 @@ impl Session {
             return Ok(report);
         }
 
+        let stored = self.tool.path.editing.and_then(|(effect, index)| self.paths(effect)?.get(index));
+        let hidden_materials = self.path_visibility(stored);
         if let Some(draft) = self.path_draft.take() {
             // Changed settings paint again from the document before the preview
             let preview = std::mem::replace(&mut self.doc, draft.base);
@@ -663,7 +665,7 @@ impl Session {
             self.tool.path.editing = None;
         }
 
-        let shape = self.path_shape(self.camera, viewport);
+        let shape = self.path_shape(self.camera, viewport, hidden_materials);
         let editing = self.tool.path.editing;
         let label =
             editing.map_or(NEW_PATH_LABEL.to_string(), |(_, i)| crate::session::history_label(crate::session::EDIT_PATH_TEMPLATE, &(i + 1).to_string()));
@@ -688,11 +690,23 @@ impl Session {
         self.path_live_in_view(self.viewport)
     }
 
+    fn path_visibility(&self, stored: Option<&PathShape>) -> BTreeSet<usize> {
+        if self.tool.path.uv {
+            return BTreeSet::new();
+        }
+
+        if let Some(paint) = stored.filter(|shape| !shape.uv).and_then(|shape| read_paint(shape).ok()) {
+            return paint.hidden_materials;
+        }
+
+        StrokeView::hidden_materials(&self.doc.project.texture_sets)
+    }
+
     /// Compare curve and typed paint settings through the stored camera and viewport
     fn same_as_stored(&self, stored: &PathShape) -> bool {
         // JSON round trips can change float representation without changing the paint settings
         read_paint(stored).is_ok_and(|paint| {
-            let current = self.path_shape(paint.camera, Vec2::from_array(stored.viewport));
+            let current = self.path_shape(paint.camera, Vec2::from_array(stored.viewport), paint.hidden_materials.clone());
 
             // Normalised like the current flags: a short, long or all-smooth stored list must not count as a change
             let stored_corners = state_of(stored).corner_flags();
@@ -757,7 +771,7 @@ impl Session {
             return Ok(false);
         }
 
-        let shape = self.path_shape(self.camera, viewport);
+        let shape = self.path_shape(self.camera, viewport, self.path_visibility(Some(&stored)));
         let (painted, before) = self.repaint_path(eid, index, shape)?;
         match &mut self.path_draft {
             Some(draft) => draft.painted = painted,
@@ -775,7 +789,7 @@ impl Session {
     /// Paint a new path's first preview where [`Session::commit_path`] would add it, keeping the document before it for apply and cancel
     fn start_path_draft(&mut self, viewport: Vec2) -> Result<bool> {
         let base = self.doc.clone();
-        let shape = self.path_shape(self.camera, viewport);
+        let shape = self.path_shape(self.camera, viewport, self.path_visibility(None));
         let placed = self.path_effect().and_then(|eid| {
             let index = self.paths(eid).map_or(0, <[_]>::len);
             self.put_path(eid, index, shape).map(|painted| ((eid, index), painted))
@@ -798,10 +812,11 @@ impl Session {
 
     /// Remember the curve before a point change from a view, so undo steps back through those changes while the path is edited
     pub fn path_checkpoint(&mut self) {
-        if !self.path_steps.0.last().is_some_and(|s| s.same_curve(&self.tool.path)) {
-            self.path_steps.0.push(self.tool.path.clone());
-            // Each snapshot can contain thousands of points; bound point history like document history
-            let excess = self.path_steps.0.len().saturating_sub(crate::session::MAX_HISTORY);
+        if !self.path_steps.0.back().is_some_and(|s| s.same_curve(&self.tool.path)) {
+            self.path_steps.0.push_back(self.tool.path.clone());
+
+            // Point history follows the undo history length like document history
+            let excess = crate::history_limit::excess_steps(self.path_steps.0.len());
             self.path_steps.0.drain(..excess);
             self.path_steps.1.clear();
         }
@@ -814,7 +829,7 @@ impl Session {
 
     /// Append and select a point, checkpointing the curve before it changes
     pub fn append_path_point(&mut self, point: Vec3, uv: bool) -> Option<usize> {
-        if !point.is_finite() || (self.tool.path.uv == uv && self.tool.path.points.len() >= MAX_PATH_POINTS) {
+        if !point.is_finite() {
             return None;
         }
 
@@ -831,7 +846,7 @@ impl Session {
 
     /// Insert and select a point as one undoable point edit
     pub fn insert_path_point(&mut self, index: usize, point: Vec3) -> Option<usize> {
-        if !point.is_finite() || index > self.tool.path.points.len() || self.tool.path.points.len() >= MAX_PATH_POINTS {
+        if !point.is_finite() || index > self.tool.path.points.len() {
             return None;
         }
 
@@ -993,8 +1008,9 @@ impl Session {
         } else {
             let (from, to) = if back { (&mut self.path_steps.0, &mut self.path_steps.1) } else { (&mut self.path_steps.1, &mut self.path_steps.0) };
             from.truncate(index);
-            to.push(previous);
+            to.push_back(previous);
         }
+
         Ok(true)
     }
 
@@ -1075,11 +1091,12 @@ impl Session {
 
         // Paths paint into the active set; a sublayer in another set recomposites in full
         let project = &self.doc.project;
-        let set = project.effect(effect_id).and_then(|(owner, _)| project.locate(owner)).map(|(ts, _, _)| ts);
-        if set == Some(self.ts()) {
-            // Content or mask, the sublayer's owner decides which sets redraw
+        let owner = project.effect(effect_id).map(|(owner, _)| owner);
+        if let Some(owner) = owner.filter(|&owner| project.locate(owner).is_some_and(|(ts, _, _)| ts == self.ts())) {
+            let mask = project.layer(owner)?.mask.as_ref().is_some_and(|mask| mask.effects.iter().any(|effect| effect.id == effect_id));
+            let target = if mask { PaintTarget::Mask(effect_id) } else { PaintTarget::Layer(effect_id) };
             let tiles = changed_tiles(&before.pixels, &self.doc.pixels, effect_id);
-            self.mark_painted(self.ts(), Some(PaintTarget::Layer(effect_id)), tiles);
+            self.mark_painted(self.ts(), Some(target), tiles, true);
         } else {
             self.invalidate_changed(&before);
         }
@@ -1130,25 +1147,25 @@ impl Session {
         let owner = project.effect(eid).and_then(|(o, _)| project.layer(o).ok()).map(|l| l.channels.keys().copied().collect()).unwrap_or_default();
         let set = project.texture_set(self.ts()).map(|t| t.channel_list()).unwrap_or_default();
         let key: CacheKey = (self.mesh_id, self.caches.get(self.ts()).map(|c| c.size), owner, set);
-        let old = self.path_cache.take().filter(|c| c.eid == eid && c.key == key);
+        let old = self.path_cache.take().filter(|c| c.eid == eid && c.key == key && !c.ledger.evicted());
         let (prefix, suffix) = old.as_ref().map_or((0, 0), |c| {
             let p = c.shapes.iter().zip(&new).take_while(|(a, b)| same_path(a, b)).count();
             (p, c.shapes[p..].iter().rev().zip(new[p..].iter().rev()).take_while(|(a, b)| same_path(a, b)).count())
         });
-        // Start from the last snapshot kept at or below the first changed path (the first one,
-        // empty, is always kept).
+
+        // Resume from the last snapshot before the changed path, or the initial empty snapshot
         let start = old.as_ref().map_or(0, |c| (0..=prefix).rev().find(|&k| c.snaps[k].is_some()).unwrap_or(0));
         let mut snaps = old.as_ref().map_or_else(|| vec![Some(Snap::new())], |c| c.snaps[..=start].to_vec());
         let mut tiles = old.as_ref().map_or_else(Vec::new, |c| c.tiles[..start].to_vec());
         let mut state = snaps[start].clone().unwrap_or_default();
-        let mut pacer = EvictPacer::start(&mut snaps, prefix);
-        // Each path goes through the regular stroke and fill code with its own settings; their
-        // own history entries are dropped (the caller records one step).
+        let mut pacer = EvictPacer::start(&mut snaps, prefix, old.as_ref().map_or(0, |c| c.ledger.bytes()));
+
+        // Replay each path with its own settings and keep one history entry for the caller
         let mut out = vec![Value::Null; start];
         let result = self.while_painting_paths(eid, |s| {
             let mut result = Ok(());
             for (j, (sh, _)) in new.iter().enumerate().skip(start) {
-                // Painting is per tile: over the same tiles, an unchanged path paints the same.
+                // Painting is per tile: over the same tiles, an unchanged path paints the same
                 let o = if j < prefix { Some(j) } else { (j >= new.len() - suffix).then(|| j + old.as_ref().map_or(0, |c| c.shapes.len()) - new.len()) };
                 if let (Some(c), Some(o)) = (&old, o)
                     && let (Some(below), Some(after)) = (&c.snaps[o], &c.snaps[o + 1])
@@ -1161,6 +1178,7 @@ impl Session {
                     out.push(Value::Null);
                     continue;
                 }
+
                 s.put_snap(eid, &state);
                 s.path_tiles.clear();
                 match s.paint_shape(sh) {
@@ -1178,8 +1196,13 @@ impl Session {
             s.put_snap(eid, &state);
             result
         });
+
+        // The previous snapshots leave the ledger before the new ones count
+        drop(old);
         if result.is_ok() {
-            self.path_cache = Some(PathCache { eid, key, shapes: new, snaps, tiles });
+            let mut ledger = LedgerShare::default();
+            ledger.set_bytes(pacer.held);
+            self.path_cache = Some(PathCache { eid, key, shapes: new, snaps, tiles, ledger });
         }
         result.map(|_| out)
     }
@@ -1198,6 +1221,7 @@ impl Session {
         self.painting_paths = true;
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
         self.painting_paths = false;
+        self.path_hidden_materials.clear();
         (self.tool, self.camera, self.target, self.quick_mask.editing) = saved;
         (self.undo, self.redo) = history;
         match ran {
@@ -1232,6 +1256,7 @@ impl Session {
         self.tool.enabled = paint.enabled;
         self.tool.mask_value = paint.mask_value;
         self.tool.mask_image = paint.mask_image;
+        self.path_hidden_materials = paint.hidden_materials;
         self.camera = camera;
         self.tool.path = state_of(shape);
         self.paint_path(viewport)
@@ -1244,17 +1269,20 @@ impl Session {
 
     /// [`Session::path_surface`] for a curve with corner points (`corners` as [`PathState::corners`])
     pub fn path_surface_with_corners(&self, points: &[Vec3], corners: &[bool], closed: bool, camera: OrbitCamera, viewport: Vec2) -> Vec<Vec<Option<Vec3>>> {
-        let aspect = viewport.x.max(1.0) / viewport.y.max(1.0);
-        let Some(screen) = points.iter().map(|p| camera.project(*p, aspect).map(|n| to_pixels(n.truncate(), viewport))).collect::<Option<Vec<_>>>() else {
-            return Vec::new();
-        };
+        let hidden_materials = StrokeView::hidden_materials(&self.doc.project.texture_sets);
+        let context = PickCtx { mesh: &self.mesh, bvh: &self.bvh, camera: &camera, viewport };
+        path_surface_positions(context, points, corners, closed, &hidden_materials)
+    }
 
-        let ctx = PickCtx { mesh: &self.mesh, bvh: &self.bvh, camera: &camera, viewport };
-        spline_segments_with_corners(&screen, corners, closed, SURFACE_STEP_PX)
-            .into_iter()
-            .zip(&screen)
-            .map(|(samples, first)| std::iter::once(*first).chain(samples).map(|q| pick(&ctx, q).map(|hit| hit.pos)).collect())
-            .collect()
+    /// Draw the active 3D path using the same choice of stroke or lasso as painting.
+    pub fn live_path_surface(&self, path: &PathState, camera: OrbitCamera, viewport: Vec2) -> Vec<Vec<Option<Vec3>>> {
+        if path.closed && path.fill {
+            let hidden_materials = StrokeView::hidden_materials(&self.doc.project.texture_sets);
+            let context = PickCtx { mesh: &self.mesh, bvh: &self.bvh, camera: &camera, viewport };
+            return lasso_surface_positions(context, path, &hidden_materials);
+        }
+
+        self.path_surface_with_corners(&path.points, &path.corners, path.closed, camera, viewport)
     }
 
     /// [`Session::path_surface`] of a stored 3D path through the camera and viewport it paints with
@@ -1264,9 +1292,15 @@ impl Session {
             return None;
         }
 
-        let (camera, viewport) = paint_view(shape, &read_paint(shape).ok()?);
+        let paint = read_paint(shape).ok()?;
+        let (camera, viewport) = paint_view(shape, &paint);
         let path = state_of(shape);
-        Some(self.path_surface_with_corners(&path.points, &path.corners, path.closed, camera, viewport))
+        let context = PickCtx { mesh: &self.mesh, bvh: &self.bvh, camera: &camera, viewport };
+        Some(if path.closed && path.fill {
+            lasso_surface_positions(context, &path, &paint.hidden_materials)
+        } else {
+            path_surface_positions(context, &path.points, &path.corners, path.closed, &paint.hidden_materials)
+        })
     }
 
     /// Paint the Path tool's curve with the current brush (or fill it when closed and filled)
@@ -1274,24 +1308,36 @@ impl Session {
     fn paint_path(&mut self, viewport: Vec2) -> Result<Value> {
         let (uv, closed) = (self.tool.path.uv, self.tool.path.closed);
         let fill = closed && self.tool.path.fill;
-        let (pts, corners): (Vec<Vec2>, Vec<bool>) =
+        if !uv && !fill {
+            if self.tool.path.points.is_empty() {
+                return Err(EngineError::Other("the path has no points: click the surface to add some".into()));
+            }
+
+            // Keep only control points while streaming samples into the active stroke
+            let (points, corners) = (self.tool.path.points.clone(), self.tool.path.corner_flags());
+            let (mesh, bvh, camera) = (self.mesh.clone(), self.bvh.clone(), self.camera);
+            let hidden_materials = self.path_hidden_materials.clone();
+            let context = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport };
+
+            let path = SurfacePath::new(context, &points, &corners, closed, &hidden_materials);
+            let samples = path.first().into_iter().chain(path.segments(STEP_PX).flat_map(|(_, samples)| samples));
+            return Ok(json!({ "stamps": self.stroke_surface_points(samples, viewport, path.all_visible())? }));
+        }
+
+        let (points, corners): (Vec<Vec2>, Vec<bool>) =
             self.path_view_points(viewport).into_iter().enumerate().filter_map(|(i, p)| Some((p?, self.tool.path.is_corner(i)))).unzip();
-        if pts.is_empty() {
+
+        if points.is_empty() {
             return Err(EngineError::Other("the path has no points: click the surface to add some".into()));
         }
 
-        if fill && pts.len() < 3 {
+        if fill && points.len() < 3 {
             return Err(EngineError::Other("a filled path needs at least three points".into()));
         }
 
-        let curve = spline_with_corners(&pts, &corners, closed, if uv { STEP_UV } else { STEP_PX });
-        Ok(if fill {
-            json!({ "filledTiles": self.lasso_fill(curve, uv, viewport)? })
-        } else if uv {
-            json!({ "tiles": self.stroke_uv_points(&curve)? })
-        } else {
-            json!({ "stamps": self.stroke_points(&curve, viewport)? })
-        })
+        let curve = spline_with_corners(&points, &corners, closed, if uv { STEP_UV } else { STEP_PX });
+
+        if fill { Ok(json!({ "filledTiles": self.lasso_fill(curve, uv, viewport)? })) } else { Ok(json!({ "tiles": self.stroke_uv_points(&curve)? })) }
     }
 
     /// Fill the inside of `polygon` (viewport pixels over the visible surface, or texture coordinates); returns the touched tiles
@@ -1309,7 +1355,8 @@ impl Session {
             let lasso = Lasso::new(polygon);
             let view_projection = self.camera.view_proj(viewport.x.max(1.0) / viewport.y.max(1.0));
             let inverse_view_projection = view_projection.inverse();
-            let (mesh, bvh) = (&self.mesh, &self.bvh);
+            let mesh = &self.mesh;
+            let bvh = visible_bvh(mesh, &self.bvh, &self.path_hidden_materials);
             let brush = self.tool.brush.sanitized();
 
             // A visible source inside the lasso can paint each symmetry copy
@@ -1322,13 +1369,14 @@ impl Session {
             let copy_depth = brush.size * (bounds_max - bounds_min).length().max(MIN_BRUSH_SCALE) * brush.depth;
             let eye = self.camera.eye();
             let camera_distance = self.camera.distance.max(MIN_BRUSH_SCALE);
+            let material = self.doc.project.texture_set(texture_set)?.material;
 
             // Bound the search using the farthest bounding-box corner; acceptance still uses the actual hit
             let max_copy_depth =
                 if brush.screen_space { copy_depth * (bounds_min - eye).abs().max((bounds_max - eye).abs()).length() / camera_distance } else { copy_depth };
 
-            fill_coverage(&mut canvas, &uv_buffer, |texel, _| {
-                let Some(surface) = uv_buffer.surface(mesh, texel) else { return 0.0 };
+            // Test lasso coverage and occlusion for each surface that shares the texel
+            fill_coverage_surfaces(&mut canvas, mesh, material, &uv_buffer, |_, surface| {
                 let mut best = 0.0f32;
 
                 for inverse in &inverses {
@@ -1441,6 +1489,64 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_saved_path_keeps_other_paths_on_a_hidden_set() {
+        let repaint_after_remove = |hidden: bool| {
+            let mut session = Session::new_project("Stored paths", texturecraft_geom::primitives::sphere(1.0, 24, 12), "builtin:sphere", None, 128).unwrap();
+            execute(&mut session, "tool.brush", &json!({"size": 7})).unwrap();
+            let mut effect = LayerId(0);
+            for row in [235, 265] {
+                let result = execute(&mut session, "tool.path", &json!({"points": [[225, row], [275, row]], "viewport": [500, 500], "commit": true})).unwrap();
+                effect = LayerId(result["committed"]["effect"].as_u64().unwrap());
+            }
+            session.path_cache = None;
+            execute(&mut session, "textureSet.visible", &json!({"ts": 0, "visible": !hidden})).unwrap();
+
+            execute(&mut session, "path.remove", &json!({"effect": effect.0, "index": 1})).unwrap();
+
+            pixels(&session, effect)
+        };
+
+        let visible = repaint_after_remove(false);
+        let hidden = repaint_after_remove(true);
+
+        assert!(!visible.is_empty(), "the first path still paints after removing the second");
+        assert!(visible == hidden, "a cold path replay keeps the same paint on a hidden set");
+    }
+
+    #[test]
+    fn a_world_path_repaints_with_its_authored_visibility() {
+        let mut floor = texturecraft_geom::primitives::plane(2.0, 1);
+        let mut shelf = floor.clone();
+        shelf.materials[0] = "Shelf".into();
+        for position in &mut shelf.positions {
+            position.y += 0.65;
+        }
+        floor.append(&shelf);
+
+        let mut session = Session::new_project("Occluded path", floor, "builtin:test", None, 128).unwrap();
+        session.camera.set_angles(0.0, 1.35);
+        let viewport = Vec2::splat(500.0);
+        let points: Vec<_> =
+            [-0.3, 0.3].map(|x| to_pixels(session.camera.project(Vec3::new(x, 0.0, 0.0), 1.0).unwrap().truncate(), viewport).to_array()).into();
+        let middle = (Vec2::from_array(points[0]) + Vec2::from_array(points[1])) * 0.5;
+        assert_eq!(session.pick(middle, viewport).unwrap().material, 1);
+        execute(&mut session, "textureSet.visible", &json!({"ts": 1, "visible": false})).unwrap();
+        assert_eq!(session.pick(middle, viewport).unwrap().material, 0);
+        execute(&mut session, "tool.brush", &json!({"size": 3})).unwrap();
+
+        let report = execute(&mut session, "tool.path", &json!({"points": points, "viewport": [500, 500], "commit": true})).unwrap();
+        let effect = LayerId(report["committed"]["effect"].as_u64().unwrap());
+        let authored = pixels(&session, effect);
+        assert!(!authored.is_empty(), "the path paints the visible floor behind the hidden shelf");
+
+        execute(&mut session, "textureSet.visible", &json!({"ts": 1, "visible": true})).unwrap();
+        session.path_cache = None;
+        session.render_paths(effect).unwrap();
+
+        assert_eq!(pixels(&session, effect), authored, "repainting keeps the authored visibility");
+    }
+
+    #[test]
     fn a_filled_path_above_an_edit_keeps_its_tiles() {
         // The stroke at row 0.2 is edited; the closed, filled path above it lies in other tiles.
         let (mut s, eid) = with_paths(&[0.2]);
@@ -1544,16 +1650,22 @@ mod tests {
         let table = empty.values().map(texturecraft_texel::TileImage::table_bytes).sum::<usize>();
         let tile_bytes = texturecraft_texel::TILE_AREA * 4 * 2;
         let mut snaps = vec![Some(empty.clone()), Some(painted(&empty, &[(0, 0)]))];
-        let mut pacer = super::EvictPacer::start(&mut snaps, 0);
+        const BUDGET_TILES: usize = 64;
+        let budget = BUDGET_TILES * tile_bytes;
+        let mut pacer = super::EvictPacer::within(&mut snaps, 0, budget);
+
         assert_eq!(pacer.held, 0, "the first and last snapshots are free");
-        // A few small paths add up to an estimate without a scan (a scan would reset it to the exact 0).
+
+        // A few small paths add up to an estimate without a scan (a scan would reset it to the exact 0)
         for n in 1..=3 {
             pacer.appended(&mut snaps, 0, &empty, 1);
             assert_eq!(pacer.held, n * (tile_bytes + table), "after {n} paths");
         }
-        // Past the budget the estimate gives way to an exact scan.
-        pacer.appended(&mut snaps, 0, &empty, super::CACHE_BYTES / tile_bytes + 1);
-        assert!(pacer.held < super::CACHE_BYTES, "scanned: {}", pacer.held);
+
+        // Past the budget the estimate gives way to an exact scan
+        pacer.appended(&mut snaps, 0, &empty, budget / tile_bytes + 1);
+
+        assert!(pacer.held < budget, "scanned: {}", pacer.held);
     }
 
     #[test]
@@ -1683,8 +1795,14 @@ mod tests {
         let retained = Arc::downgrade(&tile);
         image.set_tile(0, 0, Some(tile));
         let snap: Snap = [(None, image)].into();
-        session.path_cache =
-            Some(PathCache { eid: LayerId(0), key: (0, None, Vec::new(), Vec::new()), shapes: Vec::new(), snaps: vec![Some(snap)], tiles: Vec::new() });
+        session.path_cache = Some(PathCache {
+            eid: LayerId(0),
+            key: (0, None, Vec::new(), Vec::new()),
+            shapes: Vec::new(),
+            snaps: vec![Some(snap)],
+            tiles: Vec::new(),
+            ledger: LedgerShare::default(),
+        });
 
         let result: Result<()> = session.edit("Rejected edit", |_| Err(EngineError::Other("rejected".into())));
 
@@ -1703,17 +1821,22 @@ mod tests {
         path.closed = true;
         path.selected = Some(usize::MAX);
         path.remove_selected();
+
         assert_eq!(path.points, vec![Vec3::ZERO, Vec3::X]);
         assert!(!path.closed);
         path.remove_selected();
         path.remove_selected();
         path.remove_selected();
+
         assert!(path.points.is_empty());
         assert_eq!(path.selected, None);
 
-        path.points = vec![Vec3::ZERO; MAX_PATH_POINTS];
-        assert_eq!(path.insert(MAX_PATH_POINTS, Vec3::X), None);
-        assert_eq!(path.points.len(), MAX_PATH_POINTS);
+        // A long path takes more points, 4096 was the old cap
+        const LONG_PATH_POINTS: usize = 5000;
+        path.points = vec![Vec3::ZERO; LONG_PATH_POINTS];
+
+        assert_eq!(path.insert(LONG_PATH_POINTS, Vec3::X), Some(LONG_PATH_POINTS));
+        assert_eq!(path.points.len(), LONG_PATH_POINTS + 1);
     }
 
     #[test]
@@ -1764,21 +1887,25 @@ mod tests {
     fn point_checkpoints_skip_noops_and_bound_retained_points() {
         let mut session = Session::new_project("t", texturecraft_geom::primitives::plane(1.0, 1), "builtin:test", None, 128).unwrap();
         session.tool.tool = Tool::Path;
-        session.tool.path.points = vec![Vec3::ZERO; MAX_PATH_POINTS];
+        const POINTS: usize = 4096;
+        let kept = crate::history_limit::DEFAULT_HISTORY_STEPS as usize;
+        session.tool.path.points = vec![Vec3::ZERO; POINTS];
         session.path_checkpoint();
+
         assert!(!session.path_step_pending(true));
         assert!(!session.step_path(true).unwrap());
 
-        for index in 0..crate::session::MAX_HISTORY + 10 {
+        for index in 0..kept + 10 {
             session.path_checkpoint();
             session.tool.path.points[0].x = index as f32 + 1.0;
         }
 
-        assert_eq!(session.path_steps.0.len(), crate::session::MAX_HISTORY);
-        assert_eq!(session.path_steps.0.iter().map(|state| state.points.len()).sum::<usize>(), crate::session::MAX_HISTORY * MAX_PATH_POINTS);
+        assert_eq!(session.path_steps.0.len(), kept);
+        assert_eq!(session.path_steps.0.iter().map(|state| state.points.len()).sum::<usize>(), kept * POINTS);
         session.path_checkpoint();
+
         assert!(session.step_path(true).unwrap(), "a no-change checkpoint does not consume an undo");
-        assert_eq!(session.tool.path.points[0].x, (crate::session::MAX_HISTORY + 9) as f32);
+        assert_eq!(session.tool.path.points[0].x, (kept + 9) as f32);
     }
 
     #[test]
@@ -1804,6 +1931,30 @@ mod tests {
         let off_mesh = session.path_surface(&[Vec3::new(10.0, 0.0, 0.0), Vec3::new(11.0, 0.0, 0.0)], false, session.camera, Vec2::splat(400.0));
         assert!(!off_mesh.is_empty());
         assert!(off_mesh.iter().flatten().all(Option::is_none));
+    }
+
+    #[test]
+    fn an_all_visible_path_samples_each_segment_on_the_screen_curve() {
+        use texturecraft_paint::{pick, spline_segments_with_corners};
+
+        let mut session = Session::new_project("t", texturecraft_geom::primitives::sphere(1.0, 24, 12), "builtin:test", None, 128).unwrap();
+        session.camera.set_angles(0.0, 0.0);
+        let viewport = Vec2::splat(400.0);
+        let screen = [Vec2::new(200.0, 200.0), Vec2::new(150.0, 200.0), Vec2::new(200.0, 150.0)];
+        let context = PickCtx { mesh: &session.mesh, bvh: &session.bvh, camera: &session.camera, viewport };
+        let points = screen.map(|point| pick(&context, point).unwrap().pos);
+        let expected = spline_segments_with_corners(&screen, &[], false, SURFACE_STEP_PX);
+        let actual = session.path_surface(&points, false, session.camera, viewport);
+
+        assert_eq!(actual.len(), expected.len());
+        for (index, (segment, samples)) in actual.iter().zip(&expected).enumerate() {
+            let expected = std::iter::once(&screen[index]).chain(samples);
+            assert_eq!(segment.len(), samples.len() + 1);
+            for (actual, screen) in segment.iter().zip(expected) {
+                let expected = pick(&context, *screen).unwrap().pos;
+                assert!(actual.is_some_and(|point| point.distance(expected) < 1e-5), "segment {index} follows the screen curve");
+            }
+        }
     }
 
     #[test]

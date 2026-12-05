@@ -18,16 +18,22 @@ impl BakeMeshes {
         self.merged.as_ref()
     }
 
-    pub(crate) fn rebuild(&mut self) {
-        self.merged = (!self.high.is_empty()).then(|| {
-            let (mut mesh, mut base_color, mut file_ids) = (Mesh::default(), Vec::new(), Vec::new());
-            for (file_index, source) in self.high.iter().enumerate() {
-                file_ids.extend(std::iter::repeat_n(file_index as u32, source.mesh.submeshes.len()));
-                mesh.append(&source.mesh);
-                base_color.extend(source.base_color.iter().cloned().chain(std::iter::repeat(None)).take(source.mesh.materials.len()));
-            }
-            let bvh = Bvh::new(&mesh);
-            MergedHigh { file_ids: Arc::new(file_ids), mesh: Arc::new(mesh), bvh: Arc::new(bvh), base_color: Arc::new(base_color) }
-        });
+    /// Merge the high polys again; an error (and no merged mesh) when together they hold more
+    /// vertices or indices than one mesh can address
+    pub(crate) fn rebuild(&mut self) -> Result<(), String> {
+        self.merged = None;
+        if self.high.is_empty() {
+            return Ok(());
+        }
+
+        let (mut mesh, mut base_color, mut file_ids) = (Mesh::default(), Vec::new(), Vec::new());
+        for (file_index, source) in self.high.iter().enumerate() {
+            file_ids.extend(std::iter::repeat_n(file_index as u32, source.mesh.submeshes.len()));
+            mesh.try_append(&source.mesh).map_err(|e| format!("the high poly meshes together do not fit: {e}"))?;
+            base_color.extend(source.base_color.iter().cloned().chain(std::iter::repeat(None)).take(source.mesh.materials.len()));
+        }
+        let bvh = Bvh::new(&mesh);
+        self.merged = Some(MergedHigh { file_ids: Arc::new(file_ids), mesh: Arc::new(mesh), bvh: Arc::new(bvh), base_color: Arc::new(base_color) });
+        Ok(())
     }
 }

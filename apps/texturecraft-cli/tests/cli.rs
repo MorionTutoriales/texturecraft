@@ -17,7 +17,9 @@ fn cli_binary_path(runner_path: Option<OsString>) -> OsString {
 }
 
 fn cli(args: &[&str]) -> Output {
-    Command::new(cli_binary()).args(args).output().unwrap()
+    // A settings folder without saved settings keeps the machine's desktop settings out of the tests
+    let no_settings = std::env::temp_dir().join(format!("tc-cli-no-settings-{}", std::process::id()));
+    Command::new(cli_binary()).args(args).env("TEXTURECRAFT_DATA_DIR", no_settings).output().unwrap()
 }
 
 fn ok(args: &[&str]) -> String {
@@ -46,7 +48,7 @@ fn version_and_usage_errors() {
     let v = ok(&["--version"]);
     assert!(v.starts_with("texturecraft-cli "), "{v}");
     assert_eq!(v.lines().count(), 1);
-    assert!(ok(&["--help"]).contains("Usage: texturecraft-cli <COMMAND>"));
+    assert!(ok(&["--help"]).contains("Usage: texturecraft-cli [OPTIONS] <COMMAND>"));
     assert_eq!(cli(&[]).status.code(), Some(2));
     assert_eq!(cli(&["frobnicate"]).status.code(), Some(2));
     assert_eq!(cli(&["info", "--bogus"]).status.code(), Some(2));

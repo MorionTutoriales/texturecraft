@@ -46,6 +46,32 @@ fn serve_ends_quietly_and_mcp_reports_it_when_stdin_is_closed() {
     assert!(String::from_utf8_lossy(&output.stderr).starts_with("error: MCP start: "), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
+/// With the suite's AI-MCP flag plain `mcp` needs no roots: the open window's agent folders stand in
+/// for them (the session starts, and ends at once here, stdin being closed). Without the flag the
+/// roots are still required.
+#[test]
+fn plain_mcp_with_the_flag_needs_no_roots() {
+    let dir = std::env::temp_dir().join(format!("tc-mcp-live-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let plain = |flags: &str| {
+        binary()
+            .env_remove("TEXTURECRAFT_NO_PREFS")
+            .env("TEXTURECRAFT_DATA_DIR", &dir)
+            .env("CRAFT_FLAGS", flags)
+            .arg("mcp")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let live = plain("AI-MCP");
+    assert_eq!(live.status.code(), Some(1), "{}", String::from_utf8_lossy(&live.stderr));
+    assert!(String::from_utf8_lossy(&live.stderr).starts_with("error: MCP start: "), "{}", String::from_utf8_lossy(&live.stderr));
+    let headless = plain("-AI-MCP");
+    assert_eq!(headless.status.code(), Some(2), "{}", String::from_utf8_lossy(&headless.stderr));
+    assert!(String::from_utf8_lossy(&headless.stderr).contains("--read-root"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn bridge(token_flag: Option<&str>, env: Option<&str>) -> Output {
     let port = free_port();
     let mut command = binary();

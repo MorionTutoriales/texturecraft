@@ -2,7 +2,7 @@
 
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
-use texturecraft_engine::paint::{Alignment, BrushAlpha, BrushSettings, Symmetry};
+use texturecraft_engine::paint::{Alignment, BrushAlpha, BrushSettings, StampBlending, Symmetry};
 use texturecraft_ui_egui::TextureCraftApp;
 
 /// The default window; Properties shows only the top of the brush there, so lower bands are scrolled to
@@ -137,6 +137,29 @@ fn click_header(harness: &mut Harness<'_, TextureCraftApp>, title: &str) {
 
     band(harness, title).click();
     harness.run_steps(SETTLE_FRAMES);
+}
+
+#[test]
+fn stamp_overlap_changes_the_brush_coverage_rule() {
+    let mut harness = app_with_brush(BrushSettings::default());
+    click_header(&mut harness, "Stamp Overlap");
+    let modes = [
+        ("Build coverage", "Keep strongest", StampBlending::Lighten),
+        ("Keep strongest", "Sum coverage", StampBlending::Add),
+        ("Sum coverage", "Build coverage", StampBlending::Normal),
+    ];
+
+    for (current, next, expected) in modes {
+        harness.get_by_role_and_label(egui::Role::ComboBox, current).scroll_to_me();
+        harness.run_steps(SETTLE_FRAMES);
+        harness.get_by_role_and_label(egui::Role::ComboBox, current).click();
+        harness.run_steps(SETTLE_FRAMES);
+        harness.get_by_role_and_label(egui::Role::ListBoxOption, next).click();
+        harness.run_steps(SETTLE_FRAMES);
+
+        assert_eq!(harness.state().session.tool.brush.stamp_blending, expected);
+        assert!(harness.query_by_role_and_label(egui::Role::ComboBox, next).is_some());
+    }
 }
 
 #[test]

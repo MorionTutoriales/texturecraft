@@ -12,7 +12,7 @@ use texturecraft_ui_egui::TextureCraftApp;
 use texturecraft_ui_egui::screen_pick::{PickOutcome, ScreenPick};
 
 use crate::fill_support::{click_node, fill_app, fill_of};
-use crate::filter_support::{along, click_at, drag, undo_depth};
+use crate::filter_support::{along, click_at, drag, undo, undo_depth};
 use crate::{SETTLE_FRAMES, TEXTURE_RESOLUTION};
 
 /// Tall enough that Properties shows the whole fill and an open source list without scrolling
@@ -918,4 +918,55 @@ fn a_swatch_menu_left_open_while_the_list_changes_never_removes_another_swatch()
     let swatches = &harness.state().session.doc.project.swatches;
     assert!(swatches.contains(&blue), "blue stays: {swatches:?}");
     assert!(*swatches == vec![blue] || *swatches == vec![green, blue], "only the green swatch the menu was opened on may go: {swatches:?}");
+}
+
+/// A channel card's **Copy settings to** menu copies its source onto another channel in one undo
+/// step, dropping a colour ramp on a scalar destination, and undo restores the channel's source and
+/// the fill's material identity.
+#[test]
+fn the_copy_settings_menu_copies_a_channel_and_undo_restores_the_channel_and_material() {
+    let (mut harness, layer) = app_with_fill(json!({}));
+
+    // A gradient map on Base color: stops a scalar channel must not take
+    harness.state_mut().run("layer.fill.set", json!({"layer": layer.0, "channel": "baseColor", "procedural": "Clouds", "gradientMap": true})).unwrap();
+    harness.run_steps(SETTLE_FRAMES);
+    let before = fill_of(&harness, layer);
+    assert!(!before.sources[&Channel::BaseColor].ramp().is_empty(), "the colour channel has gradient stops");
+    let previous = before.source(Channel::Roughness);
+    let steps = undo_depth(&harness);
+
+    let card = harness.get_by_role_and_label(Role::ComboBox, "Base color").rect();
+    right_click(&mut harness, card.center());
+    click(&mut harness, Role::Button, "Copy settings to");
+    click(&mut harness, Role::Button, "Roughness");
+
+    let copied = fill_of(&harness, layer);
+    assert_eq!(undo_depth(&harness), steps + 1, "the menu's copy is one undo step");
+    assert!(matches!(copied.sources[&Channel::Roughness], Source::Procedural { .. }), "the pattern copies over");
+    assert!(copied.sources[&Channel::Roughness].ramp().is_empty(), "a scalar channel takes no gradient stops");
+
+    undo(&mut harness);
+
+    assert_eq!(fill_of(&harness, layer).source(Channel::Roughness), previous, "undo restores the channel's previous source");
+
+    // A whole material names the fill's identity; a channel set on its own clears it, and undo brings it back
+    harness.state_mut().run("layer.fill.material", json!({"layer": layer.0, "material": "copper_hammered"})).unwrap();
+    harness.run_steps(SETTLE_FRAMES);
+    assert_eq!(fill_of(&harness, layer).material.as_deref(), Some("copper_hammered"));
+
+    // A whole material opens the Material side; the channel cards live on the Channels side
+    click(&mut harness, Role::RadioButton, "Channels");
+    let previous = fill_of(&harness, layer).source(Channel::Metallic);
+    let card = harness.get_by_role_and_label(Role::ComboBox, "Base color").rect();
+    right_click(&mut harness, card.center());
+    click(&mut harness, Role::Button, "Copy settings to");
+    click(&mut harness, Role::Button, "Metallic");
+
+    assert_eq!(fill_of(&harness, layer).material, None, "a channel set on its own is no longer the whole material");
+
+    undo(&mut harness);
+
+    let undone = fill_of(&harness, layer);
+    assert_eq!(undone.material.as_deref(), Some("copper_hammered"), "undo restores the material's identity");
+    assert_eq!(undone.source(Channel::Metallic), previous, "and the channel's previous source");
 }

@@ -21,9 +21,9 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!(
             "layer.pasteInstance",
-            "Paste as instance",
+            "Paste layer as instance",
             ["Layers"],
-            None,
+            Some("Ctrl+Shift+V"),
             "{} — an instance of the copied layer above the selection",
             can_paste_instance,
             paste_instance
@@ -78,7 +78,7 @@ fn can_paste_instance(s: &Session) -> std::result::Result<(), String> {
 fn paste_instance(s: &mut Session, _: &Value) -> Result<Value> {
     let id = s.clipboard.as_ref().map(|(_, id)| *id).ok_or_else(|| EngineError::Other("the layer clipboard is empty".into()))?;
     let ts = s.ts();
-    let new = s.edit("Paste as instance", |s| make_instance(s, id, ts))?;
+    let new = s.edit("Paste layer as instance", |s| make_instance(s, id, ts))?;
     Ok(json!({ "layer": new.0 }))
 }
 

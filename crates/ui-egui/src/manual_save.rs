@@ -237,6 +237,25 @@ mod tests {
     }
 
     #[test]
+    fn autosave_failure_is_announced_until_a_successful_save() {
+        let _language = crate::i18n::TEST_LANGUAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut h = harness();
+        let path = std::path::PathBuf::from("backup.tcraft");
+        let context = egui::Context::default();
+
+        h.state().autosave_notice.reporter(&context).report(path.clone(), Err("disk full".into()));
+        h.run_steps(2);
+
+        let message = h.state().toasts.iter().find(|toast| toast.error).expect("the failed autosave shows an error").text.clone();
+        assert!(h.get_all_by_label(&message).any(|node| node.accesskit_node().live() == egui::accesskit::Live::Polite));
+
+        h.state().autosave_notice.reporter(&context).report(path, Ok(()));
+        h.run_steps(2);
+
+        assert!(h.state().toasts.iter().all(|toast| toast.text != message));
+    }
+
+    #[test]
     fn closing_during_a_save_a_copy_keeps_the_prompt() {
         let _language = crate::i18n::TEST_LANGUAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let file = temp_file("close-then-copied");

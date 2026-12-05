@@ -350,6 +350,7 @@ fn stroke(target: LayerId) -> StrokePreview {
         mask_gray: MaskGray::Value(1.0),
         stencil: None,
         carried: BTreeMap::new(),
+        carried_alpha: BTreeMap::new(),
         carried_mask: None,
     }
 }
@@ -648,7 +649,7 @@ fn filter_fields_kept_across_the_chunks_of_a_pass_composite_exactly() {
     for tiles_held in [2, 5, 9] {
         for (chunk, ahead) in [(1, 5), (3, 4), (2, 16)] {
             let mut cache = BelowCache::default();
-            cache.budget = tiles_held * tile_bytes;
+            cache.budget = Some(tiles_held * tile_bytes);
             cache.set_hot(Some(top));
             for pass in 0..3 {
                 assert!(
@@ -741,7 +742,7 @@ fn tiles_the_cache_drops_during_a_kept_run_are_filtered_again() {
 
     assert_eq!(cache.len(), bottom.len());
 
-    cache.budget = cache.bytes();
+    cache.budget = Some(cache.bytes());
 
     // Cache eviction during the run must rebuild missing lower-layer fields
     let mut out = Composite::new(&channels, SIZE);

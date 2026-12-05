@@ -4,11 +4,10 @@
 
 use std::io::{Read, Write};
 
-use texturecraft_geom::MAX_TRIANGLES;
 use texturecraft_geom::glam::Vec2;
 
 use super::KIND;
-use crate::{Result, malformed};
+use crate::{FormatError, Result, malformed};
 
 /// Zip entry name of the saved layout.
 pub const UV_LAYOUT_ENTRY: &str = "uv_layout.bin";
@@ -19,9 +18,10 @@ const HEADER_BYTES: usize = 12;
 const COORDINATE_BYTES: usize = 4;
 const CORNER_BYTES: usize = 2 * COORDINATE_BYTES;
 const BATCH_CORNERS: usize = 1024;
-const MAX_LAYOUT_CORNERS: usize = MAX_TRIANGLES * 3;
+/// The header records the corner count as a u32
+const MAX_LAYOUT_CORNERS: usize = u32::MAX as usize;
 
-/// Largest entry a valid mesh can need: every corner of the most triangles accepted.
+/// Largest entry the header can describe.
 pub const MAX_UV_LAYOUT_BYTES: u64 = uv_layout_bytes(MAX_LAYOUT_CORNERS);
 
 /// Encoded size of a layout of `corners` UVs.
@@ -74,7 +74,8 @@ pub fn read_uv_layout(reader: &mut impl Read, entry_bytes: u64) -> Result<Vec<Ve
         return Err(bad("the corner count does not match the entry size"));
     }
 
-    let mut layout = Vec::with_capacity(corners);
+    let mut layout = Vec::new();
+    layout.try_reserve_exact(corners).map_err(|_| FormatError::TooLarge(format!("Not enough memory for a UV layout of {corners} corners")))?;
     let mut buffer = [[[0; COORDINATE_BYTES]; 2]; BATCH_CORNERS];
     while layout.len() < corners {
         let count = (corners - layout.len()).min(BATCH_CORNERS);

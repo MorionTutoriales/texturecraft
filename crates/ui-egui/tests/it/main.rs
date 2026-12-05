@@ -1,6 +1,7 @@
 //! One integration-test executable avoids linking the same dependencies for every feature.
 //! Keep feature tests in their own modules; the standalone ui_snapshots.rs target remains available.
 
+mod agent_requests;
 mod alpha_parameters;
 mod alpha_slot;
 mod anchor_point;

@@ -7,9 +7,6 @@ use texturecraft_geom::{Mesh, NO_TRI, OrbitCamera};
 
 const BAND: usize = 16;
 
-/// Largest buffer side in pixels.
-const MAX_SIZE: u32 = 4096;
-
 /// Clip-space w below which a vertex counts as behind the camera.
 pub const MIN_CLIP_W: f32 = 1e-5;
 
@@ -51,20 +48,50 @@ pub fn screen_point(view_proj: Mat4, position: Vec3, size: Vec2) -> Option<Vec2>
 }
 
 impl EyeDepth {
-    /// Rasterize `mesh` seen by `camera` into a `width × height` buffer (sizes capped at [`MAX_SIZE`]), without [`EyeDepth::triangle`].
+    /// Rasterize `mesh` seen by `camera` into a `width × height` buffer (a side of zero counts as one pixel), without [`EyeDepth::triangle`].
     pub fn render(mesh: &Mesh, camera: &OrbitCamera, width: u32, height: u32) -> EyeDepth {
-        Self::rasterize(mesh, camera, width, height, false)
+        Self::render_filtered(mesh, camera, width, height, |_| true)
+    }
+
+    /// Render the camera's depth using only the mesh triangles accepted by `include`.
+    pub fn render_filtered(mesh: &Mesh, camera: &OrbitCamera, width: u32, height: u32, include: impl Fn(usize) -> bool) -> EyeDepth {
+        Self::rasterize(mesh, camera, width, height, false, include)
     }
 
     /// [`EyeDepth::render`] that also records the nearest triangle per pixel in [`EyeDepth::triangle`].
     pub fn render_with_triangles(mesh: &Mesh, camera: &OrbitCamera, width: u32, height: u32) -> EyeDepth {
-        Self::rasterize(mesh, camera, width, height, true)
+        Self::rasterize(mesh, camera, width, height, true, |_| true)
     }
 
-    /// The eye-distance buffer, plus the nearest triangle per pixel when `record_triangles` is set.
-    fn rasterize(mesh: &Mesh, camera: &OrbitCamera, width: u32, height: u32, record_triangles: bool) -> EyeDepth {
-        // Capping storage dimensions must not change the camera's projection
-        let projection = camera.proj(width.max(1) as f32 / height.max(1) as f32);
+    fn rasterize(mesh: &Mesh, camera: &OrbitCamera, width: u32, height: u32, record_triangles: bool, include: impl Fn(usize) -> bool) -> EyeDepth {
+        Self::try_rasterize(mesh, camera, width, height, record_triangles, include).unwrap_or_else(|_| {
+            let texels = (width.max(1) as usize).saturating_mul(height.max(1) as usize);
+            std::alloc::handle_alloc_error(std::alloc::Layout::array::<f32>(texels).unwrap_or(std::alloc::Layout::new::<Self>()))
+        })
+    }
+
+    /// Build brush visibility or a triangle selection buffer, returning an error if it cannot fit.
+    pub fn try_rasterize(
+        mesh: &Mesh,
+        camera: &OrbitCamera,
+        width: u32,
+        height: u32,
+        record_triangles: bool,
+        include: impl Fn(usize) -> bool,
+    ) -> Result<EyeDepth, String> {
+        let (width, height) = (width.max(1), height.max(1));
+        let out_of_memory = || format!("Not enough memory for a {width} x {height} visibility buffer");
+        let pixel_count = (width as usize).checked_mul(height as usize).ok_or_else(out_of_memory)?;
+        let mut dist = Vec::new();
+        dist.try_reserve_exact(pixel_count).map_err(|_| out_of_memory())?;
+        let mut triangle = Vec::new();
+        if record_triangles {
+            triangle.try_reserve_exact(pixel_count).map_err(|_| out_of_memory())?;
+            triangle.resize(pixel_count, NO_TRI);
+        }
+        dist.resize(pixel_count, f32::MAX);
+
+        let projection = camera.proj(width as f32 / height as f32);
         let view = camera.view();
         let view_proj = projection * view;
         let depth_key = |view_depth: f32| if camera.ortho { view_depth } else { -view_depth.recip() };
@@ -74,21 +101,31 @@ impl EyeDepth {
             depth_key(-point.z / point.w)
         };
         let depth_range = clip_depth(0.0)..=clip_depth(1.0);
-        let (width, height) = (width.clamp(1, MAX_SIZE), height.clamp(1, MAX_SIZE));
         let size = Vec2::new(width as f32, height as f32);
         let eye = camera.eye();
 
         // Brush depth closes seams, but expanding triangle IDs can expose hidden faces at silhouettes
         let edge_tolerance = if record_triangles { 0.0 } else { EDGE_TOLERANCE };
 
-        let screen: Vec<Option<Vec2>> = mesh.positions.iter().map(|position| screen_point(view_proj, *position, size)).collect();
+        let mut screen = Vec::new();
+        screen.try_reserve_exact(mesh.positions.len()).map_err(|_| out_of_memory())?;
+        screen.extend(mesh.positions.iter().map(|position| screen_point(view_proj, *position, size)));
 
         // Inverse view depth is affine in perspective and avoids the precision loss of normalized clip depth
-        let vertex_depth: Vec<f32> = mesh.positions.iter().map(|position| depth_key(-(view * position.extend(1.0)).z)).collect();
+        let mut vertex_depth = Vec::new();
+        vertex_depth.try_reserve_exact(mesh.positions.len()).map_err(|_| out_of_memory())?;
+        vertex_depth.extend(mesh.positions.iter().map(|position| depth_key(-(view * position.extend(1.0)).z)));
 
         // Bin each triangle into the bands of rows it covers
-        let mut bands: Vec<Vec<u32>> = vec![Vec::new(); (height as usize).div_ceil(BAND)];
+        let band_count = (height as usize).div_ceil(BAND);
+        let mut bands = Vec::new();
+        bands.try_reserve_exact(band_count).map_err(|_| out_of_memory())?;
+        bands.resize_with(band_count, Vec::new);
         for triangle in 0..mesh.triangle_count() {
+            if !include(triangle) {
+                continue;
+            }
+
             let Some([first, second, third]) = mesh.tri(triangle) else { continue };
             let (Some(Some(first)), Some(Some(second)), Some(Some(third))) = (screen.get(first), screen.get(second), screen.get(third)) else { continue };
 
@@ -100,15 +137,16 @@ impl EyeDepth {
 
             let (first_band, last_band) = (top as usize / BAND, (bottom as usize).saturating_sub(1) / BAND);
             for band in bands.iter_mut().take(last_band + 1).skip(first_band) {
+                band.try_reserve(1).map_err(|_| out_of_memory())?;
                 band.push(triangle as u32);
             }
         }
 
-        let mut dist = vec![f32::MAX; (width * height) as usize];
-        let mut triangle = if record_triangles { vec![NO_TRI; (width * height) as usize] } else { Vec::new() };
-        let band_len = BAND * width as usize;
-        let mut triangle_bands: Vec<Option<&mut [u32]>> = triangle.chunks_mut(band_len).map(Some).collect();
-        triangle_bands.resize_with(dist.len().div_ceil(band_len), || None);
+        let band_len = BAND.min(height as usize) * width as usize;
+        let mut triangle_bands = Vec::new();
+        triangle_bands.try_reserve_exact(band_count).map_err(|_| out_of_memory())?;
+        triangle_bands.extend(triangle.chunks_mut(band_len).map(Some));
+        triangle_bands.resize_with(band_count, || None);
         dist.par_chunks_mut(band_len).zip(triangle_bands.into_par_iter()).enumerate().for_each(|(band, (band_dist, mut band_triangles))| {
             let first_row = band * BAND;
             let row_count = band_dist.len() / width as usize;
@@ -166,7 +204,7 @@ impl EyeDepth {
             }
         });
 
-        EyeDepth {
+        Ok(EyeDepth {
             width,
             height,
             view_proj,
@@ -175,7 +213,7 @@ impl EyeDepth {
             dist,
             triangle,
             bias: mesh.radius() * BIAS_PER_RADIUS,
-        }
+        })
     }
 
     /// Whether a world point is visible (not hidden behind other geometry, inside the view).
@@ -226,14 +264,9 @@ impl EyeDepth {
         let x = (((nx * 0.5 + 0.5) * self.width as f32) as u32).min(self.width - 1);
         let y = (((0.5 - ny * 0.5) * self.height as f32) as u32).min(self.height - 1);
         let (mut near, mut far, mut has_empty) = (f32::MAX, f32::MIN, false);
-        for dy in -1i32..=1 {
-            for dx in -1i32..=1 {
-                let (sx, sy) = (x as i32 + dx, y as i32 + dy);
-                if sx < 0 || sy < 0 || sx >= self.width as i32 || sy >= self.height as i32 {
-                    continue;
-                }
-
-                if let Some(&surface_distance) = self.dist.get((sy as u32 * self.width + sx as u32) as usize) {
+        for row in y.saturating_sub(1)..=y.saturating_add(1).min(self.height - 1) {
+            for column in x.saturating_sub(1)..=x.saturating_add(1).min(self.width - 1) {
+                if let Some(&surface_distance) = self.dist.get(row as usize * self.width as usize + column as usize) {
                     near = near.min(surface_distance);
                     if surface_distance < f32::MAX {
                         far = far.max(surface_distance);
@@ -267,6 +300,30 @@ mod tests {
         };
 
         assert_eq!(depth.visibility(Vec3::ZERO), (false, true));
+    }
+
+    #[test]
+    fn an_unaddressable_visibility_buffer_returns_an_error() {
+        let mesh = Mesh::default();
+        let camera = OrbitCamera::default();
+
+        for record_triangles in [false, true] {
+            let result = EyeDepth::try_rasterize(&mesh, &camera, u32::MAX, u32::MAX, record_triangles, |_| true);
+
+            assert!(result.unwrap_err().contains("visibility buffer"));
+        }
+    }
+
+    #[test]
+    fn the_buffer_follows_the_requested_size_of_a_very_wide_view() {
+        let mesh = primitives::sphere(1.0, 16, 8);
+        let camera = OrbitCamera::default();
+        let (width, height) = (8200, 2);
+
+        let depth = EyeDepth::render(&mesh, &camera, width, height);
+
+        assert_eq!((depth.width, depth.height), (width, height));
+        assert_eq!(depth.dist.len(), width as usize * height as usize);
     }
 
     #[test]

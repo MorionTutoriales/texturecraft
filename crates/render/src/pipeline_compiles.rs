@@ -1,0 +1,115 @@
+//! Composite pipelines compiling on worker threads: how far the current round is, for the
+//! viewport's notice, and the app's pipeline cache on disk they read from and add to.
+
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::OnceLock;
+use std::sync::{Mutex, PoisonError};
+
+use crate::PipelineCompileProgress;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::pipeline_cache::DiskPipelineCache;
+
+/// Shared by the renderer, its compositor's workers and the UI (`Renderer::pipeline_compiles`).
+#[derive(Default)]
+pub struct PipelineCompiles {
+    /// Pipelines finished and started in the current round. A round lasts while any started one
+    /// has not finished, so its total stays put as more start; the next start after it begins anew.
+    round: Mutex<PipelineCompileProgress>,
+    #[cfg(not(target_arch = "wasm32"))]
+    disk: OnceLock<DiskPipelineCache>,
+}
+
+impl PipelineCompiles {
+    /// A pipeline starts compiling
+    pub fn start(&self) {
+        let mut round = self.round.lock().unwrap_or_else(PoisonError::into_inner);
+        if round.done == round.total {
+            *round = PipelineCompileProgress { round_id: round.round_id.wrapping_add(1), ..Default::default() };
+        }
+
+        round.total += 1;
+    }
+
+    /// A pipeline finished compiling (or failed to); true when that ends the round
+    pub fn finish(&self) -> bool {
+        let mut round = self.round.lock().unwrap_or_else(PoisonError::into_inner);
+        round.done = (round.done + 1).min(round.total);
+        round.done == round.total
+    }
+
+    /// While pipelines compile: how many of the round are done, and how many it has
+    pub fn progress(&self) -> Option<PipelineCompileProgress> {
+        let round = *self.round.lock().unwrap_or_else(PoisonError::into_inner);
+        (round.done < round.total).then_some(round)
+    }
+
+    /// Read and keep the composite pipelines in a file in `folder` for this device, its driver
+    /// and `app_version` (Vulkan; elsewhere nothing changes). False when the device keeps no
+    /// pipeline cache or one is already open.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_cache(&self, device: &wgpu::Device, folder: &std::path::Path, app_version: &str) -> bool {
+        if self.disk.get().is_some() {
+            return false;
+        }
+
+        DiskPipelineCache::open(device, folder, app_version).is_some_and(|cache| self.disk.set(cache).is_ok())
+    }
+
+    /// Write the cache file when pipelines compiled since it was last written (after a round,
+    /// and at exit). A failed write is logged: the next start compiles as without it.
+    pub fn save(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(disk) = self.disk.get()
+            && let Err(error) = disk.save()
+        {
+            log::warn!("the GPU pipeline cache could not be saved: {error}");
+        }
+    }
+
+    /// The cache new pipelines compile with
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn cache(&self) -> Option<&wgpu::PipelineCache> {
+        self.disk.get().map(|disk| &disk.cache)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn cache(&self) -> Option<&wgpu::PipelineCache> {
+        None
+    }
+
+    /// A pipeline compiled with the cache: the next save writes it
+    pub(crate) fn compiled(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(disk) = self.disk.get() {
+            disk.mark_changed();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PipelineCompiles;
+
+    /// The count runs over one round: pipelines starting while others compile join it, and the
+    /// first start after it ends begins a new one
+    #[test]
+    fn the_progress_counts_one_round_and_restarts_after_it() {
+        let compiles = PipelineCompiles::default();
+        assert_eq!(compiles.progress(), None);
+        compiles.start();
+        compiles.start();
+        assert!(!compiles.finish());
+        compiles.start();
+        let first = compiles.progress().unwrap();
+        assert_eq!((first.done, first.total), (1, 3), "a start during the round joins it");
+
+        assert!(!compiles.finish());
+        assert!(compiles.finish(), "the last one ends the round");
+        assert_eq!(compiles.progress(), None);
+
+        compiles.start();
+        let next = compiles.progress().unwrap();
+        assert_eq!((next.done, next.total), (0, 1), "the next start begins a new round");
+        assert_ne!(next.round_id, first.round_id);
+    }
+}

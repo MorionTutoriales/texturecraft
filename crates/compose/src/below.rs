@@ -6,7 +6,7 @@
 //! everything the cached part reads; any change to it empties the cache, so results are always
 //! identical to a full evaluation.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Weak};
 
@@ -15,14 +15,11 @@ use texturecraft_core::{BakedMap, Channel, EffectKind, Filter, Layer, LayerId, L
 use texturecraft_geom::Mesh;
 use texturecraft_texel::TileImage;
 
+use crate::cache_budget::LedgerShare;
 use crate::eval::{Inputs, PaintTarget, lights_material};
 use crate::held_fields::HeldFields;
 use crate::image_identity::ImageIdentity;
 use crate::store::{BakedMaps, ImageStore, PixelStore};
-
-/// Default byte budget of a [`BelowCache`], per nesting level it holds (see
-/// [`BelowCache::limit`]).
-pub const BELOW_BUDGET: usize = 256 << 20;
 
 /// See the module docs. One per texture set.
 #[derive(Debug)]
@@ -38,9 +35,11 @@ pub struct BelowCache {
     order: VecDeque<((u32, u32), u64)>,
     clock: u64,
     bytes: usize,
-    /// Byte budget per nesting level; the least recently used tiles are dropped beyond
-    /// [`BelowCache::limit`].
-    pub budget: usize,
+    /// A fixed byte limit; unset, the cache may grow by what the cache ledger can still take
+    /// ([`BelowCache::limit`]), and the least recently used tiles are dropped beyond it.
+    pub budget: Option<usize>,
+    /// The tiles' bytes counted in the cache ledger, which empties the cache when memory gets tight
+    ledger: LedgerShare,
     /// Nesting levels of the path to the hot layer (at least 1).
     levels: usize,
     /// Tiles of the whole pass a caller splits into several composites (0: each composite is a
@@ -51,6 +50,12 @@ pub struct BelowCache {
     /// the composites that follow, instead of filtering each small chunk's surroundings again.
     pub ahead: Vec<(u32, u32)>,
     pub(crate) held: Option<HeldFields>,
+    /// When the cache was last used before the composite in progress ([`CacheLedger::age`]):
+    /// caches nothing has read since then are room it may grow into. An evicted cache keeps the
+    /// age it had, so the caches that pushed it out keep their room; None until its first use.
+    ///
+    /// [`CacheLedger::age`]: crate::cache_budget::CacheLedger::age
+    colder_than: Option<u64>,
 }
 
 impl Default for BelowCache {
@@ -63,8 +68,10 @@ impl Default for BelowCache {
             tiles: HashMap::new(),
             order: VecDeque::new(),
             clock: 0,
+            colder_than: None,
             bytes: 0,
-            budget: BELOW_BUDGET,
+            budget: None,
+            ledger: LedgerShare::default(),
             levels: 1,
             pass: 0,
             ahead: Vec::new(),
@@ -203,6 +210,11 @@ impl StackKey {
     /// changed (same set, roots, layers, baked maps and images; the same images by id, channel
     /// and size). None when anything else differs: the caller recomposites everything.
     pub fn changed_tiles(&self, other: &StackKey) -> Option<BTreeSet<(u32, u32)>> {
+        self.changed_paint(other).map(|targets| targets.into_values().flatten().collect())
+    }
+
+    /// Changed source tiles grouped by the paint target whose filter stack reads them.
+    pub fn changed_paint(&self, other: &StackKey) -> Option<BTreeMap<PaintTarget, BTreeSet<(u32, u32)>>> {
         if self.set != other.set
             || self.roots != other.roots
             || self.layers != other.layers
@@ -218,7 +230,7 @@ impl StackKey {
         }
 
         let size = self.set.size();
-        let mut changed = BTreeSet::new();
+        let mut changed = BTreeMap::new();
         for ((left_id, left_channel, left_image), (right_id, right_channel, right_image)) in self.pixels.iter().zip(&other.pixels) {
             let (left_image, right_image) = (&left_image.0, &right_image.0);
             let same_shape = left_id == right_id
@@ -227,8 +239,7 @@ impl StackKey {
                 && left_image.height() == right_image.height()
                 && left_image.comps() == right_image.comps();
 
-            // Image tiles are composite tiles only when the grids coincide
-            if !same_shape || (left_image.width(), left_image.height()) != size {
+            if !same_shape {
                 return None;
             }
 
@@ -236,6 +247,12 @@ impl StackKey {
                 continue;
             }
 
+            // Unchanged resampled instances do not constrain the grid of another target
+            if (left_image.width(), left_image.height()) != size {
+                return None;
+            }
+
+            let target = if left_channel.is_some() { PaintTarget::Layer(*left_id) } else { PaintTarget::Mask(*left_id) };
             for tile_y in 0..left_image.tiles_y() {
                 for tile_x in 0..left_image.tiles_x() {
                     let equal = match (left_image.tile_handle(tile_x, tile_y), right_image.tile_handle(tile_x, tile_y)) {
@@ -244,7 +261,7 @@ impl StackKey {
                         _ => false,
                     };
                     if !equal {
-                        changed.insert((tile_x, tile_y));
+                        changed.entry(target).or_insert_with(BTreeSet::new).insert((tile_x, tile_y));
                     }
                 }
             }
@@ -346,18 +363,38 @@ impl BelowCache {
     pub fn clear(&mut self) {
         let tiles = std::mem::take(&mut self.tiles);
 
+        // The bands' bytes stay counted in the ledger until they are freed
+        let empty = self.ledger.empty();
+        let share = std::mem::replace(&mut self.ledger, empty);
+
         // Native builds free cached bands off-thread to avoid a frame stall
         #[cfg(not(target_arch = "wasm32"))]
         if !tiles.is_empty() {
-            let _ = std::thread::Builder::new().name("texturecraft-free".into()).spawn(move || drop(tiles));
+            let _ = std::thread::Builder::new().name("texturecraft-free".into()).spawn(move || {
+                drop(tiles);
+                drop(share);
+            });
         }
         #[cfg(target_arch = "wasm32")]
-        drop(tiles);
+        drop((tiles, share));
 
         self.order.clear();
         self.bytes = 0;
         self.key = None;
         self.held = None;
+    }
+
+    /// Empty the cache when the cache ledger evicted it for memory; a cache in use does this itself
+    pub fn release_if_evicted(&mut self) {
+        if self.ledger.evicted() {
+            self.clear();
+        }
+    }
+
+    /// A parked material can reuse its bands later. Look-ahead fields belong to the old pass.
+    pub fn finish_pass(&mut self) {
+        self.held = None;
+        self.ahead.clear();
     }
 
     pub fn bytes(&self) -> usize {
@@ -369,10 +406,21 @@ impl BelowCache {
         self.held.is_some()
     }
 
-    /// The byte limit: the budget for the top level and as much again for a hot layer nested in
-    /// folders (each tile then holds the stack at two or more levels).
+    /// The byte limit: the fixed budget (for the top level and as much again for a hot layer
+    /// nested in folders, whose tiles hold the stack at two or more levels), or what the cache
+    /// holds plus what the cache ledger can still take, the room of caches nothing has read since
+    /// this one was last used before this composite included (they are evicted as it grows).
     pub fn limit(&self) -> usize {
-        self.budget.saturating_mul(self.levels.clamp(1, 2))
+        match self.budget {
+            Some(budget) => budget.saturating_mul(self.levels.clamp(1, 2)),
+            None => self.bytes.saturating_add(self.ledger.ledger().headroom_beside(self.colder_than.unwrap_or_default())),
+        }
+    }
+
+    /// Count the cache in `ledger` instead of the app's (it starts empty)
+    pub fn count_in(&mut self, ledger: Arc<crate::cache_budget::CacheLedger>) {
+        self.clear();
+        self.ledger = LedgerShare::in_ledger(ledger);
     }
 
     pub fn len(&self) -> usize {
@@ -395,9 +443,11 @@ impl BelowCache {
     /// Mark tile `t` used now (it is evicted last).
     pub(crate) fn touch(&mut self, t: (u32, u32)) {
         let Some((stamp, _)) = self.tiles.get_mut(&t) else { return };
+        self.ledger.touch();
         self.clock += 1;
         *stamp = self.clock;
         self.order.push_back((t, self.clock));
+
         // Drop superseded uses once they outnumber the tiles
         if self.order.len() > 2 * self.tiles.len() + 64 {
             let tiles = &self.tiles;
@@ -406,14 +456,19 @@ impl BelowCache {
     }
 
     pub(crate) fn insert(&mut self, t: (u32, u32), mut bands: Vec<Band>) {
+        self.release_if_evicted();
         for b in &mut bands {
             b.shrink_to_fit();
         }
         let size: usize = bands.iter().map(band_bytes).sum();
-        if size > self.limit() {
+
+        // The limit counts the tiles held now: dropping some makes room within it
+        let limit = self.limit();
+        if size > limit {
             return;
         }
-        while self.bytes + size > self.limit() {
+
+        while self.bytes + size > limit {
             let Some((old, stamp)) = self.order.pop_front() else { break };
             if self.tiles.get(&old).is_some_and(|(s, _)| *s == stamp)
                 && let Some((_, d)) = self.tiles.remove(&old)
@@ -427,6 +482,7 @@ impl BelowCache {
         }
         self.order.push_back((t, self.clock));
         self.bytes += size;
+        self.ledger.set_bytes(self.bytes);
     }
 
     /// The path to the hot layer for `inp`: everything off the path is served from the cache.
@@ -434,6 +490,10 @@ impl BelowCache {
     /// to cache, or when the cached part could change (anchors read the stack, or it holds the
     /// live stroke). Empties the cache when what the cached part reads changed.
     pub(crate) fn prepare(&mut self, inp: &Inputs) -> Option<Vec<Level>> {
+        self.release_if_evicted();
+        if self.ledger.entry().is_some() || self.colder_than.is_none() {
+            self.colder_than = Some(self.ledger.ledger().age(self.ledger.entry()));
+        }
         let hot = self.hot?;
         let project = inp.project;
         let set = project.texture_set(inp.ts).ok()?;
@@ -520,27 +580,33 @@ mod tests {
 
     #[test]
     fn insert_keeps_to_the_budget_dropping_the_least_recently_used() {
-        let mut c = BelowCache { budget: 3 * 16, ..BelowCache::default() };
+        let mut c = BelowCache { budget: Some(3 * 16), ..BelowCache::default() };
         let band = |n: usize| vec![vec![0.0; n]];
         for i in 0..5 {
             c.insert((i, 0), band(4));
         }
+
         assert_eq!(c.len(), 3);
         assert_eq!(c.bytes(), 48);
         assert_eq!(c.tile_bytes(), Some(16));
         assert!(c.tile((0, 0)).is_none() && c.tile((4, 0)).is_some());
-        // A used tile outlives newer ones; superseded uses stay bounded.
+
+        // A used tile outlives newer ones; superseded uses stay bounded
         for _ in 0..100 {
             c.touch((2, 0));
         }
+
         assert!(c.order.len() <= 2 * c.len() + 65);
         c.insert((5, 0), band(4));
         c.insert((6, 0), band(4));
+
         assert!(c.tile((2, 0)).is_some() && c.tile((3, 0)).is_none() && c.tile((4, 0)).is_none());
         assert_eq!(c.bytes(), 48);
         c.insert((9, 9), band(100));
+
         assert!(c.tile((9, 9)).is_none(), "bigger than the whole budget");
         c.set_hot(Some(LayerId(3)));
+
         assert!(c.is_empty() && c.bytes() == 0);
     }
 

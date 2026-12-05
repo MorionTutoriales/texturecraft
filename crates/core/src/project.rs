@@ -21,10 +21,8 @@ pub const TANGENT_BENT_NORMAL_VERSION: u32 = 3;
 /// First format that can reopen a project using rebuilt mesh UVs.
 pub const REBUILT_MESH_UVS_VERSION: u32 = 4;
 
-/// Most colour swatches a project keeps
-pub const MAX_SWATCHES: usize = 64;
-
-/// Maximum group nesting (also bounds recursion over hostile project files)
+/// Maximum folder nesting: adding or moving a layer deeper is refused with a message, and the
+/// layer stack shows every level
 pub const MAX_DEPTH: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -755,6 +753,8 @@ impl Project {
         if self.layers.contains_key(&id) {
             return Err(CoreError::Invalid(format!("layer id {} already exists", id.0)));
         }
+
+        self.check_nesting(ts, layer.children(), above, inside)?;
         self.layers.insert(id, layer);
         let placed = match above {
             Some(target) if inside && self.layers.get(&target).is_some_and(Layer::is_group) => self.siblings_mut(ts, Some(target)).map(|kids| kids.push(id)),
@@ -768,7 +768,46 @@ impl Project {
             self.layers.remove(&id);
             return Err(e);
         }
+
         Ok(id)
+    }
+
+    /// Refuse a placement that would nest folders deeper than [`MAX_DEPTH`]: the layer whose
+    /// `children` these are goes above `above` (or inside it) in texture set `ts`
+    fn check_nesting(&self, ts: usize, children: &[LayerId], above: Option<LayerId>, inside: bool) -> Result<()> {
+        let placed_depth = match above {
+            Some(target) if inside && self.layers.get(&target).is_some_and(Layer::is_group) => self.depth_of(target) + 1,
+            Some(target) if self.locate(target).is_some_and(|(target_set, _, _)| target_set == ts) => self.depth_of(target),
+            _ => 0,
+        };
+        if placed_depth + self.levels_below(children, 0) > MAX_DEPTH {
+            return Err(CoreError::Invalid(format!("Folders can be nested at most {MAX_DEPTH} levels deep")));
+        }
+
+        Ok(())
+    }
+
+    /// The folders around layer `id`
+    fn depth_of(&self, id: LayerId) -> usize {
+        let mut depth = 0;
+        let mut at = id;
+        while depth <= MAX_DEPTH
+            && let Some((_, Some(parent), _)) = self.locate(at)
+        {
+            depth += 1;
+            at = parent;
+        }
+        depth
+    }
+
+    /// The levels of layers below a folder's `children` (0 when there are none)
+    fn levels_below(&self, children: &[LayerId], depth: usize) -> usize {
+        if depth > MAX_DEPTH {
+            return depth;
+        }
+
+        let child_levels = children.iter().filter_map(|child| self.layers.get(child)).map(|child| 1 + self.levels_below(child.children(), depth + 1));
+        child_levels.max().unwrap_or(0)
     }
 
     /// Remove a layer (and, for groups, everything inside). Returns the removed ids.
@@ -815,6 +854,7 @@ impl Project {
         if Some(id) == target {
             return Ok(());
         }
+
         let (ts, parent, i) = self.locate(id).ok_or(CoreError::NoLayer(id))?;
         if let Some(t) = target {
             let (target_set, _, _) = self.locate(t).ok_or(CoreError::NoLayer(t))?;
@@ -828,6 +868,10 @@ impl Project {
                 return Err(CoreError::Invalid("cannot move a group into itself".into()));
             }
         }
+
+        // Refuse before the layer leaves its place, so a refused move changes nothing
+        let children = self.layers.get(&id).map(|layer| layer.children().to_vec()).unwrap_or_default();
+        self.check_nesting(ts, &children, target, inside)?;
         let list = self.siblings_mut(ts, parent)?;
         if i < list.len() {
             list.remove(i);
@@ -1219,6 +1263,31 @@ mod tests {
         assert_eq!(p.instance_cycle(), Some(loop_id));
         assert!(p.validate().is_err());
         assert!(p.content_layer(LayerId(999)).is_none());
+    }
+
+    #[test]
+    fn folders_nest_up_to_the_limit_and_a_deeper_layer_is_refused_with_a_message() {
+        let mut p = project();
+        let folder = |p: &mut Project| {
+            Layer::new(p.alloc_id(), "g", LayerKind::Group { children: vec![], collapsed: false, contents: ContentsOffset::NONE, randomized: Vec::new() }, &[])
+        };
+        let top = folder(&mut p);
+        let mut innermost = p.insert_layer(0, top, None, false).unwrap();
+        for _ in 0..MAX_DEPTH {
+            let next = folder(&mut p);
+            innermost = p.insert_layer(0, next, Some(innermost), true).unwrap();
+        }
+        let loose = folder(&mut p);
+        let loose = p.insert_layer(0, loose, None, false).unwrap();
+
+        let deeper = folder(&mut p);
+        let refused = p.insert_layer(0, deeper, Some(innermost), true);
+        let moved = p.move_above(loose, Some(innermost), true);
+
+        assert!(p.validate().is_ok(), "{MAX_DEPTH} levels below the top are allowed");
+        assert!(refused.unwrap_err().to_string().contains("nested at most"));
+        assert!(moved.is_err());
+        assert_eq!(p.locate(loose).map(|(_, parent, _)| parent), Some(None), "a refused move leaves the layer where it was");
     }
 
     #[test]

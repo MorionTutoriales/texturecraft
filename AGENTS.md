@@ -76,7 +76,7 @@ xtask/  layers | wasm | ci | version | ico | icns | parity
 - Layering is checked by `cargo xtask layers`: a crate depends only on lower layers; nothing below `ui-egui` uses egui, eframe, winit or rfd; only `render`, `ui-egui` and the apps use wgpu. A new crate is registered in `xtask/src/layers.rs`.
 - Commands live in `crates/engine/src/*_cmds.rs`, registered in `commands.rs`; menu items come from the catalog in `crates/ui-egui/src/menus.rs`. A programmatic call runs a command with defaults; only `ui.menu.invoke` behaves like a menu click.
 - The engine is a CPU oracle (rayon); undo is snapshots (`Session::edit`).
-- `unsafe`: none; the workspace forbids it (`unsafe_code = "forbid"`). Every production crate root carries the `#![deny(clippy::unwrap_used, ...)]` attribute.
+- `unsafe`: the workspace forbids it (`unsafe_code = "forbid"`). The one exception is `crates/render/src/pipeline_cache.rs`: wgpu's pipeline cache constructor is unsafe, so `texturecraft-render` sets `unsafe_code = "deny"` and only that module's one block allows it, with a `// SAFETY:` comment. Every production crate root carries the `#![deny(clippy::unwrap_used, ...)]` attribute.
 - Attribution file: `ATTRIBUTION.md`. Brand files in `docs/brand/` are under `docs/brand/LICENSE-brand.txt`. Fonts come from storytold/craft-fonts.
 - `plan/` and `log/` are gitignored local notebooks; the dev log is `log/devlog.md`. There is no committed progress-log directory.
 - Layers are sparse copy-on-write 64x64 tiles; compositing, painting and baking run on the CPU per dirty tile, and dirty tiles upload to wgpu textures for the viewport.

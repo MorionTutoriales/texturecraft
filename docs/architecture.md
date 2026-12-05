@@ -65,6 +65,27 @@ dirty tiles are recomposited
 (a stroke dirties the tiles it touches), then padded, converted to display formats and uploaded to
 the GPU.
 
+Flatten layer, Flatten folder, Flatten all instances and Clone from layer work out their pixels on
+the GPU while GPU compositing is on: `engine::flatten_device` is the hook, which the desktop app (its
+viewport device) and the CLI and MCP server (`automation::headless_flattener`, a device of its own)
+set. `render::gpu_flatten` runs the compositor's capture programs, which write four f32 per texel
+instead of the display maps, in bands of rows. The renderer reuses a texture that holds one band.
+A capture returns a layer's content times its mask over nothing (over
+the stack below it, composited as usual, when it reads anchor points or the stack or lights its own
+material), or one channel's composited value over the layers drawn before a folder, or over black or
+white (every slot started again where the folder draws when a layer in it reads anchor points or the
+stack). A folder's mask, with its geometry and height parts, is captured where its group opens, over
+the stack composited below it. The probes draw copies of what they change (the folders holding the
+target and the target's content; a paint layer's copy shares its tiles), so other instances keep
+drawing the layers as they are. They draw the folders holding the target, and a flattened folder,
+whole: their masks still publish their anchor points but hide nothing (`OPEN_GROUP`). The target and
+the folders holding it are flattened as if shown, on the GPU and on the CPU. The CPU flattens only when
+GPU compositing is off, the adapter cannot composite, or on the web (the result is read back with a
+blocking wait). Otherwise a case the GPU cannot flatten (anything the GPU compositor does not compile)
+stops the flatten with its reason. Out of GPU memory, a
+capture frees its texture and the compositor's buffers and tries once more. The smudge and clone
+brushes' composite pickup, layer thumbnails and export stay on the CPU.
+
 The CPU compositor is the reference for everything users see and export. Export
 (`formats::export`) reads the same composite, adds height-to-normal (Sobel) combined with the
 normal channel and baked normals by reoriented normal mapping, and packs channels per preset.

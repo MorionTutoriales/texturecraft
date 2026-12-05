@@ -2,6 +2,7 @@
 # Build, sign and (optionally) notarize the macOS release artifacts:
 #
 #   $DIST/texturecraft-<version>-macos-<arch>.dmg          TextureCraft.app on a drag-to-Applications DMG
+#                                                          (the CLI inside too: Contents/MacOS/texturecraft-cli)
 #   $DIST/texturecraft-cli-<version>-macos-<arch>.zip      the headless CLI
 #
 # Usage: packaging/macos/package.sh [--arch universal|aarch64|x86_64] [--skip-build]
@@ -116,6 +117,9 @@ echo "==> assembling $APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 # Executable and icon carry the display name (CFBundleExecutable / CFBundleIconFile).
 cp "$WORK/bin/texturecraft" "$APP/Contents/MacOS/TextureCraft"
+# The CLI too, beside the app's executable: the ArtCraft Launcher finds `texturecraft-cli` next to it
+# and registers `texturecraft-cli mcp` for agents, which starts the app beside it when it is closed.
+cp "$WORK/bin/texturecraft-cli" "$APP/Contents/MacOS/texturecraft-cli"
 cp "$ROOT/assets/app-icon/texturecraft.icns" "$APP/Contents/Resources/TextureCraft.icns"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHORT_VERSION@/$SHORT_VERSION/g" \
   -e "s/@BUILD_SHA@/${TEXTURECRAFT_BUILD_SHA:-unknown}/g" \
@@ -126,7 +130,9 @@ printf 'APPL????' >"$APP/Contents/PkgInfo"
 copy_docs "$APP/Contents/Resources"
 
 # Sign inside-out: nested code first, then the bundle itself (no --deep on the final signature).
-# Today the only nested code is the main executable; frameworks/helpers would be signed here too.
+# The bundled CLI is nested executable code, signed as the standalone CLI is (its own identifier,
+# hardened runtime), before the app's executable and the bundle are sealed.
+sign --options runtime --identifier ai.storyteller.texturecraft-cli "$APP/Contents/MacOS/texturecraft-cli"
 sign --options runtime --entitlements "$HERE/entitlements.plist" "$APP/Contents/MacOS/TextureCraft"
 sign --options runtime --entitlements "$HERE/entitlements.plist" "$APP"
 codesign --verify --strict --deep --verbose=2 "$APP"

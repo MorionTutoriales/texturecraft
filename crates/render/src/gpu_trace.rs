@@ -160,6 +160,21 @@ pub(crate) fn scoped<T>(device: &wgpu::Device, what: &str, f: impl FnOnce() -> T
     }
 }
 
+/// [`scoped`] that tells running out of GPU memory apart: the error and whether memory ran out
+pub(crate) fn scoped_memory<T>(device: &wgpu::Device, what: &str, f: impl FnOnce() -> T) -> Result<T, (String, bool)> {
+    let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let invalid = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let out = f();
+    let (invalid, oom) = (caught(invalid.pop()), caught(oom.pop()));
+
+    // An allocation that ran out of memory also makes later calls on it invalid: the out-of-memory error is the cause
+    match (oom, invalid) {
+        (Some(e), _) => Err((format!("{what}: {e}"), true)),
+        (None, Some(e)) => Err((format!("{what}: {e}"), false)),
+        (None, None) => Ok(out),
+    }
+}
+
 /// What [`checked`] knows right after the call.
 pub(crate) enum Checked<T> {
     /// wgpu answered at once (native backends, WebGL): the value, or what went wrong.
@@ -930,8 +945,10 @@ mod tests {
         let mut encoder = headless.device.create_command_encoder(&Default::default());
         encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, bytes);
         headless.queue.submit([encoder.finish()]);
-        staging.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        let (sender, receiver) = std::sync::mpsc::channel();
+        staging.slice(..).map_async(wgpu::MapMode::Read, move |result| drop(sender.send(result)));
         headless.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        receiver.recv().unwrap().unwrap();
 
         bytemuck::cast_slice(&staging.slice(..).get_mapped_range().unwrap()).to_vec()
     }

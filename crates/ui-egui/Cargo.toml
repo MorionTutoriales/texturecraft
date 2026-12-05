@@ -42,6 +42,12 @@ craft-dialogs = { workspace = true }
 tempfile = "3"
 # Whether the app runs in a real window, where an eyedropper pick may take clicks outside it (screen_pick).
 raw-window-handle = "0.6"
+# Agents in the open window: the agent link (control server, token, connection file), the launcher's
+# switch and the Agents page of Settings (agents.rs); the agent folders and the file tools' code the
+# window runs agent requests with. The web build has no control server.
+craft-automation = { workspace = true, features = ["ui", "agents"] }
+craft-control = { workspace = true, features = ["agents"] }
+texturecraft-automation = { workspace = true }
 
 [target.'cfg(all(not(unix), not(target_arch = "wasm32")))'.dependencies]
 # Compare filesystem identities on native platforms without Unix device and inode metadata
@@ -83,6 +89,8 @@ web-sys = { version = "0.3", features = ["Window", "Document", "HtmlElement", "H
 # build.rs's `i18n_build.rs`, which tests/i18n_build.rs includes.
 flate2 = { workspace = true }
 craft-zip = { workspace = true }
+# GPU tests share one device and its compiled pipelines on software adapters (llvmpipe, lavapipe)
+texturecraft-render = { workspace = true, features = ["test-support"] }
 zip = { workspace = true }
 
 # winit needs a window system on Linux, so the crate's own tests build with X11.

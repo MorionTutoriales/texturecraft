@@ -8,7 +8,7 @@ use crate::TextureCraftApp;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::file_dialogs::{Bound, FileDialog};
 use crate::i18n::{LANGUAGES, SYSTEM_LANGUAGE, n_, tr, trf};
-use crate::state::{CAMERA_SPEED_RANGE, LibraryLocation, MAX_RECENT_PROJECTS, Prefs};
+use crate::state::{CAMERA_SPEED_RANGE, LibraryLocation, Prefs};
 use crate::theme::{Tokens, caption};
 use crate::unavailable::NOT_AVAILABLE;
 use crate::widgets::icon_button;
@@ -18,6 +18,8 @@ mod settings_draft;
 mod settings_folder;
 mod settings_page;
 
+#[cfg(not(target_arch = "wasm32"))]
+use settings_draft::AGENTS;
 pub use settings_draft::SettingsDraft;
 #[cfg(not(target_arch = "wasm32"))]
 use settings_folder::SettingsFolder;
@@ -31,6 +33,9 @@ pub const DEFAULT_LIBRARY_NOTE: &str = n_("Cannot remove the default library.");
 pub const GPU_RAYTRACING_UNAVAILABLE: &str = n_("GPU raytracing not available for your hardware.");
 /// The footer's text while two shortcuts share a key combination.
 pub const SHORTCUT_ERRORS: &str = n_("One or several errors have been found in Shortcuts settings");
+
+/// MiB per point of dragging the cache budget
+const CACHE_BUDGET_DRAG_SPEED: f64 = 8.0;
 
 /// The width of the left column of a row and of a page's controls.
 const LABEL_WIDTH: f32 = 176.0;
@@ -70,6 +75,13 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
     let frame_width = egui::Frame::window(&ctx.global_style()).total_margin().sum().x;
     let content_width = (viewport.width() - frame_width).clamp(0.0, PAGE_BUTTON.x + PAGE_WIDTH + CONTENT_WIDTH_ALLOWANCE_POINTS);
 
+    // The AI Agents page: on the desktop, with the suite's `AI-MCP` flag (TextureCraft had no agent settings before the
+    // ArtCraft Launcher's switch, so without the flag there is nothing to set)
+    let agents_page = agents_page_shown(app);
+    if draft.page == SettingsPage::Agents && !agents_page {
+        draft.page = SettingsPage::General;
+    }
+
     // The shortcut checker follows the working copy, so the page icon and the footer know of a shared shortcut
     crate::keymap::follow(&mut app.settings_bindings, &draft.keymap, ctx);
     let shortcut_conflict = crate::keymap::has_conflict(&app.settings_bindings);
@@ -96,7 +108,7 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
                         egui::ScrollArea::vertical().id_salt("settings_navigation").min_scrolled_height(0.0).max_height(page_height).show(ui, |ui| {
                             ui.vertical(|ui| {
                                 ui.set_width(PAGE_BUTTON.x);
-                                for page in SettingsPage::ALL {
+                                for page in SettingsPage::ALL.into_iter().chain(agents_page.then_some(SettingsPage::Agents)) {
                                     let warn = page == SettingsPage::Shortcuts && shortcut_conflict;
                                     if page_button(ui, page, draft.page == page, warn).clicked() {
                                         draft.page = page;
@@ -130,6 +142,14 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
                                         }
                                         SettingsPage::Shortcuts => {
                                             crate::keymap::actions_page(ui, &mut draft.keymap, &app.bindings, &mut app.settings_bindings);
+                                        }
+                                        SettingsPage::Agents =>
+                                        {
+                                            #[cfg(not(target_arch = "wasm32"))]
+                                            if let Some(agents) = &app.agents {
+                                                let status = agents.status().clone();
+                                                craft_automation::ui::agents::AgentsPage::new(AGENTS, &mut draft.agents, &status).mcp_flag(true).show(ui);
+                                            }
                                         }
                                         SettingsPage::Libraries => {
                                             libraries(
@@ -167,8 +187,36 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
     }
 }
 
+/// Whether Edit > Settings shows the AI Agents page: on the desktop with the suite's `AI-MCP` flag.
+#[cfg(not(target_arch = "wasm32"))]
+fn agents_page_shown(app: &TextureCraftApp) -> bool {
+    app.agents.as_ref().is_some_and(crate::agents::Agents::mcp_flag)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn agents_page_shown(_: &TextureCraftApp) -> bool {
+    false
+}
+
+/// OK on the AI Agents page: the agent settings saved where `texturecraft-cli mcp` reads them and applied to the
+/// agent link. A save that fails keeps the settings in use and says why.
+#[cfg(not(target_arch = "wasm32"))]
+fn apply_agent_settings(app: &mut TextureCraftApp, draft: &SettingsDraft) {
+    let Some(agents) = app.agents.as_mut() else { return };
+    let Some(next) = draft.agent_settings() else { return };
+    if &next == agents.settings() {
+        return;
+    }
+    if let Err(error) = agents.set(next) {
+        app.toast(trf("The AI agent settings were not saved: {error}", &[("error", &error)]), true);
+    }
+}
+
 /// OK: the working copy becomes the settings in use.
 fn apply(app: &mut TextureCraftApp, draft: SettingsDraft) {
+    #[cfg(not(target_arch = "wasm32"))]
+    apply_agent_settings(app, &draft);
+
     let libraries_changed = draft.prefs.libraries != app.ui.prefs.libraries;
     let previous_autosave_minutes = app.ui.prefs.autosave_minutes;
 
@@ -401,6 +449,25 @@ fn general(
     });
 
     section(ui, n_("LAYER STACK OPTIONS"));
+    row(ui, tr("Layer compositing"), |ui, label| {
+        egui::ComboBox::from_id_salt("layer_compositor")
+            .width(CONTROL_WIDTH)
+            .selected_text(if prefs.gpu_compositing { tr("GPU (Automatic)") } else { tr("CPU") })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut prefs.gpu_compositing, true, tr("GPU (Automatic)"));
+                ui.selectable_value(&mut prefs.gpu_compositing, false, tr("CPU"));
+            })
+            .response
+            .labelled_by(label)
+            .on_hover_text(tr("GPU uses the CPU on unsupported devices or layer stacks. CPU forces software composition."));
+    });
+
+    row(ui, tr("Low-resolution material preview"), |ui, label| {
+        ui.checkbox(&mut prefs.material_start_preview, "").labelled_by(label).on_hover_text(tr(
+            "Show a quick preview while detailed CPU tiles are prepared after opening or resizing. Sets composited on the GPU skip it. Turn off to see the finished tiles as they arrive.",
+        ));
+    });
+
     ui.horizontal(|ui| {
         ui.add_space(12.0);
         ui.add_enabled_ui(false, |ui| {
@@ -482,14 +549,46 @@ fn general(
     });
 
     #[cfg(not(target_arch = "wasm32"))]
-    ui.small(tr("The local cache directory is saved for future use."));
+    ui.small(tr("Cooked material maps and packages for MaterialCraft go to its work folder."));
 
     row(ui, tr("Local cache budget (in MB)"), |ui, label| {
-        let mut budget = 4000_u32;
         ui.spacing_mut().item_spacing.x = 2.0;
-        not_available(ui.add_enabled(false, egui::Button::new("−").frame(false)));
-        not_available(ui.add_enabled(false, egui::Button::new("+").frame(false)));
-        not_available(ui.add_enabled(false, egui::DragValue::new(&mut budget))).labelled_by(label);
+
+        // − halves the cap and goes back to Auto below 1 MB; + doubles it, starting from what the caches hold now
+        let smaller = ui.add(egui::Button::new("−").frame(false)).on_hover_text(tr("Smaller cache budget"));
+        let name = format!("−, {}", tr("Smaller cache budget"));
+        smaller.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+        if smaller.clicked() {
+            prefs.cache_budget_mib = prefs.cache_budget_mib.map(|mib| mib / 2).filter(|&mib| mib > 0);
+        }
+        let larger = ui.add(egui::Button::new("+").frame(false)).on_hover_text(tr("Larger cache budget"));
+        let name = format!("+, {}", tr("Larger cache budget"));
+        larger.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+        if larger.clicked() {
+            let held_mib = texturecraft_engine::compose::cache_budget::ledger().held_bytes().div_ceil(1 << 20);
+            let held_mib = u32::try_from(held_mib).unwrap_or(u32::MAX).max(1);
+
+            // A saved 0 is Auto too
+            prefs.cache_budget_mib = Some(prefs.cache_budget_mib.filter(|&mib| mib > 0).map_or(held_mib, |mib| mib.saturating_mul(2)));
+        }
+
+        // 0 shows and types as Auto: no cap
+        let mut mib = prefs.cache_budget_mib.unwrap_or(0);
+        let auto = tr("Auto");
+        let changed = ui
+            .add(
+                egui::DragValue::new(&mut mib)
+                    .range(0..=u32::MAX)
+                    .speed(CACHE_BUDGET_DRAG_SPEED)
+                    .custom_formatter(move |value, _| if value < 1.0 { auto.to_owned() } else { format!("{value:.0}") })
+                    .custom_parser(move |text| if text.trim().eq_ignore_ascii_case(auto) { Some(0.0) } else { text.trim().parse().ok() }),
+            )
+            .labelled_by(label)
+            .on_hover_text(tr("Memory for maps TextureCraft can rebuild: generator fields, curvature and micro details, layers below the painted one, path tiles and thumbnails. On Auto they are kept while the system has memory to spare and the least recently used go first when it gets tight or they pass Max RAM for file work. A number caps them in MB as well."))
+            .changed();
+        if changed {
+            prefs.cache_budget_mib = (mib > 0).then_some(mib);
+        }
     });
     row(ui, tr("Material preview shader"), |ui, _| {
         let text = format!("{}\n{}", tr("Select a preview shader"), tr("(default)"));
@@ -544,13 +643,15 @@ fn general(
             cores_in_total(ui, available_cores);
         });
         row(ui, tr("Cores kept for the UI"), |ui, label| {
-            ui.add(egui::Slider::new(&mut prefs.reserved_cores, 0..=available_cores).step_by(1.0)).labelled_by(label);
+            ui.add(egui::Slider::new(&mut prefs.reserved_cores, 0..=available_cores).step_by(1.0))
+                .labelled_by(label)
+                .on_hover_text(tr("Cores that saving, export, import, baking and previews leave free so the window stays responsive."));
             cores_in_total(ui, available_cores);
         });
-        row(ui, tr("Max RAM while saving"), |ui, label| {
+        row(ui, tr("Max RAM for file work"), |ui, label| {
             ui.add(egui::Slider::new(&mut prefs.save_ram_percent, 0..=100).step_by(1.0).suffix(" %"))
                 .labelled_by(label)
-                .on_hover_text(tr("0 % uses at least 1 %"));
+                .on_hover_text(tr("Share of free memory that saving and imports may use. 0 % uses at least 1 %"));
             let budget_bytes = texturecraft_engine::formats::save_ram_budget(available_ram_bytes, prefs.save_ram_percent);
             ui.label(format!("≈ {:.2} GiB", budget_bytes as f64 / (1_u64 << 30) as f64));
         });
@@ -560,8 +661,13 @@ fn general(
             .labelled_by(label)
             .on_hover_text(tr("Maximum decompressed project data. Increase this limit to open larger projects."));
     });
+    row(ui, tr("Undo history steps"), |ui, label| {
+        ui.add(egui::DragValue::new(&mut prefs.undo_history_steps).range(0..=u32::MAX))
+            .labelled_by(label)
+            .on_hover_text(tr("Undo steps each project keeps; the oldest are dropped beyond them. 0 keeps every step."));
+    });
     row(ui, tr("Recent projects limit"), |ui, label| {
-        ui.add(egui::DragValue::new(&mut prefs.recent_projects_limit).range(0..=MAX_RECENT_PROJECTS))
+        ui.add(egui::DragValue::new(&mut prefs.recent_projects_limit).range(0..=u16::MAX))
             .labelled_by(label)
             .on_hover_text(tr("Number of recent projects to remember. 0 disables recent-project history."));
     });
@@ -570,7 +676,7 @@ fn general(
     {
         section(ui, n_("AUTOSAVE"));
         row(ui, tr("Autosave every"), |ui, label| {
-            ui.add(egui::DragValue::new(&mut prefs.autosave_minutes).range(0..=120).suffix(format!(" {}", tr("min")))).labelled_by(label);
+            ui.add(egui::DragValue::new(&mut prefs.autosave_minutes).range(0..=u32::MAX).suffix(format!(" {}", tr("min")))).labelled_by(label);
         });
     }
 }

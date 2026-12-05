@@ -28,6 +28,9 @@ const HARDNESS_PERCENT_RANGE: RangeInclusive<f32> = 0.0..=99.9;
 const ROUNDNESS_PERCENT_RANGE: RangeInclusive<f32> = 0.0..=100.0;
 const ALPHA_SIZE_PERCENT_RANGE: RangeInclusive<f32> = 5.0..=100.0;
 
+/// Turn of the alpha inside the stamp, in degrees
+const ALPHA_ROTATION_RANGE: RangeInclusive<f32> = -360.0..=360.0;
+
 /// Rows the text box shows before it scrolls
 const TEXT_ROWS: usize = 2;
 
@@ -63,7 +66,7 @@ fn alpha_slot(app: &mut TextureCraftApp, sheet: &mut PropertySheet<'_>) {
         }
         AlphaChoice::Library(id) => {
             let alpha = alphas::find(id);
-            let texture = alpha.and_then(|alpha| app.thumbs.alpha(&ctx, alpha));
+            let texture = alpha.and_then(|alpha| app.thumbs.configured_alpha(&ctx, alpha, &brush.alpha_library_params));
             (alpha.map_or_else(|| (*id).to_owned(), |alpha| tr(&alpha.label).to_owned()), tr("Library alpha"), texture)
         }
         AlphaChoice::Shape(_) | AlphaChoice::Import => (tr(brush.alpha.label()).to_owned(), tr("Built-in shape"), None),
@@ -158,24 +161,36 @@ fn alpha_tabs(session: &Session, hardness: f32) -> Vec<PickerTab<AlphaChoice>> {
 /// Hardness and the parameters every alpha shares beside the shape they make; the band's reset puts them all back
 fn parameters_band(app: &mut TextureCraftApp, sheet: &mut PropertySheet<'_>) {
     let tokens = Tokens::get(sheet.ui.ctx());
-    let image = app.session.tool.brush.alpha_image.as_ref().and_then(|name| app.session.images.get(name)).cloned();
-    let brush = &mut app.session.tool.brush;
+    let brush = &app.session.tool.brush;
     let defaults = BrushSettings::default();
-    let fields = |settings: &BrushSettings| (settings.hardness, settings.alpha_params);
-    let band = sheet.band(tr("Parameters"), true, Some(fields(brush) != fields(&defaults)), None);
+    let options = brush.library_alpha().filter(|_| brush.alpha_image.is_none()).map(|alpha| alpha.options()).unwrap_or_default();
+    let changed = brush.hardness != defaults.hardness || brush.alpha_params != defaults.alpha_params || !brush.alpha_library_params.is_empty();
+    let band = sheet.band(tr("Parameters"), true, Some(changed), None);
     if band.reset {
-        (brush.hardness, brush.alpha_params) = fields(&defaults);
+        let params = defaults.alpha_params;
+        let mut reset = json!({
+            "hardness": defaults.hardness * 100.0, "alphaRoundness": params.roundness * 100.0,
+            "alphaSizeX": params.size_x * 100.0, "alphaSizeY": params.size_y * 100.0,
+            "alphaRotation": params.rotation, "alphaContrast": params.contrast, "alphaInvert": params.invert,
+        });
+        for option in options {
+            if brush.alpha_library_params.contains_key(&option.control) {
+                reset["alphaLibraryParams"][option.control.key()] = Value::Null;
+            }
+        }
+        app.run("tool.brush", reset);
     }
     if !band.open {
         return;
     }
 
-    let shown = brush.clone();
+    let brush = &app.session.tool.brush;
+    let image = brush.alpha_image.as_ref().and_then(|name| app.session.images.get(name));
     let ctx = sheet.ui.ctx().clone();
     let tint = tokens.text.to_array();
     let picture = |painter: &Painter, rect: Rect| {
         painter.rect_filled(rect, CornerRadius::ZERO, tokens.field);
-        BrushStrokePreview::paint_picture(&ctx, painter, rect, "brush_alpha_picture", (&shown, image.as_ref()), |_| [tint[0], tint[1], tint[2]], alpha_image);
+        BrushStrokePreview::paint_picture(&ctx, painter, rect, "brush_alpha_picture", (brush, image), |_| [tint[0], tint[1], tint[2]], alpha_image);
     };
 
     // Only the procedural Round shape has a roundness
@@ -213,19 +228,45 @@ fn parameters_band(app: &mut TextureCraftApp, sheet: &mut PropertySheet<'_>) {
     }
 
     // Only what moved is written back, so an untouched value keeps its exact fraction
-    for (after, was, fraction) in [
-        (hardness, before[0], &mut brush.hardness),
-        (roundness, before[1], &mut brush.alpha_params.roundness),
-        (size_x, before[2], &mut brush.alpha_params.size_x),
-        (size_y, before[3], &mut brush.alpha_params.size_y),
-    ] {
-        if after != was {
-            *fraction = after / 100.0;
+    let mut edits = serde_json::Map::new();
+    for (key, value, original) in
+        [("hardness", hardness, before[0]), ("alphaRoundness", roundness, before[1]), ("alphaSizeX", size_x, before[2]), ("alphaSizeY", size_y, before[3])]
+    {
+        if value != original {
+            edits.insert(key.into(), json!(value));
         }
     }
-    sheet.slider(tr("Contrast"), &mut brush.alpha_params.contrast, 1.0..=MAX_ALPHA_CONTRAST, 2);
-    sheet.toggle(tr("Invert"), &mut brush.alpha_params.invert);
-    *brush = brush.sanitized();
+
+    let mut params = brush.alpha_params;
+    sheet.slider_with_suffix(tr("Alpha rotation"), &mut params.rotation, ALPHA_ROTATION_RANGE, 0, "°");
+    sheet.slider(tr("Contrast"), &mut params.contrast, 1.0..=MAX_ALPHA_CONTRAST, 2);
+    sheet.toggle(tr("Invert"), &mut params.invert);
+    if params.rotation != brush.alpha_params.rotation {
+        edits.insert("alphaRotation".into(), json!(params.rotation));
+    }
+    if params.contrast != brush.alpha_params.contrast {
+        edits.insert("alphaContrast".into(), json!(params.contrast));
+    }
+    if params.invert != brush.alpha_params.invert {
+        edits.insert("alphaInvert".into(), json!(params.invert));
+    }
+
+    let mut library_edits = serde_json::Map::new();
+    for option in options {
+        let original = option.value(&brush.alpha_library_params);
+        let mut value = original;
+        let decimals = if option.control.whole_number() { 0 } else { 2 };
+        sheet.slider(tr(option.label), &mut value, option.minimum..=option.maximum, decimals);
+        if value != original {
+            library_edits.insert(option.control.key().into(), json!(value));
+        }
+    }
+    if !library_edits.is_empty() {
+        edits.insert("alphaLibraryParams".into(), Value::Object(library_edits));
+    }
+    if !edits.is_empty() {
+        app.run("tool.brush", Value::Object(edits));
+    }
 }
 
 /// Text drawn in a font, as the brush alpha or a decal (`resource.text`)

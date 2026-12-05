@@ -172,16 +172,16 @@ On a machine with several GPUs, `--gpu <part of the name>` or `--power-pref high
 
 ### Use it from Claude Code and other agents
 
-Register the MCP server with Claude Code, giving it the folders it may read and write:
+Turn on **ArtCraft Launcher ▸ Settings ▸ AI agents**: the launcher adds one entry to Claude
+Desktop, Claude Code, Cursor and LM Studio, and agents then work in the open TextureCraft window,
+with files in `Documents/ArtCraft/Agents/TextureCraft` (**Edit ▸ Settings ▸ AI Agents** sets other
+folders and what happens while TextureCraft is closed).
+
+Without the launcher, register a headless MCP server with Claude Code, giving it the folders it may
+read and write:
 
 ```sh
-claude mcp add texturecraft -- /path/to/texturecraft-cli mcp --read-root /work/project --write-root /work/project
-```
-
-To drive the running app instead, start it with `--control 7878` and bridge to it:
-
-```sh
-claude mcp add texturecraft-app -- /path/to/texturecraft-cli mcp --bridge 7878
+claude mcp add texturecraft -- /path/to/texturecraft-cli mcp --headless --read-root /work/project --write-root /work/project
 ```
 
 The details are in [`docs/control-protocol.md`](docs/control-protocol.md).
@@ -239,7 +239,7 @@ are built, signed and published. Every bundled asset is listed with its licence 
 | Build | File | Notes |
 |---|---|---|
 | App, universal (Apple silicon + Intel) | `texturecraft-<ver>-macos-universal.dmg` | Signed and notarized |
-| Command-line tool, universal | `texturecraft-cli-<ver>-macos-universal.zip` | Signed and notarized |
+| Command-line tool, universal | `texturecraft-cli-<ver>-macos-universal.zip` | Signed and notarized; the app also carries it as `TextureCraft.app/Contents/MacOS/texturecraft-cli` |
 
 ### Linux
 
@@ -252,6 +252,8 @@ are built, signed and published. Every bundled asset is listed with its licence 
 | Tarball | `texturecraft-<ver>-linux-x86_64.tar.gz` | `texturecraft-<ver>-linux-aarch64.tar.gz` | Unpack anywhere |
 
 ### FreeBSD
+
+Prebuilt FreeBSD release archives target FreeBSD 15.1 or newer; FreeBSD 14.x is not supported by these builds.
 
 | Build | File |
 |---|---|

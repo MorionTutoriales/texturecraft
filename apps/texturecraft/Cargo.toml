@@ -21,12 +21,14 @@ image = { workspace = true }
 craft-image-codecs = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
-# The message box for errors that end the app (a Windows release build has no console).
+# The message box for errors that end the app (the Windows app has no console).
 rfd = { workspace = true }
 # Pass the selected window backend to the title bar and UI runtime
 craft-host = { workspace = true }
 # Nightly profile isolation, launch protocol, and security fence.
 craft-nightly = { workspace = true }
+# Agents in the open window: the ArtCraft Launcher's switch and the stale connection file at start.
+craft-control = { workspace = true, features = ["agents"] }
 # Reads the saved System title bar setting before the window opens (eframe's settings format).
 ron = "0.12"
 

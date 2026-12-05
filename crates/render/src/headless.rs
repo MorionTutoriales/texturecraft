@@ -2,11 +2,21 @@
 
 use crate::Renderer;
 
+mod test_gpu_turn;
+#[doc(hidden)]
+pub use test_gpu_turn::TestGpuTurn;
+
 pub struct Headless {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub renderer: Renderer,
     pub adapter_name: String,
+    /// A test's turn on the GPU ([`Headless::for_tests`]), dropped after the device
+    _serial: Option<TestGpuTurn>,
+    /// Whether this is the device the tests of the process share ([`Headless::for_tests`]),
+    /// whose compiled pipelines they share too
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) shared_test_device: bool,
 }
 
 /// The adapter for work without a window (renders, path tracing, GPU baking). Like the desktop app,
@@ -63,35 +73,120 @@ fn pick_adapter(infos: &[wgpu::AdapterInfo], name: &str, power: wgpu::PowerPrefe
 /// A device on `adapter` with all its limits. The viewport draws with fragment passes only, so an
 /// adapter without compute shaders (WebGL2-class, or the GL driver WSL2 offers on an integrated GPU)
 /// still renders it; the GPU path tracer checks the device's limits itself.
+#[cfg(test)]
 fn device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue), String> {
     device_with_limits(adapter, adapter.limits())
 }
 
 fn device_with_limits(adapter: &wgpu::Adapter, limits: wgpu::Limits) -> Result<(wgpu::Device, wgpu::Queue), String> {
-    let desc = wgpu::DeviceDescriptor { label: Some("tc_headless"), required_limits: limits, ..Default::default() };
+    // The pipeline cache where the adapter keeps one (Vulkan), as the desktop app asks for it
+    let required_features = adapter.features() & wgpu::Features::PIPELINE_CACHE;
+    let desc = wgpu::DeviceDescriptor { label: Some("tc_headless"), required_features, required_limits: limits, ..Default::default() };
     pollster::block_on(adapter.request_device(&desc)).map_err(|e| format!("no GPU device on {}: {e}", adapter.get_info().name))
 }
 
 impl Headless {
-    /// Create a device on [`adapter`]. Errors when no GPU (or software) adapter exists.
+    /// Create a device on the default adapter with every limit it reports. Errors when no GPU
+    /// (or software) adapter exists.
     pub fn new() -> Result<Headless, String> {
+        // The render crate's tests take turns and share a software adapter's device (`for_tests`)
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        return Self::for_tests();
+        #[allow(unreachable_code)]
+        Self::with_limits(crate::device_limits)
+    }
+
+    /// A windowless compositor on a hardware adapter, matching the viewport's software and GL fallback
+    pub fn for_compositing() -> Result<Headless, String> {
         let adapter = adapter()?;
-        let (device, queue) = device(&adapter)?;
+        let info = adapter.get_info();
+        if info.device_type == wgpu::DeviceType::Cpu || info.backend == wgpu::Backend::Gl {
+            return Err(format!("{} ({:?}) composites layers on the CPU", info.name, info.backend));
+        }
+
+        Self::from_adapter(adapter, crate::device_limits, None)
+    }
+
+    /// [`Headless::new`] for a test: the device lives in a turn of its own, so no two tests of
+    /// the process touch a GPU at once. Wgpu's GL backend gives up on a context another thread
+    /// holds for long (llvmpipe on few cores), and the NVIDIA driver can deadlock when one test
+    /// destroys its device while another records commands on its own. A thread that already
+    /// holds a turn takes another at once.
+    ///
+    /// CPU adapters run GPU tests only when explicitly requested for Lavapipe or DX12/FXC.
+    /// In the render crate's tests and with the `test-support` feature, the tests of a process
+    /// also share one device and its compiled pipelines on a software adapter (llvmpipe, lavapipe:
+    /// compiling dominates their time, and llvmpipe keeps what it compiled until the process ends).
+    /// A hardware adapter gives each test a device of its own, which its end destroys.
+    pub fn for_tests() -> Result<Headless, String> {
+        let turn = TestGpuTurn::take();
+        #[cfg(all(any(test, feature = "test-support"), not(target_arch = "wasm32")))]
+        if let Some((device, queue, adapter_name)) = shared_test_device()? {
+            let mut renderer = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm);
+            renderer.share_test_pipelines();
+            return Ok(Headless {
+                device,
+                queue,
+                renderer,
+                adapter_name,
+                _serial: Some(turn),
+                #[cfg(all(test, not(target_arch = "wasm32")))]
+                shared_test_device: true,
+            });
+        }
+        Self::from_adapter(test_adapter()?, crate::device_limits, Some(turn))
+    }
+
+    /// [`Headless::for_tests`] for an adapter-backed assertion. Set `TC_CI_LAVAPIPE` or
+    /// `TC_CI_DX12_FXC` when a missing adapter should fail the test.
+    pub fn for_required_tests() -> Option<Headless> {
+        match Self::for_tests() {
+            Ok(gpu) => Some(gpu),
+            Err(error) => {
+                let required = required_test_adapter();
+                assert!(required.is_none(), "{} is set but the GPU is unavailable: {error}", required.unwrap_or_default());
+                eprintln!("skipping GPU assertions: {error}");
+                None
+            }
+        }
+    }
+
+    /// [`Headless::new`] with the limits `limits` picks for the adapter (a test of a smaller GPU).
+    pub fn with_limits(limits: impl FnOnce(&wgpu::Adapter) -> wgpu::Limits) -> Result<Headless, String> {
+        Self::from_adapter(adapter()?, limits, None)
+    }
+
+    /// A private test device for exercising a specific limit or a cold pipeline cache.
+    pub fn for_tests_with_limits(limits: impl FnOnce(&wgpu::Adapter) -> wgpu::Limits) -> Result<Headless, String> {
+        let turn = TestGpuTurn::take();
+        Self::from_adapter(test_adapter()?, limits, Some(turn))
+    }
+
+    fn from_adapter(adapter: wgpu::Adapter, limits: impl FnOnce(&wgpu::Adapter) -> wgpu::Limits, turn: Option<TestGpuTurn>) -> Result<Headless, String> {
+        let adapter_name = adapter.get_info().name;
+        let (device, queue) = device_with_limits(&adapter, limits(&adapter))?;
         let renderer = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm);
-        Ok(Headless { device, queue, renderer, adapter_name: adapter.get_info().name })
+        Ok(Headless {
+            device,
+            queue,
+            renderer,
+            adapter_name,
+            _serial: turn,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            shared_test_device: false,
+        })
     }
 
     /// A device whose buffers are capped at `bytes` (or the adapter's own limit when that is lower),
     /// so tests of "too big for this GPU" paths do not depend on how large the machine's limits are.
     #[cfg(test)]
     pub(crate) fn with_buffer_cap(bytes: u64) -> Result<Headless, String> {
-        let adapter = adapter()?;
-        let mut limits = adapter.limits();
-        limits.max_buffer_size = limits.max_buffer_size.min(bytes);
-        limits.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.min(bytes);
-        let (device, queue) = device_with_limits(&adapter, limits)?;
-        let renderer = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm);
-        Ok(Headless { device, queue, renderer, adapter_name: adapter.get_info().name })
+        Self::for_tests_with_limits(|adapter| {
+            let mut limits = adapter.limits();
+            limits.max_buffer_size = limits.max_buffer_size.min(bytes);
+            limits.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.min(bytes);
+            limits
+        })
     }
 
     /// Render a frame and read it back as RGBA8 (sRGB-encoded).
@@ -103,9 +198,73 @@ impl Headless {
     }
 }
 
-#[cfg(test)]
+fn required_test_adapter() -> Option<&'static str> {
+    ["TC_CI_LAVAPIPE", "TC_CI_DX12_FXC"].into_iter().find(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
+/// Keep driver compilation and readback off CPU-only hosts during ordinary GPU tests.
+fn test_adapter() -> Result<wgpu::Adapter, String> {
+    let adapter = adapter()?;
+    let info = adapter.get_info();
+    if info.device_type == wgpu::DeviceType::Cpu && required_test_adapter().is_none() {
+        return Err(format!("{} is a software renderer", info.name));
+    }
+
+    Ok(adapter)
+}
+
+/// The device of [`shared_test_device`]
+#[cfg(all(any(test, feature = "test-support"), not(target_arch = "wasm32")))]
+static SHARED_TEST_DEVICE: std::sync::OnceLock<Result<Option<SharedTestDevice>, String>> = std::sync::OnceLock::new();
+
+/// A device, its queue and its adapter's name
+#[cfg(all(any(test, feature = "test-support"), not(target_arch = "wasm32")))]
+type SharedTestDevice = (wgpu::Device, wgpu::Queue, String);
+
+/// The device a process's tests share on a software adapter ([`Headless::for_tests`]); None on
+/// a hardware adapter
+#[cfg(all(any(test, feature = "test-support"), not(target_arch = "wasm32")))]
+fn shared_test_device() -> Result<Option<SharedTestDevice>, String> {
+    SHARED_TEST_DEVICE
+        .get_or_init(|| {
+            let adapter = test_adapter()?;
+            let info = adapter.get_info();
+            if !shares_test_device(&info) {
+                return Ok(None);
+            }
+
+            let (device, queue) = device_with_limits(&adapter, crate::device_limits(&adapter))?;
+            Ok(Some((device, queue, info.name)))
+        })
+        .clone()
+}
+
+/// Whether tests share one device on this adapter: a software one (GL here is llvmpipe or a
+/// desktop driver behind EGL, which keeps its compiled programs as long, so GL always shares)
+#[cfg(all(any(test, feature = "test-support"), not(target_arch = "wasm32")))]
+pub(crate) fn shares_test_device(info: &wgpu::AdapterInfo) -> bool {
+    info.backend == wgpu::Backend::Gl || info.device_type == wgpu::DeviceType::Cpu
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use super::*;
+    use super::{Headless, Renderer, device, pick_adapter};
+
+    /// A run explicitly requesting Lavapipe must exercise the Vulkan software adapter.
+    #[test]
+    fn ci_uses_lavapipe() {
+        if std::env::var_os("TC_CI_LAVAPIPE").is_none() {
+            return;
+        }
+
+        let gpu = Headless::new().expect("the CI Vulkan adapter must be available");
+        let adapter = gpu.device.adapter_info();
+        assert_eq!(adapter.backend, wgpu::Backend::Vulkan, "{adapter:?}");
+        assert_eq!(adapter.device_type, wgpu::DeviceType::Cpu, "{adapter:?}");
+        assert!(adapter.name.starts_with("llvmpipe"), "{adapter:?}");
+        assert!(crate::gpu_composite::GpuCompositor::supports(&gpu.device), "{adapter:?}");
+        eprintln!("CI renderer adapter: {adapter:?}");
+    }
 
     /// An adapter without compute shaders still gets a device for the viewport. wgpu's noop backend
     /// stands in for one (WSL2's GL driver on an Intel GPU, a WebGL2-class GPU): asking it for
@@ -113,15 +272,20 @@ mod tests {
     /// better than allowed 0".
     #[test]
     fn an_adapter_without_compute_shaders_gets_a_device() {
-        let noop = wgpu::NoopBackendOptions { enable: true, limits: Some(wgpu::Limits::downlevel_webgl2_defaults()), ..Default::default() };
+        // A larger texture limit reveals a device silently capped at the WebGL2 defaults
+        let limits = wgpu::Limits { max_texture_dimension_2d: 8192, ..wgpu::Limits::downlevel_webgl2_defaults() };
+        let noop = wgpu::NoopBackendOptions { enable: true, limits: Some(limits), ..Default::default() };
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::NOOP,
             backend_options: wgpu::BackendOptions { noop, ..Default::default() },
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
-        assert_eq!(adapter.limits().max_compute_workgroups_per_dimension, 0);
-        device(&adapter).unwrap();
+        let advertised = adapter.limits();
+        assert_eq!(advertised.max_compute_workgroups_per_dimension, 0);
+
+        let headless = Headless::from_adapter(adapter, crate::device_limits, None).unwrap();
+        assert_eq!(headless.device.limits(), advertised);
     }
 
     fn info(name: &str, device_type: wgpu::DeviceType, backend: wgpu::Backend) -> wgpu::AdapterInfo {

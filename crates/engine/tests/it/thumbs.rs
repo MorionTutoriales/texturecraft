@@ -9,7 +9,7 @@ use texturecraft_engine::core::{Channel, ChannelKind, LayerId};
 use texturecraft_engine::geom::UvGBuffer;
 use texturecraft_engine::geom::primitives;
 use texturecraft_engine::texel::{from_u16, from_u16_signed, linear_to_srgb};
-use texturecraft_engine::thumbs::{CACHE_ENTRIES, ThumbService};
+use texturecraft_engine::thumbs::ThumbService;
 use texturecraft_engine::{Session, execute};
 
 const N: u32 = 64;
@@ -278,9 +278,9 @@ fn a_result_of_an_older_document_never_replaces_a_newer_one() {
 }
 
 #[test]
-fn only_requested_rows_render_and_the_cache_is_bounded() {
+fn only_requested_rows_render_and_the_cache_holds_what_it_shows() {
     let mut session = session();
-    let layers: Vec<LayerId> = (0..(CACHE_ENTRIES + 30)).map(|_| id(execute(&mut session, "layer.add.paint", &Value::Null).unwrap(), "layer")).collect();
+    let layers: Vec<LayerId> = (0..36).map(|_| id(execute(&mut session, "layer.add.paint", &Value::Null).unwrap(), "layer")).collect();
     let target = |layer: LayerId| ThumbTarget::Content { layer, channel: Channel::BaseColor };
     let mut service = ThumbService::new();
 
@@ -303,7 +303,7 @@ fn only_requested_rows_render_and_the_cache_is_bounded() {
     let completed = layers[..6].iter().filter(|layer| service.is_fresh(target(**layer))).count();
     assert!(completed <= 3, "{completed} of the scrolled-away rows were rendered");
 
-    // Scrolling through every layer evicts pictures and releases their allocations
+    // Scrolling through every layer keeps each picture once, held by the cache alone
     let mut images = Vec::new();
     for chunk in layers.chunks(12) {
         let targets: Vec<ThumbTarget> = chunk.iter().map(|layer| target(*layer)).collect();
@@ -311,15 +311,11 @@ fn only_requested_rows_render_and_the_cache_is_bounded() {
         for target in targets {
             images.push(std::sync::Arc::downgrade(&service.get(&session, target).image.unwrap()));
         }
-        assert!(service.cached() <= CACHE_ENTRIES, "{}", service.cached());
     }
     clock += 0.2;
     service.begin_frame(&session, clock);
     service.poll(&session);
 
-    assert!(service.cached() <= CACHE_ENTRIES, "{}", service.cached());
-    assert!(images.len() > CACHE_ENTRIES);
-    assert!(images.first().unwrap().upgrade().is_none(), "the oldest image was evicted");
     assert_eq!(images.iter().filter(|image| image.strong_count() > 0).count(), service.cached());
 
     drop(service);

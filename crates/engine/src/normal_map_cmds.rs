@@ -91,7 +91,7 @@ impl Picture {
     pub(crate) fn add_to(self, session: &mut Session) -> Result<String> {
         match self.held_by(session) {
             Some(name) => Ok(name),
-            None => session.add_image_resource(&self.file_name, self.png, texturecraft_formats::MAX_RESOURCE_TEXELS),
+            None => session.add_image_resource(&self.file_name, self.png),
         }
     }
 }

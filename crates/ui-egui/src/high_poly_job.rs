@@ -74,12 +74,10 @@ impl TextureCraftApp {
         };
         let Some(job) = self.high_poly_job.take() else { return };
 
-        match loaded {
-            Ok(load) => {
-                self.session.apply_high_poly_load(load);
-            }
-            Err(error) => self.toast(trf("Couldn't import {name}: {error}", &[("name", &job.current), ("error", &error.to_string())]), true),
+        if let Err(error) = loaded.and_then(|load| self.session.apply_high_poly_load(load)) {
+            self.toast(trf("Couldn't import {name}: {error}", &[("name", &job.current), ("error", &error.to_string())]), true);
         }
+
         self.load_next_high_poly(job.queue);
     }
 }

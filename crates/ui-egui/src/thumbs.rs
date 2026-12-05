@@ -15,7 +15,7 @@ use texturecraft_engine::paint::presets::BrushPreset;
 use texturecraft_engine::paint::{BrushAlpha, BrushSettings, alphas};
 use texturecraft_engine::texel::linear_to_srgb;
 
-use crate::preview_image::{aces, image_preview, shade};
+use crate::preview_image::{aces, image_preview, library_alpha_image, shade};
 use crate::preview_request::PreviewRequest;
 use crate::preview_worker::PreviewWorker;
 use crate::shelf_preview::ShelfPreview;
@@ -42,14 +42,18 @@ const STENCIL_KEY_PREFIX: &str = "stencil:";
 /// Big hover previews kept at most (the least recently shown go first)
 const BIG_PREVIEWS_KEPT: usize = 32;
 
-/// Parsed settings, weak image identity and preview revision for a saved brush
-type SavedBrushCacheEntry = (Option<BrushSettings>, Option<Weak<ImageRes>>, u64);
+/// Most recent customized alpha drawn in Properties.
+type SelectedAlpha = (&'static alphas::LibraryAlpha, alphas::LibraryAlphaParams, TextureHandle);
+
+/// Parsed settings, weak image identity and preview revision for a saved brush.
+type SavedBrushCacheEntry = (Option<Arc<BrushSettings>>, Option<Weak<ImageRes>>, u64);
 
 /// The shelf's and the brush panel's preview textures
 #[derive(Default)]
 pub struct Thumbs {
     /// Shelf thumbnails by [`ShelfPreview::key`]
     shelf: HashMap<String, TextureHandle>,
+    selected_alpha: Option<SelectedAlpha>,
     /// Parsed settings, weak image identity and preview revision for each saved brush
     saved_brush_previews: HashMap<PathBuf, SavedBrushCacheEntry>,
     /// Refresh generation; queued results from earlier generations must not match new requests
@@ -422,6 +426,35 @@ impl Thumbs {
         self.shelf(ctx, ShelfPreview::NormalMap(map), SWATCH_PX)
     }
 
+    /// Keep the latest configured swatch per panel so dragging a slider cannot grow the shelf cache.
+    pub fn configured_alpha(
+        &mut self,
+        ctx: &egui::Context,
+        alpha: &'static alphas::LibraryAlpha,
+        params: &alphas::LibraryAlphaParams,
+    ) -> Option<TextureHandle> {
+        if params.is_empty() {
+            self.selected_alpha = None;
+            return self.alpha(ctx, alpha);
+        }
+
+        if let Some((previous, values, texture)) = &self.selected_alpha
+            && previous.id == alpha.id
+            && values == params
+        {
+            return Some(texture.clone());
+        }
+
+        if !self.spend_budget(ctx, 1) {
+            return self.selected_alpha.as_ref().filter(|(previous, ..)| previous.id == alpha.id).map(|(_, _, texture)| texture.clone());
+        }
+
+        let image = library_alpha_image(alpha, params, SWATCH_PX);
+        let texture = ctx.load_texture("active_brush_alpha", image, TextureOptions::LINEAR);
+        self.selected_alpha = Some((alpha, params.clone(), texture.clone()));
+        Some(texture)
+    }
+
     /// A lighting environment's panorama
     pub fn environment(&mut self, ctx: &egui::Context, name: &'static str) -> Option<TextureHandle> {
         self.shelf(ctx, ShelfPreview::Environment(name), SWATCH_PX)
@@ -457,7 +490,7 @@ impl Thumbs {
         }
 
         if let Some(settings) = initial_settings {
-            self.saved_brush_previews.entry(path.to_path_buf()).or_insert_with(|| (Some(settings.clone()), None, 0));
+            self.saved_brush_previews.entry(path.to_path_buf()).or_insert_with(|| (Some(Arc::new(settings.clone())), None, 0));
         }
 
         let preview = cached_preview.unwrap_or_else(|| self.saved_brush_preview(path, images));
@@ -740,7 +773,7 @@ mod tests {
         let mut thumbs = Thumbs { worker: PreviewWorker::Inline { shape: OrbShape::default(), results: Vec::new() }, ..Thumbs::default() };
         let path = PathBuf::from("changed-alpha.tcbrush");
         let settings = BrushSettings { alpha_image: Some("alpha.png".into()), ..BrushSettings::default() };
-        thumbs.saved_brush_previews.insert(path.clone(), (Some(settings), None, 0));
+        thumbs.saved_brush_previews.insert(path.clone(), (Some(Arc::new(settings)), None, 0));
         let image = |value| Arc::new(ImageRes::new(2, 2, vec![[value; 4]; 4], false));
         let mut images: ImageStore = [("alpha.png".into(), image(0.2))].into();
 
@@ -839,8 +872,8 @@ mod tests {
         assert!(old_image.rgba.iter().map(|pixel| std::hint::black_box(pixel[0])).sum::<f32>() > 0.0);
         assert!(other_image.rgba.iter().map(|pixel| std::hint::black_box(pixel[0])).sum::<f32>() > 0.0);
 
-        thumbs.saved_brush_previews.insert(first_path.clone(), (Some(settings.clone()), None, 0));
-        thumbs.saved_brush_previews.insert(second_path.clone(), (Some(settings), None, 0));
+        thumbs.saved_brush_previews.insert(first_path.clone(), (Some(Arc::new(settings.clone())), None, 0));
+        thumbs.saved_brush_previews.insert(second_path.clone(), (Some(Arc::new(settings)), None, 0));
         let mut images: ImageStore = [("alpha.png".into(), old_image.clone())].into();
         drop(thumbs.saved_brush_preview(&first_path, &images));
         images.insert("alpha.png".into(), other_image.clone());

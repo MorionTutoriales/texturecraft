@@ -113,12 +113,8 @@ impl PreviewWorker {
         let (result_tx, results) = channel();
         let ctx = ctx.clone();
         let spawned = std::thread::Builder::new().name("texturecraft-shelf-previews".into()).spawn(move || {
-            // A separate pool keeps previews from queuing ahead of the UI's work
-            let threads = std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).max(1));
-            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("texturecraft-preview-{i}")).build();
-            if let Err(e) = &pool {
-                log::warn!("shelf previews share the global thread pool: {e}");
-            }
+            // Keep previews off the UI pool and apply thread settings at the next job
+            let pool = texturecraft_engine::formats::file_work::FileWorkPool::new("texturecraft-preview");
             let mut shape = OrbShape::default();
             let mut queue = VecDeque::new();
             loop {
@@ -133,13 +129,14 @@ impl PreviewWorker {
                 let request = queued_inputs.upgrade().and_then(|pending| pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key));
                 let Some(request) = request else { continue };
 
-                let image = match &pool {
-                    Ok(pool) => pool.install(|| request.render(&mut shape)),
-                    Err(_) => request.render(&mut shape),
+                let image = match pool.get() {
+                    Some(pool) => pool.install(|| request.render(&mut shape)),
+                    None => request.render(&mut shape),
                 };
                 if result_tx.send((request.key, image)).is_err() {
                     break;
                 }
+
                 ctx.request_repaint();
             }
         });

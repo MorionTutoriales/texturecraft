@@ -9,17 +9,19 @@ use texturecraft_compose::eval::FlatTile;
 use texturecraft_compose::{Composite, MASK_CHANNEL, PaintTarget};
 use texturecraft_core::Channel;
 use texturecraft_geom::{NO_TRI, UvGBuffer};
-use texturecraft_texel::{TILE, TILE_AREA, TileImage, from_u16, to_u16};
+use texturecraft_texel::{TILE, TILE_AREA, TileImage, from_u16};
 
-use crate::StampSource;
 use crate::commit::{dec, enc};
+use crate::{StampBlending, StampSource};
 
 mod lane;
+mod pickup_reads;
 mod pickup_snapshot;
 
 pub use pickup_snapshot::PickupSnapshot;
 
 use lane::Lane;
+use pickup_reads::PickupReads;
 
 /// How a pickup stroke finds the values it deposits.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -35,11 +37,13 @@ pub enum PickupMode {
 #[derive(Clone, Debug)]
 pub struct Pickup {
     pub mode: PickupMode,
-    /// The composite when the stroke began (what the stroke reads).
+    /// The frozen source values, premultiplied only when reading a paint target directly.
     source: Composite,
-    /// How much of `source` there is to read per texel (a single layer's coverage); None reads
-    /// everywhere.
-    coverage: Option<TileImage>,
+    /// Present for raw paint, holding any source images that need per-tile resampling.
+    paint_to_resample: Option<BTreeMap<Channel, TileImage>>,
+    /// How much of `source` there is to read per channel and texel (a single layer's coverage);
+    /// None reads every channel everywhere.
+    coverage: Option<BTreeMap<Channel, TileImage>>,
     mask: bool,
     snapshot: Option<Arc<PickupSnapshot>>,
     loaded: BTreeSet<(u32, u32)>,
@@ -47,6 +51,9 @@ pub struct Pickup {
     gbuf: Arc<UvGBuffer>,
     /// Straight values per painted channel; the stroke alpha lives in the stroke canvas.
     pub values: BTreeMap<Channel, TileImage>,
+    /// With per-channel coverage: how much each channel received per texel, which replaces the
+    /// stroke alpha for that channel (a channel only takes deposits where the layer had it).
+    alphas: BTreeMap<Channel, TileImage>,
     /// Previous smudge stamp center (texels).
     prev: Option<[f32; 2]>,
     /// Smudge with symmetry: each copy drags its own trail (see [`Pickup::isolate_copies`]).
@@ -55,6 +62,8 @@ pub struct Pickup {
     /// Per-stamp scratch: texels that receive values, and the values read for them.
     reads: Vec<(u32, u32, f32)>,
     read_values: Vec<[f32; 3]>,
+    /// The alpha each channel of a read receives (per-channel coverage only).
+    read_alphas: Vec<f32>,
 }
 
 fn get(img: &TileImage, c: Channel, x: u32, y: u32) -> [f32; 3] {
@@ -73,18 +82,52 @@ impl Pickup {
         Pickup {
             mode,
             source,
+            paint_to_resample: None,
             coverage: None,
             mask: false,
             snapshot: None,
             loaded: BTreeSet::new(),
             gbuf,
             values,
+            alphas: BTreeMap::new(),
             prev: None,
             isolated: false,
             lanes: Vec::new(),
             reads: Vec::new(),
             read_values: Vec::new(),
+            read_alphas: Vec::new(),
         }
+    }
+
+    fn enable_channel_alphas(&mut self, size: (u32, u32)) {
+        self.alphas = self.values.keys().map(|c| (*c, TileImage::new(size.0, size.1, 1))).collect();
+    }
+
+    /// Per channel, the stroke alpha that replaces the stroke canvas's (None: every channel uses
+    /// the canvas's).
+    pub fn channel_alphas(&self) -> Option<&BTreeMap<Channel, TileImage>> {
+        (!self.alphas.is_empty()).then_some(&self.alphas)
+    }
+
+    /// Smudge the pixels of the actual paint target before compositor effects and masking.
+    /// Same-size images share their tiles with the document. Other sizes are resampled on demand.
+    pub fn from_paint(mode: PickupMode, pixels: BTreeMap<Channel, TileImage>, gbuf: Arc<UvGBuffer>, channels: impl IntoIterator<Item = Channel>) -> Self {
+        let size = (gbuf.width, gbuf.height);
+        let mut source = Composite::with_size(&[], size.0, size.1);
+        let mut paint_to_resample = BTreeMap::new();
+        for (channel, image) in pixels {
+            if (image.width(), image.height()) == size {
+                source.channels.insert(channel, image);
+            } else {
+                source.channels.insert(channel, TileImage::new(size.0, size.1, image.comps()));
+                paint_to_resample.insert(channel, image);
+            }
+        }
+
+        let mut pickup = Self::new(mode, source, gbuf, channels);
+        pickup.paint_to_resample = Some(paint_to_resample);
+        pickup.enable_channel_alphas(size);
+        pickup
     }
 
     /// A pickup reading one layer alone, from its flattened tiles (premultiplied values plus
@@ -94,7 +137,8 @@ impl Pickup {
         let channels: Vec<Channel> = channels.into_iter().collect();
         let source = Composite::with_size(&channels, size.0, size.1);
         let mut pickup = Self::new(mode, source, gbuf, channels);
-        pickup.coverage = Some(TileImage::new(size.0, size.1, 1));
+        pickup.enable_channel_alphas(size);
+        pickup.coverage = Some(pickup.alphas.clone());
         pickup.add_layer_tiles(flat);
         pickup
     }
@@ -102,27 +146,32 @@ impl Pickup {
     fn add_layer_tiles(&mut self, flat: &[FlatTile]) {
         let Some(coverage) = self.coverage.as_mut() else { return };
 
-        for (c, (tx, ty), data) in flat {
-            let Some(img) = self.source.channels.get_mut(c) else { continue };
-            let (n, kind) = (c.components(), c.kind());
-            let mut straight = vec![0u16; TILE_AREA * n];
-            let Some(cov) = coverage.tile_mut(*tx, *ty, &[0]) else { continue };
-            for (o, px) in data.chunks_exact(n + 1).enumerate() {
-                let a = px.get(n).copied().unwrap_or(0);
-                if a == 0 {
+        for (channel, (tile_x, tile_y), data) in flat {
+            let (tile_x, tile_y) = (*tile_x, *tile_y);
+            let Some(image) = self.source.channels.get_mut(channel) else { continue };
+            let Some(alpha_tile) = coverage.get_mut(channel).and_then(|alpha| alpha.tile_mut(tile_x, tile_y, &[0])) else { continue };
+
+            let (components, kind) = (channel.components(), channel.kind());
+            let mut straight = vec![0u16; TILE_AREA * components];
+            for (offset, texel) in data.chunks_exact(components + 1).enumerate() {
+                let alpha = texel.get(components).copied().unwrap_or(0);
+                if alpha == 0 {
                     continue;
                 }
-                let inv = 1.0 / from_u16(a);
-                for (k, v) in px.iter().take(n).enumerate() {
-                    if let Some(slot) = straight.get_mut(o * n + k) {
-                        *slot = enc(kind, dec(kind, *v) * inv);
+
+                let inverse_alpha = 1.0 / from_u16(alpha);
+                let start = offset * components;
+                if let Some(output) = straight.get_mut(start..start + components) {
+                    for (slot, &value) in output.iter_mut().zip(texel) {
+                        *slot = enc(kind, dec(kind, value) * inverse_alpha);
                     }
                 }
-                if let Some(slot) = cov.get_mut(o) {
-                    *slot = (*slot).max(a);
+                if let Some(slot) = alpha_tile.get_mut(offset) {
+                    *slot = (*slot).max(alpha);
                 }
             }
-            img.set_tile(*tx, *ty, Some(Arc::new(straight)));
+
+            image.set_tile(tile_x, tile_y, Some(Arc::new(straight)));
         }
     }
 
@@ -141,9 +190,12 @@ impl Pickup {
         let mask = matches!(snapshot.target, PaintTarget::Mask(_));
         let channels = if mask { vec![MASK_CHANNEL] } else { channels.into_iter().collect() };
         let source = Composite::with_size(&channels, gbuf.width, gbuf.height);
-        let coverage = (!mask).then(|| TileImage::new(gbuf.width, gbuf.height, 1));
+        let size = (gbuf.width, gbuf.height);
         let mut pickup = Self::new(mode, source, gbuf, channels);
-        pickup.coverage = coverage;
+        if !mask {
+            pickup.enable_channel_alphas(size);
+            pickup.coverage = Some(pickup.alphas.clone());
+        }
         pickup.mask = mask;
         pickup.snapshot = Some(Arc::new(snapshot));
         pickup
@@ -154,8 +206,31 @@ impl Pickup {
         self.mask.then(|| self.values.get(&MASK_CHANNEL)).flatten()
     }
 
+    /// Sample straight values and coverage from one source channel.
+    fn sample(&self, channel: Channel, x: u32, y: u32) -> ([f32; 3], f32) {
+        if self.paint_to_resample.is_some() {
+            let Some(image) = self.source.channels.get(&channel) else { return ([0.0; 3], 0.0) };
+
+            let stored = image.get(x, y);
+            let coverage = from_u16(stored[channel.components()]);
+            if coverage == 0.0 {
+                return ([0.0; 3], 0.0);
+            }
+
+            let straight = |component: usize| (dec(channel.kind(), stored[component]) / coverage).clamp(-1.0, 1.0);
+            let values = if channel.components() == 3 { [straight(0), straight(1), straight(2)] } else { [straight(0); 3] };
+            return (values, coverage);
+        }
+
+        let coverage = self.coverage.as_ref().map_or(1.0, |images| images.get(&channel).map_or(0.0, |image| from_u16(image.get(x, y)[0])));
+        (self.source.value(channel, x, y), coverage)
+    }
+
     fn load_tiles(&mut self, texels: &[(u32, u32, f32)], shift: [i64; 2]) {
-        let Some(snapshot) = &self.snapshot else { return };
+        if self.snapshot.is_none() && self.paint_to_resample.as_ref().is_none_or(BTreeMap::is_empty) {
+            return;
+        }
+
         let mut missing = Vec::new();
         let mut previous = None;
         for &(x, y, alpha) in texels {
@@ -171,11 +246,29 @@ impl Pickup {
                 missing.push(tile);
             }
         }
+
         if missing.is_empty() {
             return;
         }
 
+        if let Some(paint_to_resample) = &self.paint_to_resample {
+            for (&channel, image) in paint_to_resample {
+                let Some(output) = self.source.channels.get_mut(&channel) else { continue };
+
+                let empty = [enc(channel.kind(), 0.0); 3];
+                for &(tile_x, tile_y) in &missing {
+                    if let Some(data) = image.resampled_tile(output.width(), output.height(), tile_x, tile_y, &empty[..channel.components()]) {
+                        output.set_tile(tile_x, tile_y, Some(Arc::new(data)));
+                    }
+                }
+            }
+
+            return;
+        }
+
+        let Some(snapshot) = &self.snapshot else { return };
         let Some(inputs) = snapshot.inputs(&self.gbuf) else { return };
+
         match snapshot.target {
             PaintTarget::Layer(id) => {
                 if let Some(flat) = texturecraft_compose::flatten_layer(&inputs, id, &missing) {
@@ -193,8 +286,8 @@ impl Pickup {
     /// Smudge with symmetry: every copy of the stamp (told apart by its [`StampSource`]) drags
     /// its own trail. A copy reads the texture as it was when the stroke began plus what it
     /// deposited itself, never what another copy deposited, so copies where they overlap (at the
-    /// mirror plane) do not smear each other. Their deposits still blend into the stroke, later
-    /// copies over earlier ones.
+    /// mirror plane) do not smear each other. Their deposits combine according to the brush's
+    /// stamp blending mode.
     pub fn isolate_copies(&mut self) {
         self.isolated = true;
     }
@@ -202,7 +295,7 @@ impl Pickup {
     /// Blend one stamp's texels `(x, y, alpha)` (stamp center `center` in texels, `source` the
     /// symmetry copy it belongs to, None for the stroke itself) into the stroke `alpha` and the
     /// carried values. False when nothing was deposited: the first smudge stamp only picks up.
-    pub fn stamp(&mut self, alpha: &mut TileImage, texels: &[(u32, u32, f32)], center: [f32; 2], source: Option<StampSource>) -> bool {
+    pub fn stamp(&mut self, alpha: &mut TileImage, texels: &[(u32, u32, f32)], center: [f32; 2], source: Option<StampSource>, blending: StampBlending) -> bool {
         if texels.is_empty() {
             return false;
         }
@@ -216,59 +309,88 @@ impl Pickup {
                     None => self.prev.replace(center),
                 };
                 let Some(prev) = prev else { return self.put_back(lane, false) };
-                let d = [center[0] - prev[0], center[1] - prev[1]];
+                let delta = [center[0] - prev[0], center[1] - prev[1]];
 
                 // A jump across a UV seam or lifted cursor has nothing to drag along
-                if d[0].hypot(d[1]) > extent(texels) {
+                if delta[0].hypot(delta[1]) > extent(texels) {
                     return self.put_back(lane, false);
                 }
 
                 // Nearest-texel pickup avoids smoothing sub-texel stamp spacing
-                ([-(d[0].round() as i64), -(d[1].round() as i64)], strength.clamp(0.0, 1.0), true)
+                ([-(delta[0].round() as i64), -(delta[1].round() as i64)], strength.clamp(0.0, 1.0), true)
             }
         };
+        if strength <= 0.0 {
+            return self.put_back(lane, false);
+        }
+
         self.load_tiles(texels, shift);
         let (w, h) = (i64::from(self.source.resolution), i64::from(self.source.height));
+        let per_channel = self.channel_alphas().is_some();
+
+        // Each symmetry copy reads its own deposits
+        let (seen_alpha, seen_alphas, seen_values) = match &lane {
+            Some(lane) => (lane.alpha.as_ref(), &lane.alphas, &lane.values),
+            None => (Some(&*alpha), &self.alphas, &self.values),
+        };
         self.reads.clear();
         self.read_values.clear();
-        for &(x, y, a) in texels {
+        self.read_alphas.clear();
+
+        for &(x, y, footprint_alpha) in texels {
             // Saturate hostile offsets so the bounds check rejects them without overflow
             let (sx, sy) = (i64::from(x).saturating_add(shift[0]), i64::from(y).saturating_add(shift[1]));
-            if !(a > 0.0 && (0..w).contains(&sx) && (0..h).contains(&sy) && covered(&self.gbuf, sx as u32, sy as u32)) {
+            if !(footprint_alpha > 0.0 && (0..w).contains(&sx) && (0..h).contains(&sy) && covered(&self.gbuf, sx as u32, sy as u32)) {
                 continue;
             }
 
             let (sx, sy) = (sx as u32, sy as u32);
-            let a = a * strength * self.coverage.as_ref().map_or(1.0, |c| from_u16(c.get(sx, sy)[0]));
-            if a <= 0.0 {
-                continue;
-            }
+            let shared_alpha = if smudge && !per_channel { seen_alpha.map_or(0.0, |image| from_u16(image.get(sx, sy)[0])) } else { 0.0 };
 
-            // Each smudge copy reads its own deposits over the original source
-            let (seen_alpha, seen_values) = match &lane {
-                Some(l) => (&l.alpha, &l.values),
-                None => (&*alpha, &self.values),
-            };
-            let m = if smudge { from_u16(seen_alpha.get(sx, sy)[0]) } else { 0.0 };
-            for c in self.values.keys() {
-                let base = self.source.value(*c, sx, sy);
-                let v = match seen_values.get(c) {
-                    Some(img) if m > 0.0 => {
-                        let carried = get(img, *c, sx, sy);
-                        std::array::from_fn(|k| carried[k] * m + base[k] * (1.0 - m))
+            // Earlier deposits extend the source coverage into empty texels
+            let start = self.read_values.len();
+            let mut strongest_alpha = 0.0f32;
+            for &channel in self.values.keys() {
+                let deposited_alpha =
+                    if smudge && per_channel { seen_alphas.get(&channel).map_or(0.0, |image| from_u16(image.get(sx, sy)[0])) } else { shared_alpha };
+                let (base, source_coverage) = self.sample(channel, sx, sy);
+                let source_weight = source_coverage * (1.0 - deposited_alpha);
+                let coverage = deposited_alpha + source_weight;
+                let value = match seen_values.get(&channel) {
+                    Some(image) if deposited_alpha > 0.0 => {
+                        let carried = get(image, channel, sx, sy);
+                        std::array::from_fn(|component| (carried[component] * deposited_alpha + base[component] * source_weight) / coverage)
                     }
                     _ => base,
                 };
-                self.read_values.push(v);
+                let channel_alpha = footprint_alpha * strength * coverage;
+                strongest_alpha = strongest_alpha.max(channel_alpha);
+                self.read_values.push(value);
+                if per_channel {
+                    self.read_alphas.push(channel_alpha);
+                }
             }
-            self.reads.push((x, y, a));
+            if strongest_alpha <= 0.0 {
+                self.read_values.truncate(start);
+                self.read_alphas.truncate(start);
+                continue;
+            }
+
+            self.reads.push((x, y, strongest_alpha));
         }
-        if let Some(l) = &mut lane {
-            deposit(&mut l.alpha, &mut l.values, &self.reads, &self.read_values);
+
+        let reads = PickupReads { texels: &self.reads, values: &self.read_values, alphas: per_channel.then_some(&self.read_alphas) };
+        if let Some(lane) = &mut lane {
+            reads.deposit(lane.alpha.as_mut(), &mut lane.alphas, &mut lane.values, blending);
         }
-        deposit(alpha, &mut self.values, &self.reads, &self.read_values);
+        reads.deposit(Some(alpha), &mut self.alphas, &mut self.values, blending);
         let painted = !self.reads.is_empty();
         self.put_back(lane, painted)
+    }
+
+    /// Actual deposits of the last successful stamp, in footprint order.
+    pub(crate) fn deposits(&self) -> &[(u32, u32, f32)] {
+        &self.reads
     }
 
     /// The lane of the copy `source`, started when the copy first stamps.
@@ -277,7 +399,10 @@ impl Pickup {
             Some(i) => self.lanes.swap_remove(i),
             None => {
                 let values = self.values.iter().map(|(c, img)| (*c, TileImage::new(img.width(), img.height(), c.components()))).collect();
-                Lane { source, prev: None, alpha: TileImage::new(alpha.width(), alpha.height(), 1), values }
+                let new_alpha = || TileImage::new(alpha.width(), alpha.height(), 1);
+                let alphas = self.alphas.keys().map(|c| (*c, new_alpha())).collect();
+                let shared_alpha = self.alphas.is_empty().then(new_alpha);
+                Lane { source, prev: None, alpha: shared_alpha, alphas, values }
             }
         }
     }
@@ -297,22 +422,6 @@ fn covered(gbuf: &UvGBuffer, x: u32, y: u32) -> bool {
     usize::try_from(i).ok().and_then(|i| gbuf.tri.get(i)).is_some_and(|t| *t != NO_TRI)
 }
 
-/// Blend the texels `reads` `(x, y, alpha)` with their `read_values` (one entry per channel of
-/// `values`, in order) into `alpha` and `values` ("over").
-fn deposit(alpha: &mut TileImage, values: &mut BTreeMap<Channel, TileImage>, reads: &[(u32, u32, f32)], read_values: &[[f32; 3]]) {
-    let n = values.len();
-    for (i, &(x, y, a)) in reads.iter().enumerate() {
-        let m = from_u16(alpha.get(x, y)[0]);
-        let m2 = a + m * (1.0 - a);
-        for (k, (c, img)) in values.iter_mut().enumerate() {
-            let Some(src) = read_values.get(i * n + k) else { continue };
-            let old = get(img, *c, x, y);
-            put(img, *c, x, y, std::array::from_fn(|j| (src[j] * a + old[j] * m * (1.0 - a)) / m2.max(1e-6)));
-        }
-        alpha.set(x, y, &[to_u16(m2)]);
-    }
-}
-
 /// Largest side of a stamp's texel bounding box.
 fn extent(texels: &[(u32, u32, f32)]) -> f32 {
     let (mut lo, mut hi) = ([u32::MAX; 2], [0u32; 2]);
@@ -327,7 +436,7 @@ fn extent(texels: &[(u32, u32, f32)]) -> f32 {
 mod tests {
     use super::*;
     use texturecraft_geom::primitives;
-    use texturecraft_texel::{TILE, to_u16};
+    use texturecraft_texel::{TILE, to_u16, to_u16_signed};
 
     /// A 64² plane (fully covered) whose roughness is `f(x)`.
     fn setup(f: impl Fn(u32) -> f32) -> (Composite, Arc<UvGBuffer>) {
@@ -394,7 +503,7 @@ mod tests {
             assert!(pickup.loaded.is_empty());
 
             for x in [8, 12, TILE + 8] {
-                assert!(pickup.stamp(&mut alpha, &[(x, 8, 1.0)], [x as f32, 8.0], None));
+                assert!(pickup.stamp(&mut alpha, &[(x, 8, 1.0)], [x as f32, 8.0], None, StampBlending::Normal));
                 let image = &pickup.values[&Channel::Roughness];
                 assert!((from_u16(image.get(x, 8)[0]) - expected).abs() < 1e-4);
                 assert_eq!(pickup.mask_values().is_some(), matches!(target, PaintTarget::Mask(_)));
@@ -410,13 +519,13 @@ mod tests {
         let (c, g) = setup(|x| if x < 32 { 0.9 } else { 0.1 });
         let mut p = Pickup::new(PickupMode::Clone { offset: [-30, 0] }, c, g, [Channel::Roughness]);
         let mut alpha = TileImage::new(TILE, TILE, 1);
-        assert!(p.stamp(&mut alpha, &disc(45, 32, 4), [45.0, 32.0], None));
+        assert!(p.stamp(&mut alpha, &disc(45, 32, 4), [45.0, 32.0], None, StampBlending::Normal));
         let v = get(&p.values[&Channel::Roughness], Channel::Roughness, 45, 32);
         assert!((v[0] - 0.9).abs() < 1e-3, "{v:?}");
         assert!(from_u16(alpha.get(45, 32)[0]) > 0.99);
 
         // Sources outside the image are skipped
-        assert!(!p.stamp(&mut alpha, &disc(5, 5, 2), [5.0, 5.0], None));
+        assert!(!p.stamp(&mut alpha, &disc(5, 5, 2), [5.0, 5.0], None, StampBlending::Normal));
     }
 
     #[test]
@@ -426,7 +535,7 @@ mod tests {
             let mut pickup = Pickup::new(PickupMode::Clone { offset }, composite, gbuf, [Channel::Roughness]);
             let mut alpha = TileImage::new(TILE, TILE, 1);
 
-            let painted = pickup.stamp(&mut alpha, &[(1, 1, 1.0)], [1.0, 1.0], None);
+            let painted = pickup.stamp(&mut alpha, &[(1, 1, 1.0)], [1.0, 1.0], None, StampBlending::Normal);
 
             assert!(!painted);
             assert_eq!(alpha.allocated_count(), 0);
@@ -450,14 +559,56 @@ mod tests {
         let flat = vec![(Channel::Roughness, (0, 0), data)];
         let mut p = Pickup::from_layer(PickupMode::Clone { offset: [-30, 0] }, &flat, (TILE, TILE), g.clone(), [Channel::Roughness]);
         let mut alpha = TileImage::new(TILE, TILE, 1);
-        assert!(p.stamp(&mut alpha, &disc(45, 32, 3), [45.0, 32.0], None));
+        assert!(p.stamp(&mut alpha, &disc(45, 32, 3), [45.0, 32.0], None, StampBlending::Normal));
         let v = get(&p.values[&Channel::Roughness], Channel::Roughness, 45, 32)[0];
         assert!((v - 0.8).abs() < 1e-3, "straight value: {v}");
         assert!((from_u16(alpha.get(45, 32)[0]) - 0.5).abs() < 1e-3, "the layer's coverage scales the stroke");
 
         // Reading the layer's empty right half deposits nothing
         let mut q = Pickup::from_layer(PickupMode::Clone { offset: [30, 0] }, &flat, (TILE, TILE), g, [Channel::Roughness]);
-        assert!(!q.stamp(&mut TileImage::new(TILE, TILE, 1), &disc(20, 32, 3), [20.0, 32.0], None), "the source is the empty half");
+        assert!(!q.stamp(&mut TileImage::new(TILE, TILE, 1), &disc(20, 32, 3), [20.0, 32.0], None, StampBlending::Normal), "the source is the empty half");
+    }
+
+    #[test]
+    fn layer_pickup_accumulates_channels_using_the_brush_blending_mode() {
+        let (_, gbuffer) = setup(|_| 0.0);
+        let half = to_u16(0.5);
+        let tiles = [(Channel::Roughness, (0, 0), [to_u16(0.25), half].repeat(TILE_AREA))];
+        let channels = [Channel::Roughness, Channel::Height];
+
+        let resulting_alpha = |blending| {
+            let mut pickup = Pickup::from_layer(PickupMode::Clone { offset: [0; 2] }, &tiles, (TILE, TILE), gbuffer.clone(), channels);
+            let mut alpha = TileImage::new(TILE, TILE, 1);
+            for _ in 0..2 {
+                assert!(pickup.stamp(&mut alpha, &[(8, 8, 0.6)], [8.0, 8.0], None, blending));
+            }
+
+            let alphas = pickup.channel_alphas().unwrap();
+            let roughness = alphas[&Channel::Roughness].get(8, 8)[0];
+            assert_eq!(alphas[&Channel::Height].get(8, 8)[0], 0);
+            assert_eq!(alpha.get(8, 8)[0], roughness);
+            roughness
+        };
+
+        assert!(resulting_alpha(StampBlending::Lighten) < resulting_alpha(StampBlending::Normal));
+        assert!(resulting_alpha(StampBlending::Normal) < resulting_alpha(StampBlending::Add));
+    }
+
+    #[test]
+    fn smudging_resamples_different_sized_paint_at_the_source() {
+        let (_, gbuffer) = setup(|_| 0.0);
+        let mut source = TileImage::new(TILE / 2, TILE / 2, 2);
+        source.set(TILE / 2 - 3, 4, &[to_u16_signed(-0.4), to_u16(0.5)]);
+        let mut pickup = Pickup::from_paint(PickupMode::Smudge { strength: 1.0 }, [(Channel::Height, source)].into(), gbuffer, [Channel::Height]);
+        let mut alpha = TileImage::new(TILE, TILE, 1);
+
+        assert!(!pickup.stamp(&mut alpha, &[(57, 8, 1.0)], [57.0, 8.0], None, StampBlending::Normal));
+        assert!(pickup.stamp(&mut alpha, &[(58, 8, 1.0)], [58.0, 8.0], None, StampBlending::Normal));
+
+        let height = get(&pickup.values[&Channel::Height], Channel::Height, 58, 8)[0];
+
+        assert!(height < -0.7, "the resampled source retains negative height: {height}");
+        assert!(alpha.get(58, 8)[0] > 0);
     }
 
     #[test]
@@ -465,15 +616,15 @@ mod tests {
         let (c, g) = setup(|x| if x < 20 { 1.0 } else { 0.0 });
         let mut p = Pickup::new(PickupMode::Smudge { strength: 1.0 }, c, g, [Channel::Roughness]);
         let mut alpha = TileImage::new(TILE, TILE, 1);
-        assert!(!p.stamp(&mut alpha, &disc(18, 32, 5), [18.0, 32.0], None), "the first stamp only picks up");
+        assert!(!p.stamp(&mut alpha, &disc(18, 32, 5), [18.0, 32.0], None, StampBlending::Normal), "the first stamp only picks up");
         for cx in 20..30 {
-            p.stamp(&mut alpha, &disc(cx, 32, 5), [cx as f32, 32.0], None);
+            p.stamp(&mut alpha, &disc(cx, 32, 5), [cx as f32, 32.0], None, StampBlending::Normal);
         }
         let v = get(&p.values[&Channel::Roughness], Channel::Roughness, 30, 32)[0];
         assert!(v > 0.5 && from_u16(alpha.get(30, 32)[0]) > 0.99, "white dragged to the right: {v}");
 
         // A jump larger than the stamp deposits nothing
-        assert!(!p.stamp(&mut alpha, &disc(50, 10, 3), [50.0, 10.0], None));
+        assert!(!p.stamp(&mut alpha, &disc(50, 10, 3), [50.0, 10.0], None, StampBlending::Normal));
     }
 
     /// Two copies smudging through the same texels: copy B drags exactly what it would alone.
@@ -495,9 +646,9 @@ mod tests {
             let (xa, xb) = (18.0 + i as f32, 46.0 - i as f32);
             for (pickup, alpha, copies) in [(&mut isolated, &mut alpha_isolated, true), (&mut alone, &mut alpha_alone, false)] {
                 if copies {
-                    pickup.stamp(alpha, &disc(xa as u32, 32, 5), [xa, 32.0], a);
+                    pickup.stamp(alpha, &disc(xa as u32, 32, 5), [xa, 32.0], a, StampBlending::Normal);
                 }
-                pickup.stamp(alpha, &disc(xb as u32, 32, 5), [xb, 32.0], b);
+                pickup.stamp(alpha, &disc(xb as u32, 32, 5), [xb, 32.0], b, StampBlending::Normal);
             }
         }
         let lane_b = isolated.lanes.iter().find(|l| l.source == b).expect("copy B has its lane");

@@ -170,6 +170,7 @@ pub(crate) fn source_line(app: &TextureCraftApp, source: &Source) -> String {
             Some(alpha) => format!("{} · {}", tr(&alpha.label), tr("alpha")),
             None => format!("{name} · {}", tr("image")),
         },
+        Source::ImageTiles { tiles, .. } => format!("{} · {}", tiles.values().next().map_or("", String::as_str), tr("image")),
         Source::Anchor { anchor, .. } => {
             let name = app.session.doc.project.effect(*anchor).map_or_else(|| tr("missing").to_owned(), |(_, effect)| effect.name.clone());
             format!("{} · {name}", tr("Anchor"))
@@ -200,6 +201,20 @@ pub(crate) fn source_card(
         sheet.slot(&thumb, slot_of.name(), &line, None, !uniform, procedural)
     };
 
+    if let SourceSlot::Channel(channel) = slot_of {
+        slot.pick.context_menu(|ui| {
+            ui.menu_button(tr("Copy settings to"), |ui| {
+                let channels = app.session.doc.project.texture_set(app.session.ts()).map(|set| set.channel_list()).unwrap_or_default();
+                for destination in channels.into_iter().filter(|destination| *destination != channel) {
+                    if ui.button(tr(destination.label())).clicked() {
+                        app.run("layer.fill.copyChannel", with(base, json!({"from": channel.id(), "to": destination.id()})));
+                        ui.close();
+                    }
+                }
+            });
+        });
+    }
+
     let popup = sheet.ui.make_persistent_id(("source_picker", fill_key(base), slot_of.key()));
     if slot.pick.clicked() {
         resource_picker::toggle(sheet.ui.ctx(), popup);
@@ -223,7 +238,7 @@ pub(crate) fn source_card(
         source_tabs(&app.session, &anchors, shown_color(uniform), true)
     };
     let picked = resource_picker::show(&slot.pick, popup, &mut app.thumbs, Some(&current), reveal, tabs);
-    if let Some(choice) = picked.filter(|choice| *choice != current) {
+    if let Some(choice) = picked.filter(|choice| replaces_source(&source, &current, choice)) {
         pick_source(app, sheet.ui.ctx(), slot_of, choice, &set);
     }
     if slot.clear {
@@ -251,7 +266,7 @@ pub(crate) fn source_card(
     match source {
         Source::Uniform(value) => uniform_rows(app, sheet, slot_of, value, &set),
         Source::Procedural { pattern, low, high, .. } => procedural_rows(app, sheet, slot_of, &pattern, [low, high], slot.reset, &set),
-        Source::Image { normal_format, .. } if slot_of.kind() == ChannelKind::NormalMap => {
+        Source::Image { normal_format, .. } | Source::ImageTiles { normal_format, .. } if slot_of.kind() == ChannelKind::NormalMap => {
             if sheet.fold(tr("Attributes"), None, false) {
                 let formats = [tr("OpenGL"), tr("DirectX")];
                 let chosen = usize::from(normal_format == NormalFormat::DirectX);
@@ -263,7 +278,7 @@ pub(crate) fn source_card(
         Source::Anchor { anchor, channel, .. } if slot_of == SourceSlot::Grayscale && !crate::dock::anchor_in_mask(app, anchor) => {
             anchor_channel_row(app, sheet, base, reader, channel);
         }
-        Source::Image { .. } | Source::Anchor { .. } => {}
+        Source::Image { .. } | Source::ImageTiles { .. } | Source::Anchor { .. } => {}
     }
     sheet.close_card();
 }
@@ -300,6 +315,12 @@ fn pick_source(app: &mut TextureCraftApp, ctx: &egui::Context, slot_of: SourceSl
     }
 }
 
+/// Whether picking `choice` changes the slot showing `source` (its picker choice `current`): any
+/// image picked for UV tiles replaces them, though the picker shows the tiles as their first image
+pub(crate) fn replaces_source(source: &Source, current: &SourceChoice, choice: &SourceChoice) -> bool {
+    matches!(source, Source::ImageTiles { .. }) || choice != current
+}
+
 /// The picker's choice `source` is: a library alpha's image is its alpha
 pub(crate) fn source_choice(session: &Session, source: &Source) -> SourceChoice {
     match source {
@@ -308,6 +329,7 @@ pub(crate) fn source_choice(session: &Session, source: &Source) -> SourceChoice 
         Source::Image { name, .. } => {
             session.library_alpha(name).map_or_else(|| SourceChoice::Image(name.clone()), |alpha| SourceChoice::Alpha(alpha.id.as_str()))
         }
+        Source::ImageTiles { tiles, .. } => SourceChoice::Image(tiles.values().next().cloned().unwrap_or_default()),
         Source::Anchor { anchor, .. } => SourceChoice::Anchor(*anchor),
     }
 }
@@ -635,5 +657,15 @@ mod tests {
         assert_eq!(whole.alone(), None);
         assert_eq!(roughness.alone(), Some(Channel::Roughness));
         assert_ne!(whole.key(), roughness.key(), "a new pick draws a new orb");
+    }
+
+    #[test]
+    fn an_image_picked_for_uv_tiles_replaces_them() {
+        let tiles = Source::ImageTiles { tiles: [(1001, "a.png".to_owned()), (1002, "b.png".to_owned())].into(), normal_format: Default::default() };
+        let first = SourceChoice::Image("a.png".into());
+        let single = Source::Image { name: "a.png".into(), normal_format: Default::default() };
+
+        assert!(replaces_source(&tiles, &first, &first), "the tiles' first image picked alone replaces the tiles");
+        assert!(!replaces_source(&single, &first, &first), "the image already shown stays");
     }
 }

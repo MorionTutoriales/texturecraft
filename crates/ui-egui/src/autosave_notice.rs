@@ -1,5 +1,4 @@
-//! Tells the user when an autosave fails: the worker reports back, and one notice stays until a later
-//! autosave works, so a missing backup is not mistaken for a saved one.
+//! Reports failed autosaves.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -16,7 +15,7 @@ struct Outcome {
 pub(crate) struct AutosaveNotice {
     sender: Sender<Outcome>,
     receiver: Receiver<Outcome>,
-    /// The failure the user was last told about; cleared by an autosave that works.
+    /// The last failure shown, cleared by a complete autosave.
     shown: Option<String>,
 }
 
@@ -53,7 +52,7 @@ impl AutosaveNotice {
     }
 }
 
-/// Take in finished autosaves. A failure is announced once, however often it repeats.
+/// Take in finished autosaves. Repeated failures are announced once.
 pub(crate) fn poll(app: &mut TextureCraftApp) {
     while let Ok(Outcome { path, result }) = app.autosave_notice.receiver.try_recv() {
         let message = result.err().map(|error| trf("Autosave to {path} failed: {error}", &[("path", &path.display()), ("error", &error)]));
@@ -70,9 +69,7 @@ pub(crate) fn poll(app: &mut TextureCraftApp) {
             app.toast_sticky(message.clone());
 
             // The user's focus is elsewhere, so a screen reader hears the notice only as a live region
-            if let Some(toast) = app.toasts.last_mut() {
-                toast.announce = true;
-            }
+            app.announce_latest_toast();
         }
 
         app.autosave_notice.shown = message;

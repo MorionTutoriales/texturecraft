@@ -23,7 +23,7 @@ use craft_usd::scene::{Layer, MAX_DEPTH, PrimSpec, Prop, SceneError, Specifier, 
 use texturecraft_geom::glam::{DMat4, DQuat, DVec3, DVec4, Mat3, Mat4, Vec2, Vec3, Vec4};
 
 use super::external::below;
-use super::{Corner, MAX_MESH_FILE_BYTES, MAX_TEXTURE_BYTES, MAX_ZIP_ENTRIES, PolygonSink, RawBaseColor, RawCamera, RawMesh, lens_fov, zip_entry};
+use super::{Corner, MAX_ZIP_ENTRIES, PolygonSink, RawBaseColor, RawCamera, RawMesh, lens_fov, zip_entry};
 use crate::{FormatError, Result, malformed};
 
 pub(crate) const KIND: &str = "USD";
@@ -34,7 +34,7 @@ pub(crate) fn read(file_name: &str, bytes: &[u8]) -> Result<RawMesh> {
     crate::guard(KIND, || {
         if super::extension(file_name) == "usdz" {
             let (layer, mut package) = read_usdz(bytes)?;
-            compose(&layer, Some(&mut package as &mut dyn Assets))
+            compose(&layer, Some(&mut package))
         } else {
             compose(&read_layer(bytes)?, None)
         }
@@ -59,44 +59,15 @@ struct Package<'a> {
 }
 
 impl Package<'_> {
-    /// Entry `name`'s bytes, at most `cap` (None when missing, larger or unreadable).
-    fn read(&mut self, name: &str, cap: u64) -> Option<Vec<u8>> {
-        zip_entry(&mut self.zip, name, cap)
+    /// Entry `name`'s bytes (None when missing or unreadable).
+    fn read(&mut self, name: &str) -> Option<Vec<u8>> {
+        zip_entry(&mut self.zip, name)
     }
-}
 
-/// Where a stage's texture files come from.
-trait Assets {
-    /// The file asset path `asset` names (relative to the layer's folder), at most
-    /// [`MAX_TEXTURE_BYTES`].
-    fn asset(&mut self, asset: &str) -> Option<Vec<u8>>;
-}
-
-impl Assets for Package<'_> {
     fn asset(&mut self, asset: &str) -> Option<Vec<u8>> {
         let rel = asset.trim_start_matches("./").trim_start_matches('/');
         let path = if self.dir.is_empty() { rel.to_string() } else { format!("{}/{rel}", self.dir) };
-        self.read(&path, MAX_TEXTURE_BYTES)
-            .or_else(|| self.read(rel, MAX_TEXTURE_BYTES))
-            .or_else(|| self.read(&below(&format!("{}/{asset}", self.dir))?, MAX_TEXTURE_BYTES))
-    }
-}
-
-/// The texture files next to a loose layer, kept under their paths below its folder.
-struct Loose<'f> {
-    found: &'f mut dyn FnMut(&str) -> Option<Vec<u8>>,
-    files: Vec<(String, Vec<u8>)>,
-}
-
-impl Assets for Loose<'_> {
-    fn asset(&mut self, asset: &str) -> Option<Vec<u8>> {
-        let name = below(asset);
-        if let Some((_, data)) = self.files.iter().find(|(n, _)| Some(n) == name.as_ref()) {
-            return Some(data.clone());
-        }
-        let data = (self.found)(asset).filter(|d| d.len() as u64 <= MAX_TEXTURE_BYTES)?;
-        self.files.push((name?, data.clone()));
-        Some(data)
+        self.read(&path).or_else(|| self.read(rel)).or_else(|| self.read(&below(&format!("{}/{asset}", self.dir))?))
     }
 }
 
@@ -105,20 +76,28 @@ impl Assets for Loose<'_> {
 pub(crate) fn package(file_name: &str, bytes: &[u8], found: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Result<Option<Vec<u8>>> {
     crate::guard(KIND, || {
         let layer = read_layer(bytes)?;
-        let mut loose = Loose { found, files: Vec::new() };
+        let mut files = Vec::new();
         let mut stage = Stage::new(&layer);
-        for p in layer.prims.iter().filter(|p| p.type_name == "Material") {
-            stage.base_color(&p.name, Some(&mut loose));
+        for material in layer.prims.iter().filter(|prim| prim.type_name == "Material") {
+            let Some((_, Some(texture))) = stage.diffuse_inputs(&material.name) else { continue };
+            let Some(asset) = stage.token(&texture, "inputs:file") else { continue };
+            let name = below(asset);
+            if files.iter().any(|(path, _)| Some(path) == name.as_ref()) {
+                continue;
+            }
+
+            // The reader records warnings for unresolved references
+            if let (Some(data), Some(name)) = (found(asset), name) {
+                files.push((name, data));
+            }
         }
-        if loose.files.is_empty() {
+
+        if files.is_empty() {
             return Ok(None);
         }
-        let total = loose.files.iter().fold(bytes.len() as u64, |t, (_, d)| t.saturating_add(d.len() as u64));
-        if total > MAX_MESH_FILE_BYTES {
-            return Err(FormatError::TooLarge("the USD layer and its textures exceed 2 GiB".into()));
-        }
+
         let leaf = std::path::Path::new(file_name).file_name().and_then(|n| n.to_str()).unwrap_or("layer.usd");
-        crate::mesh_export::usd::usdz(leaf, bytes, &loose.files).map(Some)
+        crate::mesh_export::usd::usdz(leaf, bytes, &files).map(Some)
     })
 }
 
@@ -128,11 +107,13 @@ fn read_usdz(bytes: &[u8]) -> Result<(Layer, Package<'_>)> {
     if zip.len() > MAX_ZIP_ENTRIES {
         return Err(FormatError::TooLarge(format!("the usdz package has more than {MAX_ZIP_ENTRIES} entries")));
     }
+
     let name = zip.file_names().flatten().filter(|n| matches!(super::extension(n).as_str(), "usda" | "usdc" | "usd")).min_by_key(|n| zip.index_for_name(n));
     let name = name.ok_or_else(|| malformed(KIND, "the usdz package contains no USD layer"))?.into_owned();
     let dir = name.rsplit_once('/').map_or("", |(d, _)| d).to_string();
     let mut package = Package { zip, dir };
-    let data = package.read(&name, MAX_MESH_FILE_BYTES).ok_or_else(|| FormatError::TooLarge("the usdz layer is unreadable or larger than 2 GiB".into()))?;
+    let data = package.read(&name).ok_or_else(|| malformed(KIND, "the usdz layer is unreadable"))?;
+
     Ok((read_layer(&data)?, package))
 }
 
@@ -150,7 +131,7 @@ struct Stage<'a> {
 /// A composed prim: its specs, strongest first (the prim, then what it references).
 type Composed = Vec<usize>;
 
-fn compose(layer: &Layer, mut assets: Option<&mut (dyn Assets + '_)>) -> Result<RawMesh> {
+fn compose(layer: &Layer, mut assets: Option<&mut Package<'_>>) -> Result<RawMesh> {
     let mut stage = Stage::new(layer);
     for w in &layer.warnings {
         stage.sink.warn(w.clone());
@@ -163,6 +144,7 @@ fn compose(layer: &Layer, mut assets: Option<&mut (dyn Assets + '_)>) -> Result<
     names.dedup();
     let mut stage = Stage { sink: PolygonSink::default(), ..stage };
     raw.base_colors = names.iter().filter_map(|n| stage.base_color(n, assets.as_deref_mut())).collect();
+
     Ok(raw)
 }
 
@@ -238,18 +220,25 @@ impl<'a> Stage<'a> {
         Some(out)
     }
 
-    /// Base color of the Material prim named `name` (bindings name materials by their last path
-    /// element): its UsdPreviewSurface's `diffuseColor` value, or the texture of the UsdUVTexture
-    /// connected to it when `assets` holds the file (white × the texture's `scale`).
-    fn base_color(&mut self, name: &str, assets: Option<&mut (dyn Assets + '_)>) -> Option<RawBaseColor> {
+    /// Resolve the preview surface and its optional diffuse texture for import and packaging.
+    fn diffuse_inputs(&mut self, name: &str) -> Option<(Composed, Option<Composed>)> {
         let path = self.layer.prims.iter().find(|p| p.type_name == "Material" && p.name == name)?.path.clone();
         let material = self.prim_at(&path)?;
         let surface = self.connected_prim(&material, "outputs:surface").filter(|s| self.token(s, "info:id") == Some("UsdPreviewSurface"))?;
+        let texture = self.connected_prim(&surface, "inputs:diffuseColor").filter(|t| self.token(t, "info:id") == Some("UsdUVTexture"));
+
+        Some((surface, texture))
+    }
+
+    /// Base color of the Material prim named `name` (bindings name materials by their last path
+    /// element): its UsdPreviewSurface's `diffuseColor` value, or the texture of the UsdUVTexture
+    /// connected to it when `assets` holds the file (white × the texture's `scale`).
+    fn base_color(&mut self, name: &str, assets: Option<&mut Package<'_>>) -> Option<RawBaseColor> {
+        let (surface, texture) = self.diffuse_inputs(name)?;
         let rgb = |v: &[f64]| match v {
             [r, g, b, ..] => Some(Vec4::new(*r as f32, *g as f32, *b as f32, 1.0)).filter(|c| c.is_finite()),
             _ => None,
         };
-        let texture = self.connected_prim(&surface, "inputs:diffuseColor").filter(|t| self.token(t, "info:id") == Some("UsdUVTexture"));
         let image = texture.as_ref().and_then(|t| assets?.asset(self.token(t, "inputs:file")?));
         let factor = match (&image, texture) {
             (Some(_), Some(t)) => self.nums(&t, "inputs:scale").and_then(rgb).unwrap_or(Vec4::ONE),

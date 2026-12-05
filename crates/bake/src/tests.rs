@@ -464,7 +464,7 @@ fn hostile_tile_dimensions_are_rejected() {
     let bvh = Bvh::new(&mesh);
     let settings = settings(16, &[BakedMap::Position]);
 
-    for tiles in [(1 << 31, 1 << 31), (u32::MAX, u32::MAX), (MAX_TEXELS as u32, 1), (0, 1), (1, 0)] {
+    for tiles in [(1 << 31, 1 << 31), (u32::MAX, u32::MAX), (1 << 29, 1), (0, 1), (1, 0)] {
         let request = BakeRequest {
             low_base_color: &[],
             mesh: &mesh,
@@ -481,6 +481,62 @@ fn hostile_tile_dimensions_are_rejected() {
         assert!(matches!(validate(&request), Err(BakeError::Invalid(_))), "{tiles:?}");
         assert!(matches!(bake(&request, &Progress::new()), Err(BakeError::Invalid(_))), "{tiles:?}");
     }
+}
+
+#[test]
+fn supersampling_cannot_exceed_the_scanline_width() {
+    let mesh = quad();
+    let bvh = Bvh::new(&mesh);
+    let tile_side = 16;
+    let mut settings = settings(tile_side, &[BakedMap::Position]);
+    settings.common.antialiasing = texturecraft_core::BakeAntialiasing::Subsampling2x2;
+    let samples = settings.common.antialiasing.samples_per_axis();
+    let too_many_columns = u32::MAX / tile_side / samples + 1;
+    let fits = BakeRequest {
+        low_base_color: &[],
+        mesh: &mesh,
+        bvh: &bvh,
+        material: 0,
+        settings: &settings,
+        high: None,
+        cage: None,
+        skew: None,
+        cage_paint: None,
+        tiles: (too_many_columns - 1, 1),
+    };
+    for tiles in [(too_many_columns, 1), (1, too_many_columns)] {
+        let oversized = BakeRequest { tiles, ..fits };
+
+        assert!(matches!(validate(&oversized), Err(BakeError::Invalid(message)) if message.contains("supersampling")));
+        assert!(matches!(bake(&oversized, &Progress::new()), Err(BakeError::Invalid(message)) if message.contains("supersampling")));
+    }
+
+    if cfg!(target_pointer_width = "64") {
+        assert!(validate(&fits).is_ok());
+    }
+}
+
+#[test]
+fn tile_grids_are_not_capped_by_a_total_texel_count() {
+    let mesh = quad();
+    let bvh = Bvh::new(&mesh);
+    let settings = settings(16, &[BakedMap::Position]);
+
+    // 4096 × 4096 tiles of 16 texels: 2^32 texels, above the 2^27 a bake once allowed
+    let request = BakeRequest {
+        low_base_color: &[],
+        mesh: &mesh,
+        bvh: &bvh,
+        material: 0,
+        settings: &settings,
+        high: None,
+        cage: None,
+        skew: None,
+        cage_paint: None,
+        tiles: (1 << 12, 1 << 12),
+    };
+
+    assert!(validate(&request).is_ok());
 }
 
 #[test]

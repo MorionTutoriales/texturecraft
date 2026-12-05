@@ -7,7 +7,7 @@ use texturecraft_texel::TILE;
 use texturecraft_texel::dilate::DilationMap;
 
 use crate::SeamPaddingInput;
-use crate::seam_padding::{SEAM_REACH, cross_seams};
+use crate::seam_padding::{cross_seams, seam_reach};
 
 /// A texture set's padding: `flat` for every texel, with the few texels past a seam listed apart in `crossed` by row
 #[derive(Clone, Debug, PartialEq)]
@@ -23,6 +23,19 @@ pub struct PaddingMaps {
 }
 
 impl PaddingMaps {
+    /// A padding map without seam continuation.
+    pub fn from_flat(flat: DilationMap) -> Self {
+        Self { flat, crossed: Vec::new(), row_starts: Vec::new(), crossed_into: BTreeMap::new() }
+    }
+
+    /// Bytes in the dense map, sparse seam arrays, and tile-index entries.
+    pub fn bytes(&self) -> usize {
+        self.flat.src.capacity() * size_of::<u32>()
+            + self.crossed.capacity() * size_of::<(u32, u32)>()
+            + self.row_starts.capacity() * size_of::<u32>()
+            + (self.crossed_into.len() + self.crossed_into.values().map(BTreeSet::len).sum::<usize>()) * size_of::<(u32, u32)>()
+    }
+
     /// The padding for `mode`: `covered` texels of a `width × height` set padded up to `max_dist` texels inside each `block`
     pub fn new(
         mode: UvPaddingMode,
@@ -33,9 +46,10 @@ impl PaddingMaps {
         seams: Option<&SeamPaddingInput<'_>>,
     ) -> PaddingMaps {
         let flat = DilationMap::in_rectangular_blocks(covered, width, height, max_dist, block);
+        let reach = seam_reach((width, height), block);
         let crossed = seams
             .filter(|_| mode == UvPaddingMode::Space3d)
-            .map_or_else(Vec::new, |seams| cross_seams(&flat, max_dist.map_or(SEAM_REACH, |d| d.min(SEAM_REACH)), block, seams));
+            .map_or_else(Vec::new, |seams| cross_seams(&flat, max_dist.map_or(reach, |distance| distance.min(reach)), block, seams));
         let row_starts =
             if crossed.is_empty() { Vec::new() } else { (0..=height).map(|y| crossed.partition_point(|(texel, _)| *texel < y * width) as u32).collect() };
         let tile_of = |texel: u32| ((texel % width) / TILE, (texel / width) / TILE);
@@ -86,6 +100,7 @@ mod tests {
     use texturecraft_geom::{NO_TRI, TrianglePartition, UvSeam, UvSeamSide, primitives};
 
     use super::*;
+    use crate::seam_padding::SEAM_REACH;
 
     /// Two islands of one 3D edge: the left one's right side is the right one's left side
     fn two_islands() -> (Vec<bool>, Vec<UvSeam>) {
@@ -108,6 +123,7 @@ mod tests {
     fn a_flat_seam_keeps_the_last_row_within_its_reach() {
         let (width, height) = (128, 128);
         let at = |x: f32, y: f32| Vec2::new(x / width as f32, y / height as f32);
+
         // The length rounds the normalized edge slightly below one
         let near = UvSeamSide { triangle: 0, start: at(1.0, 32.5), end: at(16.25, 32.5), interior: at(1.0, 40.0) };
         let far = UvSeamSide { triangle: 1, start: at(65.0, 32.5), end: at(80.25, 32.5), interior: at(65.0, 100.0) };
@@ -125,6 +141,45 @@ mod tests {
 
         assert!(padding.source(true, 15, 0).is_some_and(|(x, _)| x >= 64), "the boundary row borrows from the far island");
         assert!(padding.source(false, 15, 0).is_some_and(|(x, _)| x < 64), "flat padding still uses the near island");
+    }
+
+    #[test]
+    fn the_reach_across_a_seam_grows_with_the_resolution() {
+        let reach = |side: u32| seam_reach((side, side), (side, side));
+
+        assert_eq!(reach(1024), reach(2048), "small sets keep the base reach");
+        assert!(reach(8192) > reach(4096) && reach(4096) > reach(2048));
+        assert_eq!(seam_reach((8192, 8192), (0, 0)), reach(8192), "no tiles: the whole side counts");
+    }
+
+    #[test]
+    fn padding_far_from_a_seam_still_continues_from_its_other_side_in_a_large_set() {
+        let (width, height) = (4096, 8);
+        let at = |x: f32, y: f32| Vec2::new(x / width as f32, y / height as f32);
+
+        // The islands share a seam between x = 108 and x = 3000
+        let left = UvSeamSide { triangle: 0, start: at(108.0, 0.0), end: at(108.0, 8.0), interior: at(100.0, 0.0) };
+        let right = UvSeamSide { triangle: 1, start: at(3000.0, 0.0), end: at(3000.0, 8.0), interior: at(3100.0, 0.0) };
+        let triangles: Vec<_> = (0..width * height)
+            .map(|index| match index % width {
+                100..=107 => 0,
+                3000..=3099 => 1,
+                _ => NO_TRI,
+            })
+            .collect();
+        let covered: Vec<_> = triangles.iter().map(|&triangle| triangle != NO_TRI).collect();
+        let seams = islands(vec![UvSeam { sides: [left, right] }], &triangles);
+
+        let padding = PaddingMaps::new(UvPaddingMode::Space3d, &covered, (width, height), None, (width, height), Some(&seams));
+
+        // More than the base reach from the seam, within the reach of this size
+        let beyond_base_reach = 108 + SEAM_REACH + SEAM_REACH / 2;
+
+        assert!(padding.source(true, beyond_base_reach, 3).is_some_and(|(x, _)| x >= 3000), "continues from the far island");
+        assert!(padding.source(false, beyond_base_reach, 3).is_some_and(|(x, _)| x < 3000), "flat padding uses the near island");
+        let beyond_reach = 108 + seam_reach((width, height), (width, height)) + SEAM_REACH;
+
+        assert!(padding.source(true, beyond_reach, 3).is_some_and(|(x, _)| x < 3000), "past the reach it falls back to the near island");
     }
 
     #[test]
