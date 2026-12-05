@@ -259,7 +259,10 @@ fn quick_mask_limits_painting() {
     assert_eq!(session.history_labels().len(), undo, "mask strokes stay out of the history");
     let overlay_size: u32 = 64;
     let rgba_bytes = (overlay_size * overlay_size * 4) as usize;
-    assert!(session.quick_mask_rgba(0, overlay_size).is_some_and(|pixels| pixels.len() == rgba_bytes), "an RGBA8 overlay of the requested size");
+    assert!(
+        session.quick_mask_rgba(0, (overlay_size, overlay_size)).is_some_and(|pixels| pixels.len() == rgba_bytes),
+        "an RGBA8 overlay of the requested size"
+    );
 
     execute(&mut session, "viewport.quickMask.edit", &Value::Null).unwrap();
     execute(&mut session, "tool.brush", &json!({"size": 6})).unwrap();

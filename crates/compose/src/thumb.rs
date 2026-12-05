@@ -37,6 +37,12 @@ pub struct ThumbImage {
     pub rgba: Vec<u8>,
 }
 
+mod thumb_output;
+pub use thumb_output::ThumbOutput;
+
+mod thumb_plan;
+pub use thumb_plan::ThumbPlan;
+
 /// The thumbnail of `target`, computed at `inp.gbuf`'s size, which must be square (use a
 /// [`THUMB_TEXELS`] G-buffer; None otherwise). None for an unknown layer or effect, a layer without that channel, or a
 /// mask that does not exist.
@@ -44,15 +50,8 @@ pub fn render(inp: &Inputs, target: ThumbTarget) -> Option<ThumbImage> {
     if inp.gbuf.width != inp.gbuf.height {
         return None;
     }
-    match target {
-        ThumbTarget::Content { layer, channel } => content(inp, layer, channel, None),
-        ThumbTarget::Mask { layer } => mask(inp, layer, None),
-        ThumbTarget::Stage { effect, channel } => {
-            let (owner, _) = inp.project.effect(effect)?;
-            let in_mask = inp.project.layers.get(&owner)?.mask.as_ref().is_some_and(|m| m.effects.iter().any(|e| e.id == effect));
-            if in_mask { mask(inp, owner, Some(effect)) } else { content(inp, owner, channel, Some(effect)) }
-        }
-    }
+
+    ThumbPlan::new(inp.project, inp.ts, target)?.render(inp)
 }
 
 /// Force the requested layer visible, retaining the stack needed by anchor readers.
@@ -85,14 +84,14 @@ fn truncate_after(list: &mut Vec<texturecraft_core::Effect>, last: LayerId) -> b
     }
 }
 
-fn content(inputs: &Inputs, layer: LayerId, channel: Channel, through_effect: Option<LayerId>) -> Option<ThumbImage> {
-    let set = inputs.project.texture_set(inputs.ts).ok()?;
+fn content_plan(project: &Project, texture_set: usize, layer: LayerId, channel: Channel, through_effect: Option<LayerId>) -> Option<ThumbPlan> {
+    let set = project.texture_set(texture_set).ok()?;
     if !set.channel_list().contains(&channel) {
         return None;
     }
 
     // An instance draws its source's effects
-    let mut cut = solo(inputs.project, inputs.ts, layer, Some(channel))?;
+    let mut cut = solo(project, texture_set, layer, Some(channel))?;
     let owner = cut.content_layer(layer)?.id;
     for id in [layer, owner] {
         let content = cut.layers.get_mut(&id)?;
@@ -106,17 +105,9 @@ fn content(inputs: &Inputs, layer: LayerId, channel: Channel, through_effect: Op
         return None;
     }
 
-    let cut_inputs = Inputs { project: &cut, preview: None, block_scales: inputs.block_scales.clone(), ..*inputs };
-    let (width, height) = (inputs.gbuf.width, inputs.gbuf.height);
-
     // Paint and fill previews retain coverage; folders composite over channel defaults
-    if !cut.layers.get(&owner)?.is_group() {
-        let flat = flatten_layer(&cut_inputs, layer, &all_tiles(width, height))?;
-        return Some(encode_flat(&flat, channel, width, height));
-    }
-
-    let comp = crate::eval::thumbnail::composite_layer(&cut_inputs, layer, channel)?;
-    Some(encode_channel(&comp, channel, inputs))
+    let output = if cut.layers.get(&owner)?.is_group() { ThumbOutput::Composite(channel) } else { ThumbOutput::Flat(channel) };
+    Some(ThumbPlan { project: cut, layer, output })
 }
 
 /// Encode the flattened (premultiplied value, coverage) tiles of `channel`: alpha is coverage.
@@ -159,8 +150,8 @@ fn display(channel: Channel, v: [f32; 3]) -> [u8; 3] {
     }
 }
 
-fn mask(inputs: &Inputs, layer: LayerId, through_effect: Option<LayerId>) -> Option<ThumbImage> {
-    let mut cut = solo(inputs.project, inputs.ts, layer, None)?;
+fn mask_plan(project: &Project, texture_set: usize, layer: LayerId, through_effect: Option<LayerId>) -> Option<ThumbPlan> {
+    let mut cut = solo(project, texture_set, layer, None)?;
     let owner = cut.mask_owner(layer);
     let mask = cut.layers.get_mut(&owner)?.mask.as_mut()?;
     mask.enabled = true;
@@ -170,9 +161,13 @@ fn mask(inputs: &Inputs, layer: LayerId, through_effect: Option<LayerId>) -> Opt
         return None;
     }
 
-    let cut_inputs = Inputs { project: &cut, preview: None, block_scales: inputs.block_scales.clone(), ..*inputs };
+    Some(ThumbPlan { project: cut, layer, output: ThumbOutput::Mask(layer) })
+}
+
+/// The gray mask of `layer` in the cut project of `inputs`
+fn mask(inputs: &Inputs, layer: LayerId) -> Option<ThumbImage> {
     let (width, height) = (inputs.gbuf.width, inputs.gbuf.height);
-    let gray = mask_image(&cut_inputs, layer, width)?;
+    let gray = mask_image(inputs, layer, width)?;
     let mut rgba = Vec::with_capacity((width * height) as usize * 4);
     for y in 0..height {
         for x in 0..width {

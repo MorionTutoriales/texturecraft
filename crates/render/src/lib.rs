@@ -20,14 +20,22 @@ pub mod cage_geometry;
 mod cage_gpu;
 pub mod displace;
 #[cfg(not(target_arch = "wasm32"))]
+mod gpu_alpha;
+pub mod gpu_aux_view;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod gpu_bake;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gpu_brush;
 pub mod gpu_composite;
 mod gpu_curvature;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod gpu_eye_depth;
 pub mod gpu_flatten;
 mod gpu_image_source;
+pub mod gpu_memory;
 mod gpu_neighbourhood;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod gpu_preview;
 pub mod gpu_quick_mask;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gpu_resize;
@@ -63,7 +71,7 @@ pub use overlay_quad::OverlayQuad;
 pub use pipeline_compile_progress::PipelineCompileProgress;
 pub use pipeline_compiles::PipelineCompiles;
 pub use renderer::{
-    COLOR_FORMAT, DEFAULT_BACKGROUND, Frame, MSAA, Renderer, Shade, UV_VIEW_MAX_ZOOM, UV_VIEW_MIN_ZOOM, ViewKind, aux_size, mask_view_extent, uv_view_scale,
+    COLOR_FORMAT, DEFAULT_BACKGROUND, Frame, MSAA, Renderer, Shade, UV_VIEW_MAX_ZOOM, UV_VIEW_MIN_ZOOM, ViewKind, aux_extent, set_shift, uv_view_scale,
 };
 pub use set_highlight::SetHighlight;
 pub use wgpu;

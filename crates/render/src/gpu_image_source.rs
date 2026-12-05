@@ -6,13 +6,14 @@ use texturecraft_compose::{
     ImageRes, ImageStore,
     pattern::{decal_axes, mesh_frame},
 };
-use texturecraft_core::{Decal, DecalFlip, FillSymmetry, Filtering, Projection, Sampling, Source};
+use texturecraft_core::{Decal, DecalFlip, FillSymmetry, Projection, Sampling};
 use texturecraft_geom::{Mesh, glam::Vec3};
 
 use crate::gpu_tile_pattern::{AtlasMips, RawPlane, TileImageAtlas};
 
 #[path = "gpu_depth_grid.rs"]
 mod depth_grid;
+pub(crate) use depth_grid::{DepthGrid, GpuProjectorDepth};
 use depth_grid::{FillGrids, depth_grids, missing_entry};
 
 pub(crate) const IMAGE_SOURCE_OPCODE: u32 = 14;
@@ -22,12 +23,18 @@ mod decal_source;
 mod image_use;
 mod material_images;
 
+pub(crate) use decal_source::DecalAlpha;
 use decal_source::DecalSource;
 pub(crate) use image_use::ImageUse;
 pub(crate) use material_images::MaterialImages;
 
 /// The word of a decal's alpha image (`composite_projection.wgsl` reads it for P1's frames)
 const DECAL_ALPHA_WORD: usize = 11;
+
+/// An alpha word with this bit names a list of alpha candidates (its count, then each image
+/// record, or this bit and a tile-image table's offset) instead of one image record
+/// (`DECAL_ALPHA_LIST` and `decal_alpha_image` in composite.wgsl)
+const DECAL_ALPHA_LIST: u32 = 0x8000_0000;
 
 /// The words of a decal that projects nothing (the built-in decal path skips it), keeping its
 /// alpha image for P1's frames

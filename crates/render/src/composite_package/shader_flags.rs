@@ -26,6 +26,11 @@ impl ShaderFlags {
         }
     }
 
+    /// These flags with the full brush package (a live clone or smudge stroke's variant)
+    pub(in super::super) fn with_brush(self) -> Self {
+        Self { brush: true, ..self }
+    }
+
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(in super::super) const ALL: Self =
         Self { projection: true, projection_uv_images: false, point: true, stack: true, lighting: true, brush: true, udim: true };

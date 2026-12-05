@@ -163,12 +163,14 @@ impl Session {
 
         let view_proj = self.camera.view_proj(size.x / size.y);
         let points = self.mesh.positions.iter().map(|position| screen_point(view_proj, *position, size)).collect();
-        let depth = if self.tool.fill_visible_only {
-            Some(EyeDepth::try_rasterize(&self.shown_mesh(), &self.camera, size.x as u32, size.y as u32, true, |_| true).map_err(EngineError::Other)?)
-        } else {
-            None
-        };
-
+        let depth = self
+            .tool
+            .fill_visible_only
+            .then(|| {
+                crate::depth_device::eye_depth(self.depth_device.as_deref(), &self.shown_mesh(), &self.camera, (size.x as u32, size.y as u32), true, &|_| true)
+            })
+            .transpose()
+            .map_err(EngineError::Other)?;
         Ok((points, depth))
     }
 

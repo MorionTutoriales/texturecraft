@@ -51,7 +51,14 @@ const PACKAGE_SLOTS: usize = 48;
 /// `whole_rect`), after the package vec4s.
 pub(super) const WHOLE_SET: usize = PACKAGE_SLOTS + 8 * 4;
 /// Words of the band uniform.
-pub(super) const UNIFORM_WORDS: usize = MASK_VIEW + 4;
+pub(super) const UNIFORM_WORDS: usize = INPUTS + 4;
+/// Tiling (`inputs` in composite.wgsl, `BandedInputs`): the first set row of the UV surface and
+/// coverage inputs, the first bake row, the bake rows per block (0: the whole bake) and the
+/// bake's full height.
+pub(super) const INPUTS: usize = THUMB + 4;
+/// A layer thumbnail's output (`thumb` in composite.wgsl, `CompositeProgram::set_thumbnail`):
+/// the channel's destination slot and its display encoding.
+pub(super) const THUMB: usize = MASK_VIEW + 4;
 /// The lit Base Color's mask views (`mask_view` in composite.wgsl, `FilterPlan::add_lit_mask_views`).
 pub(super) const MASK_VIEW: usize = WHOLE_COMPACT + 4;
 /// The whole-set pre-pass's compact slots (`whole_compact` in composite.wgsl): the first stage
@@ -225,6 +232,7 @@ pub(super) fn write_band_uniform(program: &CompositeProgram, values: &mut [u32; 
     for (target, slot) in values[PACKAGE_SLOTS..].as_chunks_mut::<4>().0.iter_mut().zip(slots) {
         *target = slot;
     }
+    values[THUMB..THUMB + 3].copy_from_slice(&program.thumb[1..4]);
 }
 
 #[path = "composite_package/shader_flags.rs"]

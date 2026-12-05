@@ -348,11 +348,11 @@ fn instances_preview_the_source_content_and_inherited_mask() {
     let mut session = session();
     let stack = stack(&mut session);
     let instance = id(execute(&mut session, "layer.instance", &json!({"layer": stack.layer.0})).unwrap(), "layer");
-    let snapshot = ThumbSnapshot::new(&session, 0, &mut GbufCache::default()).unwrap();
+    let snapshot = ThumbSnapshot::new(&session, 0, &mut GbufCache::default(), None).unwrap();
 
     for channel in [Channel::BaseColor, Channel::Roughness] {
-        let source = snapshot.render(ThumbTarget::Content { layer: stack.layer, channel }).unwrap();
-        let preview = snapshot.render(ThumbTarget::Content { layer: instance, channel });
+        let source = snapshot.render(ThumbTarget::Content { layer: stack.layer, channel }).unwrap().unwrap();
+        let preview = snapshot.render(ThumbTarget::Content { layer: instance, channel }).unwrap();
 
         assert!(preview == Some(source), "the instance inherits {channel:?} from its source");
     }
@@ -377,14 +377,14 @@ fn thumbnails_keep_anchor_inputs_from_lower_layers() {
     execute(&mut session, "layer.fill.set", &json!({"channel": "roughness", "anchor": anchor.0, "anchorChannel": "height"})).unwrap();
     execute(&mut session, "mask.add.black", &Value::Null).unwrap();
     let mask_effect = id(execute(&mut session, "effect.add.fill", &json!({"anchor": anchor.0, "anchorChannel": "height"})).unwrap(), "effect");
-    let snapshot = ThumbSnapshot::new(&session, 0, &mut GbufCache::default()).unwrap();
+    let snapshot = ThumbSnapshot::new(&session, 0, &mut GbufCache::default(), None).unwrap();
 
     for target in [
         ThumbTarget::Content { layer, channel: Channel::Roughness },
         ThumbTarget::Mask { layer },
         ThumbTarget::Stage { effect: mask_effect, channel: Channel::BaseColor },
     ] {
-        let image = snapshot.render(target).unwrap();
+        let image = snapshot.render(target).unwrap().unwrap();
         let pixel = image.rgba.as_chunks::<4>().0.iter().find(|pixel| pixel[3] == 255).unwrap();
 
         assert!((i32::from(pixel[0]) - 64).abs() <= 1, "{target:?} must read the lower anchor's 0.25, got {pixel:?}");
@@ -398,9 +398,9 @@ fn folder_thumbnails_keep_anchors_outside_the_folder() {
     let (mut session, anchor, layer) = anchor_stack();
     execute(&mut session, "layer.fill.set", &json!({"channel": "roughness", "anchor": anchor.0, "anchorChannel": "height"})).unwrap();
     let folder = id(execute(&mut session, "layer.group", &json!({"layer": layer.0})).unwrap(), "layer");
-    let snapshot = ThumbSnapshot::new(&session, 0, &mut GbufCache::default()).unwrap();
+    let snapshot = ThumbSnapshot::new(&session, 0, &mut GbufCache::default(), None).unwrap();
 
-    let image = snapshot.render(ThumbTarget::Content { layer: folder, channel: Channel::Roughness }).unwrap();
+    let image = snapshot.render(ThumbTarget::Content { layer: folder, channel: Channel::Roughness }).unwrap().unwrap();
     let pixel = image.rgba.as_chunks::<4>().0.iter().find(|pixel| pixel[3] == 255).unwrap();
 
     assert!((i32::from(pixel[0]) - 64).abs() <= 1, "the folder must read the external anchor's 0.25, got {pixel:?}");
@@ -423,10 +423,10 @@ fn effect_only_anchor_reads_keep_the_lower_stack() {
             execute(&mut session, "effect.set", &json!({"effect": effect.0, "anchor": anchor.0, "anchorChannel": "height"})).unwrap();
         }
         let target = if target_kind == "content" { ThumbTarget::Content { layer, channel: Channel::Roughness } } else { ThumbTarget::Mask { layer } };
-        let snapshot = ThumbSnapshot::new(&session, 0, &mut GbufCache::default()).unwrap();
+        let snapshot = ThumbSnapshot::new(&session, 0, &mut GbufCache::default(), None).unwrap();
 
         for target in [target, ThumbTarget::Stage { effect, channel: Channel::Roughness }] {
-            let image = snapshot.render(target).unwrap();
+            let image = snapshot.render(target).unwrap().unwrap();
             let pixel = image.rgba.as_chunks::<4>().0.iter().find(|pixel| pixel[3] == 255).unwrap();
 
             assert!((i32::from(pixel[0]) - 64).abs() <= 1, "{target_kind} {target:?} must read the lower anchor's 0.25, got {pixel:?}");

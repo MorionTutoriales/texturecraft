@@ -169,7 +169,7 @@ fn decal_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f
         return vec4(0.0);
     }
 
-    let alpha_image = srgb[frame + 11u];
+    let alpha_image = decal_alpha_image(srgb[frame + 11u], uv);
     let sample_uv = select(decal.xy, uv, layer.ids.y == 15u);
     if alpha_image != MISSING_IMAGE {
         let sampled = material_image_at(alpha_image, decal.xy);

@@ -13,6 +13,8 @@ pub(super) struct PipelineFeatures {
     pub(super) authored_images: bool,
     pub(super) built_in_image_fills: bool,
     pub(super) mask_preview: bool,
+    // A layer thumbnail's output mode (`CompositeProgram::set_thumbnail`), 0 for none
+    pub(super) thumb: u32,
     pub(super) extended_blend_modes: bool,
     pub(super) generators: bool,
     // P1: an operation on the wear, section or light controls
@@ -37,11 +39,17 @@ pub(super) struct PipelineFeatures {
 }
 
 impl PipelineFeatures {
+    /// These features with the full brush package (`composite_brush.wgsl`)
+    pub(super) fn with_brush(self) -> Self {
+        Self { packages: self.packages.with_brush(), ..self }
+    }
+
     pub(super) fn of(program: &CompositeProgram) -> Self {
         let mut features = Self {
             material_underlay: program.underlay.is_some(),
             authored_images: !program.material_images.is_empty(),
             mask_preview: program.is_mask_preview(),
+            thumb: program.thumb[0],
             spatial: !program.filters.stages.is_empty(),
             packages: ShaderFlags::of(program),
             capture: program.micro.is_capture(),
@@ -211,7 +219,7 @@ impl PipelineFeatures {
         .join("\n")
     }
 
-    pub(super) fn constants(self, grouped: bool) -> [(&'static str, f64); 9] {
+    pub(super) fn constants(self, grouped: bool) -> [(&'static str, f64); 10] {
         [
             ("enable_authored_images", f64::from(u8::from(self.built_in_image_fills))),
             ("enable_generators", f64::from(u8::from(self.generators))),
@@ -222,6 +230,7 @@ impl PipelineFeatures {
             ("composite_mask_preview", f64::from(u8::from(self.mask_preview))),
             ("enable_extended_blend_modes", f64::from(u8::from(self.extended_blend_modes))),
             ("composite_capture", f64::from(u8::from(self.capture))),
+            ("composite_thumb", f64::from(self.thumb)),
         ]
     }
 }

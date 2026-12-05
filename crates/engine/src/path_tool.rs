@@ -1321,7 +1321,7 @@ impl Session {
 
             let path = SurfacePath::new(context, &points, &corners, closed, &hidden_materials);
             let samples = path.first().into_iter().chain(path.segments(STEP_PX).flat_map(|(_, samples)| samples));
-            return Ok(json!({ "stamps": self.stroke_surface_points(samples, viewport, path.all_visible())? }));
+            return Ok(json!({ "stamps": self.stroke_surface_points(samples, viewport)? }));
         }
 
         let (points, corners): (Vec<Vec2>, Vec<bool>) =

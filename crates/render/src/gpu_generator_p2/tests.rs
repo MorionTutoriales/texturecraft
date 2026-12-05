@@ -242,7 +242,7 @@ fn micro_map_binding_limits_decline_before_creating_the_layout() {
 }
 
 #[test]
-fn micro_map_budget_includes_the_metadata_row() {
+fn micro_map_size_includes_the_metadata_row() {
     let (device, queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor { required_limits: wgpu::Limits::default(), ..Default::default() });
     let placeholder = super::empty_maps(&device);
     let mut project = Project::new("Micro texture budget", "builtin:plane");
@@ -256,7 +256,8 @@ fn micro_map_budget_includes_the_metadata_row() {
         occlusion: false,
     };
     program.micro.requests = vec![request; 2];
-    const BAKE_SIDE: u32 = 4096;
+    // The default limits' largest side: the metadata row needs one more
+    const BAKE_SIDE: u32 = 8192;
     let mut maps = std::array::from_fn(|_| None);
     maps[2] = Some(Arc::new(vec![0.0]));
     let mut heights = [0; super::super::SEPARATE_MAPS];
@@ -266,8 +267,8 @@ fn micro_map_budget_includes_the_metadata_row() {
 
     let result = super::MicroGpu::maps(&mut gpu, (&device, &queue), (0, true), &program, (&placeholder, &[]));
 
-    assert!(matches!(result, Err(error) if error.contains("map memory budget")));
-    assert!(gpu.is_none(), "an over-budget map also skips layout creation");
+    assert!(matches!(result, Err(error) if error.contains("texture dimensions")));
+    assert!(gpu.is_none(), "an oversized map also skips layout creation");
 }
 
 /// A micro height read from an anchor point matches the CPU: the anchor's height under the
@@ -362,6 +363,7 @@ fn a_live_brush_declines_gpu_micro_height_anchor_captures() {
         erase: false,
         alpha: alpha.create_view(&Default::default()),
         stencil: None,
+        carried: Default::default(),
     };
 
     let material = super::CompositeProgram::try_compile_with_brush(&project, &pixels, 0, None, Some(brush.clone()));

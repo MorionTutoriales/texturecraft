@@ -1,12 +1,15 @@
 //! A bounded, disposable material image for a viewport with a cold composite.
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use texturecraft_compose::{BakedMaps, Composite, DisplayKind, Inputs, all_tiles, composite_tiles, kinds_for, tile_bytes};
-use texturecraft_core::{AoMixing, Channel};
-use texturecraft_geom::UvGBuffer;
+use texturecraft_compose::{BakedMaps, Composite, DisplayKind, ImageStore, Inputs, PixelStore, all_tiles, composite_tiles, kinds_for, tile_bytes};
+use texturecraft_core::{AoMixing, Channel, Project};
+use texturecraft_geom::{Mesh, UvGBuffer};
 use texturecraft_texel::TILE;
 
 use crate::Session;
+use crate::composite_device::{CompositeDevice, CompositeJob};
+use crate::gpu_failure::GpuFailure;
 
 /// Packed display maps, sampled across the entire atlas before full-size tiles arrive.
 pub struct MaterialOverview {
@@ -14,59 +17,37 @@ pub struct MaterialOverview {
     pub maps: Vec<(DisplayKind, Vec<u8>)>,
 }
 
+mod overview_snapshot;
+pub use overview_snapshot::OverviewSnapshot;
+
 impl Session {
     /// Evaluate the ordinary material stack on a small UV grid, sharing its source pixels,
     /// images and bakes. This never enters a paint, undo or export cache.
     pub fn material_overview(&self, ts: usize, max_edge: u32) -> Option<MaterialOverview> {
+        self.overview_snapshot(ts, max_edge)?.on_cpu()
+    }
+
+    /// What [`Self::material_overview`] reads, owned: render it on another thread
+    pub fn overview_snapshot(&self, ts: usize, max_edge: u32) -> Option<OverviewSnapshot> {
         let set = self.doc.project.texture_sets.get(ts)?;
         let (w, h) = set.size();
         let limit = max_edge.clamp(TILE, 256);
-        let mut step = 1;
-        while w.max(h) / step > limit {
-            step *= 2;
+        let mut shift = 0;
+        while w.max(h) >> shift > limit {
+            shift += 1;
         }
-        let (width, height) = ((w / step).max(1), (h / step).max(1));
         let cache = self.caches.get(ts)?;
-        let source = &cache.gbuf;
-
-        // Reuse the full UV raster to avoid traversing the mesh again for an overview
-        let positions = (0..height).flat_map(|y| {
-            (0..width).map(move |x| {
-                let sx = ((x as u64 * 2 + 1) * w as u64 / (2 * width as u64)) as usize;
-                let sy = ((y as u64 * 2 + 1) * h as u64 / (2 * height as u64)) as usize;
-                sy * w as usize + sx
-            })
-        });
-        let (tri, bary) =
-            positions.map(|i| (source.tri.get(i).copied().unwrap_or(texturecraft_geom::NO_TRI), source.bary.get(i).copied().unwrap_or_default())).unzip();
-        let gbuf = Arc::new(UvGBuffer { width, height, tri, bary, overlaps: 0, shared_surfaces: false });
-        let empty = BakedMaps::default();
-        let baked = self.doc.baked.get(&ts).unwrap_or(&empty);
-        let channels = set.channel_list();
-        let project = self.solo_view();
-        let scales = set.block_scales().at_reduced_resolution(step);
-        let inputs = Inputs {
-            project: project.as_ref().unwrap_or(&self.doc.project),
+        Some(OverviewSnapshot {
             ts,
-            mesh: &self.mesh,
-            gbuf: &gbuf,
-            pixels: &self.doc.pixels,
-            baked,
-            block_scales: scales.clone(),
-            preview: None,
-            images: &self.images,
-            bounds: self.mesh.bounds(),
-        };
-        let mut composite = Composite { block_scales: scales, ..Composite::with_size(&channels, width, height) };
-        let tiles = all_tiles(width, height);
-        composite_tiles(&inputs, &mut composite, &tiles);
-        let (block_width, block_height) = set.block_size();
-        let block = ((block_width / step).max(1), (block_height / step).max(1));
-        let has_coverage = gbuf.tri.iter().any(|&triangle| triangle != texturecraft_geom::NO_TRI);
-        let padding = crate::session::DisplayPadding::new(&self.mesh, set, &gbuf, has_coverage, block);
-        padding.apply_to_tiles(&mut composite, &tiles);
-        let maps = pack_overview(&composite, baked, set.ao_mixing, &channels, &tiles);
-        Some(MaterialOverview { size: (width, height), maps })
+            shift,
+            project: self.solo_view().unwrap_or_else(|| self.doc.project.clone()),
+            pixels: self.doc.pixels.clone(),
+            baked: self.doc.baked.get(&ts).cloned().unwrap_or_default(),
+            images: self.images.clone(),
+            mesh: self.mesh.clone(),
+            gbuf: cache.gbuf.clone(),
+            padding: cache.dilation.mixed_coverage(),
+        })
     }
 }
 

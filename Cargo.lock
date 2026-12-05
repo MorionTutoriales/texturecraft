@@ -6143,6 +6143,7 @@ dependencies = [
  "chrono",
  "craft-usd",
  "epaint_default_fonts",
+ "half",
  "image",
  "log",
  "processkit",

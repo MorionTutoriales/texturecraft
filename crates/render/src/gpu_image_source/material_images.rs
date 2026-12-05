@@ -1,6 +1,6 @@
 use super::{
-    Arc, AtlasMips, Decal, DecalSource, FillGrids, FillSymmetry, Filtering, ImageRes, ImageStore, ImageUse, Mesh, Projection, RawPlane, Sampling, Source,
-    TileImageAtlas, Vec3, decal_words, depth_grids, mesh_frame, missing_entry, unplaced_decal_words,
+    Arc, AtlasMips, DECAL_ALPHA_LIST, Decal, DecalAlpha, DecalSource, FillGrids, FillSymmetry, ImageRes, ImageStore, ImageUse, Mesh, Projection, RawPlane,
+    Sampling, TileImageAtlas, Vec3, decal_words, depth_grids, mesh_frame, missing_entry, unplaced_decal_words,
 };
 
 #[derive(Debug, Default)]
@@ -35,16 +35,9 @@ impl MaterialImages {
         index
     }
 
-    /// A frame and the images whose alpha it reads, sampled with the fill's `sampling`: Bilinear
-    /// HQ reads the alpha's halved levels.
-    pub(crate) fn register_decal<'a>(&mut self, frame: Decal, sources: impl Iterator<Item = &'a Source>, sampling: Sampling) -> u32 {
-        let usage = if sampling.filtering == Filtering::BilinearHq { ImageUse::MipmappedAlpha } else { ImageUse::Material };
-        let alpha_images = sources
-            .filter_map(|source| match source {
-                Source::Image { name, .. } => Some(self.register_image(name, usage)),
-                _ => None,
-            })
-            .collect();
+    /// A frame and the images whose alpha crops it (`alpha_images`, the first one there at a
+    /// texel).
+    pub(crate) fn register_decal(&mut self, frame: Decal, alpha_images: Vec<DecalAlpha>) -> u32 {
         let decal = DecalSource { frame, alpha_images };
         if let Some(index) = self.decals.iter().position(|existing| *existing == decal) {
             return index as u32;
@@ -119,11 +112,11 @@ impl MaterialImages {
     /// The mesh the program composites: its frame, and the depth grids of the depth-culled
     /// fills, one raw plane per distinct grid. Called by `CompositeProgram::set_surface_inputs`
     /// before the atlas reads [`Self::raw_planes`].
-    pub(crate) fn set_surface(&mut self, mesh: &Arc<Mesh>) {
-        self.mesh_frame = Some(mesh_frame(mesh.bounds()));
+    pub(crate) fn set_surface(&mut self, mesh: &Arc<Mesh>, bounds: (Vec3, Vec3)) {
+        self.mesh_frame = Some(mesh_frame(bounds));
         let requests: Vec<_> = self.depths.iter().map(|(projection, symmetry, _)| (projection.clone(), *symmetry)).collect();
         let mut planes: Vec<RawPlane> = Vec::new();
-        let grids = depth_grids(mesh, &requests)
+        let grids = depth_grids(mesh, bounds, &requests)
             .into_iter()
             .map(|grids| {
                 let grids = grids?;
@@ -131,8 +124,8 @@ impl MaterialImages {
                     .iter()
                     .map(|grid| {
                         let grid = grid.as_ref()?;
-                        let index = planes.iter().position(|plane| Arc::ptr_eq(&plane.texels, &grid.plane.texels)).unwrap_or_else(|| {
-                            planes.push(grid.plane.clone());
+                        let index = planes.iter().position(|plane| Arc::ptr_eq(&plane.texels, &grid.identity)).unwrap_or_else(|| {
+                            planes.push(grid.plane());
                             planes.len() - 1
                         });
                         Some(index)
@@ -150,22 +143,32 @@ impl MaterialImages {
         self.mesh_frame
     }
 
-    pub(crate) fn append_words(&self, words: &mut Vec<u32>, atlas: Option<&TileImageAtlas>, mesh: Option<&Mesh>) -> (Vec<u32>, Vec<u32>) {
+    pub(crate) fn append_words(&self, words: &mut Vec<u32>, atlas: Option<&TileImageAtlas>, has_surface: bool) -> (Vec<u32>, Vec<u32>) {
         let entry_offsets: Vec<u32> =
             atlas.map_or_else(Vec::new, |atlas| self.atlas.iter().enumerate().map(|(index, (image, _))| atlas.append_rgba(words, index, image.srgb)).collect());
         let image_offsets: Vec<_> = (0..self.names.len())
             .map(|slot| self.entries.get(slot).copied().flatten().and_then(|entry| entry_offsets.get(entry).copied()).unwrap_or(u32::MAX))
             .collect();
-        let normalization = mesh.map(|mesh| {
-            let (lo, hi) = mesh.bounds();
-            ((lo + hi) * 0.5, ((hi - lo).length() * 0.5).max(1e-4))
-        });
+        let normalization = self.mesh_frame.filter(|_| has_surface);
         let decal_offsets = self
             .decals
             .iter()
             .map(|decal| {
+                let image = |slot: u32| image_offsets.get(slot as usize).copied().unwrap_or(u32::MAX);
+                let alpha = if decal.alpha_images.iter().all(|alpha| matches!(alpha, DecalAlpha::Image(_))) {
+                    let mut images = decal.alpha_images.iter().filter_map(|alpha| if let DecalAlpha::Image(slot) = alpha { Some(image(*slot)) } else { None });
+                    images.find(|&offset| offset != u32::MAX).unwrap_or(u32::MAX)
+                } else {
+                    // One image per UV tile: the shader finds the first image there at each texel
+                    let list = words.len() as u32;
+                    words.push(decal.alpha_images.len() as u32);
+                    words.extend(decal.alpha_images.iter().map(|alpha| match *alpha {
+                        DecalAlpha::Image(slot) => image(slot),
+                        DecalAlpha::Tiles(table) => DECAL_ALPHA_LIST | table,
+                    }));
+                    DECAL_ALPHA_LIST | list
+                };
                 let offset = words.len() as u32;
-                let alpha = decal.alpha_images.iter().map(|&slot| image_offsets[slot as usize]).find(|&offset| offset != u32::MAX).unwrap_or(u32::MAX);
                 words.extend(normalization.map_or_else(|| unplaced_decal_words(alpha), |(center, radius)| decal_words(&decal.frame, alpha, center, radius)));
                 offset
             })

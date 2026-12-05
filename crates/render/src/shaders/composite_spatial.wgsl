@@ -161,7 +161,7 @@ fn prepare_filter(@builtin(global_invocation_id) id: vec3<u32>) {
         let mask = anchor_mask || (!capture && !generator && (flags & 0x80000000u) != 0u);
         var triangle = 0xffffffffu;
         if (capture || anchor_mask) && (params.coverage.w & GEOMETRY_MASKS) != 0u {
-            triangle = textureLoad(surface_uv, vec2<i32>(pixel), 0).x;
+            triangle = textureLoad(surface_uv, surface_texel(pixel), 0).x;
         }
         if generator {
             generator_second_stage = (flags & SECOND_GENERATOR_STAGE) != 0u;

@@ -42,7 +42,7 @@ impl ResizeReplays {
         self,
         pixels: &mut PixelStore,
         replays: &mut StrokeReplays,
-        gbuf: &UvGBuffer,
+        gbuf: &Arc<UvGBuffer>,
         scene: &ReplayScene<'_>,
         progress: &Progress,
     ) -> Result<usize> {

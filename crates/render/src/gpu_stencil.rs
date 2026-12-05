@@ -19,20 +19,30 @@ const UPLOAD_ROWS_PER_WRITE: u32 = 64;
 pub struct GpuStencil {
     pub(crate) image: wgpu::TextureView,
     pub(crate) uniforms: wgpu::Buffer,
+    /// The Projection tool paints the image's colors; any other tool paints through its gray
+    pub(crate) colors: bool,
 }
 
+/// How the shader reads the image (`rotation_flags.w` in stencil_projection.wgsl)
+#[cfg(not(target_arch = "wasm32"))]
+const STENCIL_RAW: f32 = 0.0;
+#[cfg(not(target_arch = "wasm32"))]
+const STENCIL_SRGB: f32 = 1.0;
+#[cfg(not(target_arch = "wasm32"))]
+const STENCIL_MASK: f32 = 2.0;
+
 impl GpuStencil {
-    fn from_placement(device: &wgpu::Device, image: wgpu::TextureView, placement: Placement) -> Self {
+    fn from_placement(device: &wgpu::Device, image: wgpu::TextureView, placement: Placement, colors: bool) -> Self {
         let uniforms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tc_stencil_placement"),
             contents: bytemuck::bytes_of(&placement),
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        Self { image, uniforms }
+        Self { image, uniforms, colors }
     }
 
     pub(crate) fn empty(device: &wgpu::Device) -> Self {
-        Self::from_placement(device, image_texture(device, 1, 1).create_view(&Default::default()), Placement::zeroed())
+        Self::from_placement(device, image_texture(device, 1, 1).create_view(&Default::default()), Placement::zeroed(), true)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -46,9 +56,19 @@ impl GpuStencil {
         let placement = Placement {
             view_proj: (stencil.view_proj * world).to_cols_array_2d(),
             center_half: [x, y, w.max(1e-6), h.max(1e-6)],
-            rotation_flags: [sin, cos, u32::from(stencil.tile) as f32, u32::from(stencil.image.srgb) as f32],
+            rotation_flags: [sin, cos, u32::from(stencil.tile) as f32, read_mode(stencil)],
         };
-        Self::from_placement(device, image, placement)
+        Self::from_placement(device, image, placement, stencil.colors)
+    }
+}
+
+/// A mask stencil reads the stored values; colors are linearized from sRGB images
+#[cfg(not(target_arch = "wasm32"))]
+fn read_mode(stencil: &Stencil) -> f32 {
+    match (stencil.colors, stencil.image.srgb) {
+        (false, _) => STENCIL_MASK,
+        (true, true) => STENCIL_SRGB,
+        (true, false) => STENCIL_RAW,
     }
 }
 

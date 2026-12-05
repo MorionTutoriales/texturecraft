@@ -15,7 +15,9 @@ mod recorded_paint;
 mod recorded_target;
 mod recorded_uv_dab;
 mod replay_archive;
+mod replay_dabs;
 mod replay_pack;
+mod replay_painter;
 mod replay_scene;
 mod replay_visibility;
 mod resize_replays;
@@ -104,11 +106,47 @@ fn ordinary_set(project: &Project, target: PaintTarget) -> Option<(usize, usize)
 
 #[cfg(test)]
 mod tests {
+    mod tile_brush;
+    use tile_brush::TileBrush;
+    mod tile_stroke;
+    use tile_stroke::TileStroke;
+
     use serde_json::json;
     use texturecraft_core::Channel;
     use texturecraft_geom::{glam::Vec2, primitives};
 
     use crate::{Session, execute};
+
+    /// A resize repaints recorded strokes through the brush device; its error fails the resize
+    /// (no CPU repaint), and without a device the CPU repaints them
+    #[test]
+    fn recorded_strokes_repaint_through_the_brush_device() {
+        for device in [None, Some(false), Some(true)] {
+            let mut session = Session::new_project("Device replay", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+            execute(&mut session, "layer.add.paint", &json!({})).unwrap();
+            execute(&mut session, "tool.material", &json!({"channel": "baseColor", "solo": true, "color": [1.0, 0.0, 0.0]})).unwrap();
+            session.begin_stroke_uv(Vec2::new(0.25, 0.5), 1.0).unwrap();
+            session.continue_stroke_uv(Vec2::new(0.3, 0.5), 1.0);
+            session.end_stroke().unwrap();
+            let layer = session.selected_layer().unwrap();
+            session.brush_device =
+                device.map(|fail| crate::brush_device::BrushBackend { device: std::sync::Arc::new(TileBrush { fail }), surface: std::sync::Weak::new() });
+
+            let resized = session.resize_task(0, 256).unwrap().run(&texturecraft_bake::Progress::new());
+
+            if device == Some(true) {
+                let error = resized.err().map(|error| error.to_string()).unwrap_or_default();
+                assert!(error.contains("The GPU reported an error in a test"), "{error}");
+                continue;
+            }
+
+            session.apply_resize(resized.unwrap()).unwrap();
+
+            // The tile corner lies beyond the brush: only the device's full tile paints it
+            let corner = session.doc.pixels.layer(layer, Channel::BaseColor).unwrap().get(126, 190);
+            assert_eq!(corner.iter().any(|&value| value != 0), device.is_some(), "device {device:?}: {corner:?}");
+        }
+    }
 
     #[test]
     fn a_mask_stroke_painting_a_mask_image_is_not_recorded() {

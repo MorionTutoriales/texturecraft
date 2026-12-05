@@ -522,7 +522,9 @@ pub(crate) struct ActiveStroke {
     /// The commit's destination tiles, copied as the stroke reaches them.
     pub staging: texturecraft_paint::Staging,
     pub device: Option<Box<dyn crate::brush_device::DeviceStroke>>,
-    pub device_uv_stamps: Vec<texturecraft_paint::UvStamp>,
+    /// The GPU brush's error: the stroke paints nothing more and its commit fails with it
+    /// (the CPU does not redo GPU work).
+    pub device_error: Option<String>,
     pub(crate) replay: Option<crate::stroke_replay::PaintPlacement>,
 }
 
@@ -570,6 +572,10 @@ pub fn stroke_template(tool: Tool, on_mask: bool) -> &'static str {
 
 pub struct Session {
     pub brush_device: Option<crate::brush_device::BrushBackend>,
+    /// Rasterizes the paint camera's depth on the GPU (None: in software)
+    pub depth_device: Option<Arc<dyn crate::depth_device::DepthDevice>>,
+    /// Composites the orb previews on the GPU (None: on the CPU)
+    pub composite_device: Option<Arc<dyn crate::composite_device::CompositeDevice>>,
     /// Flattens layers and folders on the GPU while set (see [`crate::flatten_device`])
     pub flatten_device: Option<Arc<dyn crate::flatten_device::FlattenDevice>>,
     pub doc: Document,
@@ -700,6 +706,8 @@ impl Session {
 
         Ok(Session {
             brush_device: None,
+            depth_device: None,
+            composite_device: None,
             flatten_device: None,
             doc,
             mesh_id: next_mesh_id(),
@@ -1716,28 +1724,35 @@ impl Session {
         Some(gray.iter().flat_map(|g| [*g, *g, *g, 255]).collect())
     }
 
-    /// The image resource of the "Other..." view as `size` x `size` RGBA8 pixels over the UV square (stretched, bilinear,
-    /// values as stored; HDR values clamp to 1). Returns None for a missing image, excessive
-    /// resolution or allocation failure.
-    pub fn image_view_rgba(&self, size: u32) -> Option<Vec<u8>> {
-        if size > texturecraft_core::MAX_RESOLUTION {
+    /// The image resource of the "Other..." view as RGBA8 pixels at `extent` (width, height) over
+    /// the UV square (stretched, bilinear, values as stored; HDR values clamp to 1). Returns None
+    /// for a missing image, excessive resolution or allocation failure. Where layers composite on
+    /// the GPU, the renderer draws this view itself (`AuxSource::Image`).
+    pub fn image_view_rgba(&self, extent: (u32, u32)) -> Option<Vec<u8>> {
+        // A legal UV atlas can be wider or taller than a single block
+        if extent.0.max(extent.1) > texturecraft_core::MAX_RESOLUTION
+            && !self.doc.project.texture_sets.iter().any(|set| {
+                let (width, height) = set.size();
+                extent.0 <= width && extent.1 <= height
+            })
+        {
             return None;
         }
 
         let image = self.images.get(self.view_image.as_deref()?)?;
         let (width, height) = (image.width.max(1) as usize, image.height.max(1) as usize);
         width.checked_mul(height)?;
-        let size = size.max(1) as usize;
+        let (columns, rows) = (extent.0.max(1) as usize, extent.1.max(1) as usize);
         let fallback = [0.0, 0.0, 0.0, 1.0];
         let texel = |x: usize, y: usize| image.rgba.get(y.min(height - 1) * width + x.min(width - 1)).copied().unwrap_or(fallback);
         let mut out = Vec::new();
-        out.try_reserve_exact(size * size * 4).ok()?;
+        out.try_reserve_exact(columns.checked_mul(rows)?.checked_mul(4)?).ok()?;
 
-        for y in 0..size {
-            let v = ((y as f32 + 0.5) / size as f32 * height as f32 - 0.5).max(0.0);
+        for y in 0..rows {
+            let v = ((y as f32 + 0.5) / rows as f32 * height as f32 - 0.5).max(0.0);
             let (y0, fy) = (v.floor() as usize, v.fract());
-            for x in 0..size {
-                let u = ((x as f32 + 0.5) / size as f32 * width as f32 - 0.5).max(0.0);
+            for x in 0..columns {
+                let u = ((x as f32 + 0.5) / columns as f32 * width as f32 - 0.5).max(0.0);
                 let (x0, fx) = (u.floor() as usize, u.fract());
                 let (a, b, c, d) = (texel(x0, y0), texel(x0 + 1, y0), texel(x0, y0 + 1), texel(x0 + 1, y0 + 1));
                 for k in 0..3 {

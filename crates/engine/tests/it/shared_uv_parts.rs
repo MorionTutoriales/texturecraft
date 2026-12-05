@@ -79,7 +79,7 @@ fn a_stroke_on_either_part_sharing_uvs_paints_the_shared_texels() {
 }
 
 #[test]
-fn overlapping_world_strokes_use_the_cpu_even_when_a_brush_device_is_available() {
+fn overlapping_world_strokes_start_the_brush_device() {
     let mut session = session(two_walls_sharing_uvs());
     let device_starts = Arc::new(AtomicUsize::new(0));
     session.brush_device = Some(BrushBackend { device: Arc::new(BrushStartCounter(device_starts.clone())), surface: Arc::downgrade(&session.caches[0].gbuf) });
@@ -89,12 +89,12 @@ fn overlapping_world_strokes_use_the_cpu_even_when_a_brush_device_is_available()
     execute(&mut session, "tool.stroke", &json!({"points": [[pixel.x, pixel.y]]})).unwrap();
     session.update();
 
-    assert_eq!(device_starts.load(Ordering::Relaxed), 0, "the owner-only device must not start a shared-UV world stroke");
-    assert!(red_at_uv(&session, wall_uv(other_wall)));
+    assert_eq!(device_starts.load(Ordering::Relaxed), 1, "the device paints every surface sharing a texel, so it starts a shared-UV world stroke");
+    assert!(red_at_uv(&session, wall_uv(other_wall)), "the refusing test device leaves the stroke to the CPU");
 
     execute(&mut session, "tool.strokeUv", &json!({"points": [[0.5, 0.5]]})).unwrap();
 
-    assert_eq!(device_starts.load(Ordering::Relaxed), 1, "texture-space strokes can still use the device");
+    assert_eq!(device_starts.load(Ordering::Relaxed), 2, "texture-space strokes use the device too");
 }
 
 /// The UV a wall point maps to: wall UVs run (x + 1) / 2 on the first wall, (x - 3) / 2 on the
@@ -193,8 +193,14 @@ fn a_world_stencil_samples_the_hit_wall_for_preview_and_commit() {
             execute(&mut session, "tool.material", &json!({"channel": "baseColor", "color": [0.0, 1.0, 0.0]})).unwrap();
         }
         execute(&mut session, "tool.stencil", &json!({"image": name, "scale": 1.0, "tile": false})).unwrap();
+        let device_starts = Arc::new(AtomicUsize::new(0));
+        session.brush_device =
+            Some(BrushBackend { device: Arc::new(BrushStartCounter(device_starts.clone())), surface: Arc::downgrade(&session.caches[0].gbuf) });
         session.begin_stroke(pixel, session.viewport, 1.0).unwrap();
         session.update();
+
+        // The device samples a stencil at the owner surface only
+        assert_eq!(device_starts.load(Ordering::Relaxed), 0, "a shared-UV stencil stroke stays on the CPU, projection={projection}");
 
         assert!(red_at_uv(&session, hit.uv), "live preview on the hit wall, projection={projection}");
 
@@ -206,7 +212,7 @@ fn a_world_stencil_samples_the_hit_wall_for_preview_and_commit() {
 }
 
 #[test]
-fn only_screen_space_path_strokes_start_the_brush_device() {
+fn a_path_with_a_hidden_point_starts_the_brush_device() {
     let mut session = session(primitives::sphere(1.0, 48, 24));
     assert!(!session.caches[0].gbuf.shared_surfaces);
     let device_starts = Arc::new(AtomicUsize::new(0));
@@ -219,8 +225,9 @@ fn only_screen_space_path_strokes_start_the_brush_device() {
     session.tool.path.points = vec![far_point];
     execute(&mut session, "tool.path", &json!({"commit": true})).unwrap();
 
-    assert_eq!(device_starts.load(Ordering::Relaxed), visible_starts, "the device would cull the hidden point");
+    // The device skips the view test for the hidden point's surface samples, as the CPU does
+    assert_eq!(device_starts.load(Ordering::Relaxed), visible_starts + 1, "a path with a hidden point starts the brush device");
     session.camera.set_angles(std::f32::consts::PI, 0.0);
     let hit = session.pick(screen(&session, far_point), session.viewport).unwrap();
-    assert!(red_at_uv(&session, hit.uv), "the CPU stroke paints the far point");
+    assert!(red_at_uv(&session, hit.uv), "the stroke the refusing test device leaves to the CPU paints the far point");
 }

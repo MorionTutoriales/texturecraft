@@ -519,10 +519,11 @@ impl Headless {
                         by = format!("{} (GPU path tracer)", gpu.adapter());
                         traced = Some(px);
                     }
+                    Ok(Err(error)) if texturecraft_render::gpu_memory::is_device_error(&error) => return Err(AutomationError::Other(error)),
                     Ok(Err(e)) => by = format!("CPU path tracer ({e})"),
                     Err(_) => {
-                        by = "CPU path tracer (the GPU path tracer failed)".into();
                         self.gpu = None;
+                        return Err(AutomationError::Other("the GPU path tracer failed".into()));
                     }
                 }
             }
@@ -554,8 +555,8 @@ impl Headless {
         let background = self.background;
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gpu.render(session, kind, size, camera, background)));
         let (w, h, rgba) = match out {
-            Ok(Some(px)) => px,
-            Ok(None) => return Err(AutomationError::Other("the GPU returned no image".into())),
+            Ok(Ok(px)) => px,
+            Ok(Err(error)) => return Err(AutomationError::Other(format!("cannot render: {error}"))),
             Err(_) => {
                 self.gpu = None;
                 return Err(AutomationError::Other("the GPU renderer failed".into()));
@@ -628,6 +629,36 @@ mod tests {
         let error = client.render_png(&options).err().unwrap();
 
         assert!(error.to_string().contains("no project is open"), "{error}");
+    }
+
+    #[test]
+    fn a_failed_gpu_composite_reaches_the_render_caller() {
+        let mesh = primitives::plane(2.0, 1);
+        let mut session = Session::new_project("Test", mesh, "plane", None, 128).unwrap();
+        commands::execute(&mut session, "layer.add.fill", &json!({"color": [0.75, 0.42, 0.23]})).unwrap();
+        let mut client = Headless::new(session, Filesystem::Denied);
+        let gpu = match Gpu::new() {
+            Ok(gpu) => gpu,
+            Err(error) if std::env::var_os("TC_CI_LAVAPIPE").is_some() => panic!("{error}"),
+            Err(_) => return,
+        };
+
+        client.gpu = Some(Ok(gpu));
+        for samples in [None, Some(1)] {
+            client.gpu.as_mut().unwrap().as_mut().unwrap().fail_next_composite();
+            let options = RenderOptions { width: Some(32), height: Some(32), samples, ..Default::default() };
+            let result = client.render_png(&options);
+
+            let error = result.err().expect("the failed composite produced an image");
+            assert!(error.to_string().contains("Not enough GPU memory"), "{error}");
+            assert!(!client.session.caches[0].dirty.is_empty(), "the CPU recomposited the set");
+        }
+
+        let cpu = RenderOptions { width: Some(32), height: Some(32), samples: Some(1), cpu: true, ..Default::default() };
+        let rendered = client.render_png(&cpu).unwrap();
+
+        assert_eq!(rendered.by, "CPU path tracer");
+        assert!(!rendered.png.is_empty());
     }
 
     #[test]

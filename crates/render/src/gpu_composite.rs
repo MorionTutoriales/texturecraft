@@ -21,7 +21,7 @@ use texturecraft_geom::{Mesh, NO_TRI, UvGBuffer, glam::Vec3};
 use texturecraft_texel::{TILE, TileImage};
 
 use crate::gpu_curvature::{self, CurvatureGpu, CurvatureInput, CurvatureLevels};
-use crate::gpu_image_source::{DECAL_PROJECTION, IMAGE_SOURCE_OPCODE, ImageUse, MaterialImages};
+use crate::gpu_image_source::{DECAL_PROJECTION, DecalAlpha, IMAGE_SOURCE_OPCODE, ImageUse, MaterialImages};
 use crate::gpu_neighbourhood::{self, FIELD_WORDS, NeighbourhoodFilter, NeighbourhoodGpu, NeighbourhoodRegion};
 use crate::gpu_stencil::GpuStencil;
 use crate::gpu_tile_pattern::{TILE_GENERATOR_OPCODE, TileImageAtlas, TilePatterns};
@@ -66,7 +66,6 @@ mod generator_p2;
 use groups::{BEGIN_GROUP, END_GROUP, GroupPlan, StackWork};
 use pipelines::CompositePipelines;
 
-const MAX_PAINT_WORDS: usize = (64 << 20) / size_of::<u32>();
 const LOOKUP_WORDS: u32 = 4096;
 const NO_PAINT_IMAGE: u32 = u32::MAX;
 const BAKED_LIGHTING_OPCODE: u32 = 35;
@@ -102,16 +101,12 @@ const BAKE_MAPS: [BakedMap; 4] = [BakedMap::AmbientOcclusion, BakedMap::Normal, 
 const BAKE_ROW_MAPS: [BakedMap; 2] = [BakedMap::Height, BakedMap::WorldNormal];
 /// Side-table words of the environment's diffuse light (`ProceduralInputs::reserve_environment`)
 const ENVIRONMENT_WORDS: usize = 28;
-const MAX_ID_BAKE_BYTES: u64 = 1 << 30;
-/// Most bytes of one texture set's baked-map atlas (16 bytes per texel, both row blocks counted):
-/// 8192 x 8192 texels with the second block is 2 GiB, so the largest set the app bakes fits and
-/// anything bigger takes the CPU path instead of asking the device for an allocation it may refuse.
-const MAX_BAKED_INPUT_BYTES: u64 = 2 << 30;
 const MAX_ID_UPLOAD_BYTES: usize = 64 << 20;
 
 mod anchor_inputs;
 mod bake_cache;
 mod baked_inputs;
+mod banded_inputs;
 mod composite_program;
 mod composite_region;
 mod curvature_cache;
@@ -137,6 +132,7 @@ mod whole_set_pass;
 use anchor_inputs::AnchorInputs;
 use bake_cache::BakeCache;
 use baked_inputs::BakedInputs;
+use banded_inputs::{BandInputs, BandedInputs};
 pub use composite_program::CompositeProgram;
 pub use composite_region::CompositeRegion;
 use curvature_cache::CurvatureCache;
@@ -149,7 +145,7 @@ pub(crate) use gpu_compositor::GpuCompositor;
 use id_bake::IdBake;
 use id_bake_cache::IdBakeCache;
 use late_environment::LateEnvironment;
-pub use live_brush::LiveBrush;
+pub use live_brush::{CarriedSlot, LiveBrush, LiveCarried};
 pub use live_brush_target::LiveBrushTarget;
 use operation::Operation;
 use paint_inputs::PaintInputs;
@@ -417,6 +413,7 @@ fn content_paint(
     image: Option<&TileImage>,
     brush_value: Option<([f32; 3], f32, bool)>,
     stencil_pigment: bool,
+    carried: Option<CarriedSlot>,
     paint: &mut PaintInputs,
 ) -> Operation {
     let image_index = image.map_or(NO_PAINT_IMAGE, |image| paint.register(id, Some(channel), image));
@@ -425,6 +422,9 @@ fn content_paint(
         op.projection[3] = if stencil_pigment && channel == Channel::BaseColor { 2.0 } else { 1.0 };
         op.uv = [r, g, b, opacity];
         op.ext[2] = brush::live_paint_bits(erase, false);
+        if let Some(slot) = carried {
+            op.ext[3] = slot.descriptor();
+        }
     }
     op
 }
@@ -502,9 +502,9 @@ fn content_deposit(
 
     let mut op = if let EffectKind::Material(fill) = &effect.kind {
         let Some(source) = fill.sources.get(&channel) else { return Ok(None) };
-        let mut op = source_operation(Some(source), &placed(around, &fill.projection), fill.sampling, channel.default_value(), channel.kind(), procedural)
+        let mut op = fill_source_operation(Some(source), &placed(around, &fill.projection), fill.sampling, channel.default_value(), channel.kind(), procedural)
             .ok_or("A content material source or projection uses CPU compositing.")?;
-        if let Some(decal) = register_decal(fill, &mut procedural.materials)? {
+        if let Some(decal) = register_decal(fill, procedural)? {
             op.uv[0] = decal as f32;
         }
         bind_tile_source(&mut op, Some(source), tile_patterns);
@@ -517,7 +517,8 @@ fn content_deposit(
             return Ok(None);
         }
 
-        content_paint(effect.id, channel, image, value, brush.is_some_and(|brush| brush.stencil.is_some()), paint)
+        let stencil_pigment = brush.is_some_and(|brush| brush.stencil.as_ref().is_some_and(|stencil| stencil.colors));
+        content_paint(effect.id, channel, image, value, stencil_pigment, brush.and_then(|brush| brush.carried_slot(channel)), paint)
     };
     op.low[3] = blend.opacity.min(1.0);
     op.balance[2] = blend_code(blend.mode) as f32;
@@ -538,10 +539,10 @@ fn compile_mask(
     for effect in mask.effects.iter().filter(|e| e.visible) {
         let mut op = match &effect.kind {
             EffectKind::Fill { source, projection, sampling } => {
-                let mut operation = source_operation(Some(source), &placed(around, projection), *sampling, [0.0; 3], ChannelKind::Scalar, procedural)
+                let mut operation = fill_source_operation(Some(source), &placed(around, projection), *sampling, [0.0; 3], ChannelKind::Scalar, procedural)
                     .ok_or("A mask fill source or projection uses CPU compositing.")?;
                 if let Some(frame) = projection.frame() {
-                    operation.uv[0] = procedural.materials.register_decal(*frame, std::iter::once(source), *sampling) as f32;
+                    operation.uv[0] = register_frame(*frame, std::iter::once(source), *sampling, procedural)? as f32;
                 }
                 operation
             }
@@ -566,6 +567,9 @@ fn compile_mask(
                 if let Some((value, opacity, erase, mask_image)) = live {
                     op.projection[3] = 1.0;
                     op.uv = [value, value, value, opacity];
+                    if let Some(slot) = brush.and_then(|brush| brush.carried_slot(texturecraft_compose::MASK_CHANNEL)) {
+                        op.ext[3] = slot.descriptor();
+                    }
                     let mask_image = mask_image.filter(|_| !erase);
                     op.ext[2] = brush::live_paint_bits(erase, mask_image.is_some());
                     if let Some(name) = mask_image {
@@ -692,9 +696,55 @@ fn bind_tile_source(op: &mut Operation, source: Option<&Source>, patterns: &mut 
 
 /// The frame record of a placed planar or warp fill (its first image's alpha also controls the
 /// non-image channels), as `op.uv[0]` of its operations.
-fn register_decal(fill: &texturecraft_core::Fill, materials: &mut MaterialImages) -> Result<Option<u32>, &'static str> {
+fn register_decal(fill: &texturecraft_core::Fill, inputs: &mut ProceduralInputs) -> Result<Option<u32>, &'static str> {
     let Some(frame) = fill.projection.frame() else { return Ok(None) };
-    Ok(Some(materials.register_decal(*frame, fill.sources.values(), fill.sampling)))
+    register_frame(*frame, fill.sources.values(), fill.sampling, inputs).map(Some)
+}
+
+/// The frame record of `frame` cropped by the alpha of the first of `sources` with an image
+/// there (`Texel::shape_cover`): an image, or the texel's UV tile's image of one image per UV
+/// tile. Bilinear HQ `sampling` reads the alpha's halved levels.
+fn register_frame<'a>(
+    frame: texturecraft_core::Decal,
+    sources: impl Iterator<Item = &'a Source>,
+    sampling: Sampling,
+    inputs: &mut ProceduralInputs,
+) -> Result<u32, &'static str> {
+    let usage = if sampling.filtering == texturecraft_core::Filtering::BilinearHq { ImageUse::MipmappedAlpha } else { ImageUse::Material };
+    let mut alphas = Vec::new();
+    for source in sources {
+        match source {
+            Source::Image { name, .. } => alphas.push(DecalAlpha::Image(inputs.materials.register_image(name, usage))),
+            Source::ImageTiles { tiles, .. } => {
+                alphas.push(DecalAlpha::Tiles(inputs.pack_tile_images(tiles, usage).ok_or("The GPU parameter table is full.")?));
+            }
+            Source::Uniform(_) | Source::Procedural { .. } | Source::Anchor { .. } => {}
+        }
+    }
+    Ok(inputs.materials.register_decal(frame, alphas))
+}
+
+/// [`source_operation`] for a fill (a fill layer's channel, a content material or a mask fill),
+/// which also reads one image per UV tile: a [`Source::ImageTiles`] compiles as an image source
+/// whose `ext[3]` holds its tile-image table (`ProceduralInputs::pack_tile_images`); `fill_value`
+/// in WGSL reads the texel's tile's image from it, and the fill covers nothing where that tile
+/// has none, as the CPU's `Texel::fill_texel`.
+fn fill_source_operation(
+    source: Option<&Source>,
+    projection: &Projection,
+    sampling: Sampling,
+    default: [f32; 3],
+    channel: ChannelKind,
+    inputs: &mut ProceduralInputs,
+) -> Option<Operation> {
+    let Some(Source::ImageTiles { tiles, normal_format }) = source else {
+        return source_operation(source, projection, sampling, default, channel, inputs);
+    };
+
+    let first = Source::Image { name: tiles.values().next().cloned().unwrap_or_default(), normal_format: *normal_format };
+    let mut op = source_operation(Some(&first), projection, sampling, default, channel, inputs)?;
+    op.ext[3] = inputs.pack_tile_images(tiles, fill_projection::image_use(sampling, channel))?;
+    Some(op)
 }
 
 fn source_operation(
@@ -726,7 +776,7 @@ fn source_operation(
             fill_projection::place_image(projection, sampling, &mut op, inputs)?;
         }
 
-        // One image per UV tile is read by the CPU compositor
+        // One image per UV tile only where a fill reads it (`fill_source_operation`)
         Some(Source::ImageTiles { .. }) => return None,
         Some(Source::Anchor { anchor, channel: read_channel, ramp }) => {
             let (reference, is_mask) = inputs.anchors.read(*anchor, *read_channel);
@@ -1067,9 +1117,20 @@ thread_local! {
     pub(crate) static PRE_PASS_TEST_PAINT_WORDS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// Tests: the per-chunk paint windows the pre-pass uploaded
     pub(crate) static PRE_PASS_CHUNK_WINDOWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: the chunks that uploaded banded inputs (`BandedInputs::upload`)
+    pub(crate) static BANDED_UPLOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: the waits for earlier chunks before a chunk's paint and banded inputs upload
+    pub(crate) static UPLOAD_WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Bound scratch by the adapter limits and the shader's 32-bit word addressing.
+/// The paint words one upload may hold: what the device binds as one storage buffer. Updates
+/// split into windows of this size; only a single texel whose paint exceeds the device is
+/// refused.
+fn max_paint_words(limits: &wgpu::Limits) -> usize {
+    usize::try_from(scratch_limit(limits) / 4).unwrap_or(usize::MAX)
+}
+
 fn scratch_limit(limits: &wgpu::Limits) -> u64 {
     let addressable = (u64::from(u32::MAX) + 1) * 4;
     limits.max_storage_buffer_binding_size.min(limits.max_buffer_size).min(addressable)
@@ -1125,19 +1186,44 @@ fn composite_band_size(width: u32, tile_work_per_pixel: u64) -> (u32, u32) {
     (width, rows)
 }
 
+/// The set rows [low, high) whose row-addressed inputs (`BandedInputs`) the display rows of
+/// `chunk` read: its source rows and `reach` texels around them, within the set
+fn input_rows(chunk: CompositeRegion, shift: u32, reach: u32, height: u32) -> [u32; 2] {
+    let low = (chunk.min[1] << shift).saturating_sub(reach).min(height);
+    let high = (chunk.max[1] << shift).saturating_add(reach).min(height);
+    [low, high.max(low)]
+}
+
 /// Split only when the paint for this viewport window exceeds the device budget. Include a
 /// source halo because the UV padding shader can choose a texel from an adjoining window.
+/// `sampled`: the composite reads paint only at its display texels (every 2^shift-th texel), so
+/// the windows hold only those texels. `inputs` says whether the banded inputs of a chunk's
+/// input rows ([`input_rows`]) fit the device; chunks whose inputs do not split by rows.
 fn paint_windows(
     program: &CompositeProgram,
     region: CompositeRegion,
     size: (u32, u32),
-    shift: u32,
+    (shift, sampled): (u32, bool),
     radius: u32,
     limit: usize,
+    inputs: &dyn Fn(CompositeRegion) -> bool,
 ) -> Result<Vec<(CompositeRegion, CompositePaintWindow, usize)>, String> {
     let mut work = vec![region];
     let mut windows = Vec::new();
     while let Some(chunk) = work.pop() {
+        if !inputs(chunk) {
+            // Tiling: the band's UV and baked inputs exceed the device, so it splits by rows
+            let length = chunk.max[1] - chunk.min[1];
+            if length < 2 {
+                return Err("The UV and baked inputs of one row of GPU texels exceed the adapter's limits.".into());
+            }
+
+            let middle = chunk.min[1] + length / 2;
+            work.push(CompositeRegion { min: [chunk.min[0], middle], max: chunk.max });
+            work.push(CompositeRegion { min: chunk.min, max: [chunk.max[0], middle] });
+            continue;
+        }
+
         let mut source = CompositeRegion { min: chunk.min.map(|p| p << shift), max: chunk.max.map(|p| p << shift) }.expanded(radius);
         if program.filters.wraps() {
             // A wrapping program's fields read the far side of the set across a crossed edge
@@ -1147,7 +1233,10 @@ fn paint_windows(
                 }
             }
         }
-        let window = CompositePaintWindow::covering(source.min, source.max, [size.0, size.1], &program.paint);
+        let mut window = CompositePaintWindow::covering(source.min, source.max, [size.0, size.1], &program.paint);
+        if sampled {
+            window = window.sampled(1 << shift);
+        }
         if let Some(words) = window.words(&program.paint, limit) {
             windows.push((chunk, window, words));
             continue;
@@ -1158,7 +1247,7 @@ fn paint_windows(
         let axis = usize::from(height >= width);
         let length = chunk.max[axis] - chunk.min[axis];
         if length < 2 {
-            return Err("Paint inputs for one GPU texel exceed the adapter's upload budget".into());
+            return Err("Paint inputs for one GPU texel exceed the adapter's buffer limit".into());
         }
 
         let mut first = chunk;
@@ -1662,6 +1751,7 @@ mod procedural_tests {
                 erase: false,
                 alpha: alpha.create_view(&Default::default()),
                 stencil: None,
+                carried: Default::default(),
             });
             let mut program = CompositeProgram::try_compile_with_brush(&project, &pixels, 0, None, live_brush).unwrap();
             assert_eq!(program.filters.stages.len(), channels.len());
@@ -3127,16 +3217,9 @@ mod procedural_tests {
 mod paint_window_tests {
     use super::*;
 
-    #[test]
-    fn a_small_paint_budget_splits_the_output_without_losing_padding_sources() {
-        let mut paint = TileImage::new(256, 256, 4);
-        let pixels = Arc::new(vec![65535; 64 * 64 * 4]);
-        for y in 0..4 {
-            for x in 0..4 {
-                paint.set_tile(x, y, Some(pixels.clone()));
-            }
-        }
-        let program = CompositeProgram {
+    /// A program of one paint image and nothing else
+    fn program_of(paint: TileImage) -> CompositeProgram {
+        CompositeProgram {
             underlay: None,
             filters: FilterPlan::default(),
             groups: GroupPlan::default(),
@@ -3150,6 +3233,7 @@ mod paint_window_tests {
             material_images: MaterialImages::default(),
             brush_alpha: None,
             brush_stencil: None,
+            brush_carried: None,
             region: None,
             coverage: None,
             surface: None,
@@ -3162,6 +3246,7 @@ mod paint_window_tests {
             mask_preview: false,
             mask_layer: 0,
             mask_layers: Vec::new(),
+            thumb: [0; 4],
             image_words: Vec::new(),
             environment: None,
             bake_rows: false,
@@ -3171,10 +3256,83 @@ mod paint_window_tests {
             micro: generator_p2::MicroPlan::default(),
             capture: None,
             draws: Vec::new(),
-        };
+        }
+    }
+
+    /// An update window holds as much paint as the device binds (here the whole 4K set's 128 MB
+    /// in one upload), not a fixed working size
+    #[test]
+    fn an_update_window_holds_what_the_device_binds() {
+        let mut paint = TileImage::new(4096, 4096, 4);
+        let pixels = Arc::new(vec![65535; (TILE * TILE * 4) as usize]);
+        for y in 0..4096 / TILE {
+            for x in 0..4096 / TILE {
+                paint.set_tile(x, y, Some(pixels.clone()));
+            }
+        }
+        let program = program_of(paint);
+        let region = CompositeRegion { min: [0, 0], max: [4096, 4096] };
+        let limits = wgpu::Limits { max_storage_buffer_binding_size: 1 << 30, max_buffer_size: 1 << 30, ..wgpu::Limits::default() };
+
+        let windows = paint_windows(&program, region, (4096, 4096), (0, false), 0, max_paint_words(&limits), &|_| true).unwrap();
+
+        assert_eq!(windows.len(), 1, "the whole set's paint fits one upload");
+        assert!(windows[0].2 * 4 > 64 << 20, "the window holds more than 64 MB");
+    }
+
+    /// A composite reading every 8th or every 128th texel uploads only those texels, packed where
+    /// the shader's sampled lookup finds them
+    #[test]
+    fn a_reduced_composite_uploads_only_its_sampled_paint() {
+        let mut paint = TileImage::new(256, 256, 4);
+        for y in 0..256 {
+            for x in 0..256 {
+                paint.set(x, y, &[x as u16, y as u16, 7, 9]);
+            }
+        }
+        let program = program_of(paint);
+        let region = CompositeRegion { min: [0, 0], max: [32, 32] };
+        let full = paint_windows(&program, region, (256, 256), (3, false), 0, usize::MAX, &|_| true).unwrap();
+        let sampled = paint_windows(&program, region, (256, 256), (3, true), 0, usize::MAX, &|_| true).unwrap();
+        assert!(sampled[0].2 * 32 < full[0].2, "{} of {} words", sampled[0].2, full[0].2);
+
+        // The shader's lookup (composite.wgsl stored_sample) of a sampled texel, as packed
+        for (step, region) in [(8u32, region), (128, CompositeRegion { min: [0, 0], max: [2, 2] })] {
+            let shift = step.ilog2();
+            let windows = paint_windows(&program, region, (256, 256), (shift, true), 0, usize::MAX, &|_| true).unwrap();
+            let (_, window, words) = &windows[0];
+            let [origin_x, origin_y, columns, _] = window.params();
+            assert_ne!(columns & (1 << 31), 0, "the window is flagged sampled");
+            let columns = columns & !(1 << 31);
+            let mut packed = Vec::new();
+            window.pack(&program.paint, *words, &mut packed);
+            assert_eq!(packed.len(), *words);
+            for (x, y) in [(0, 0), (1, 1), (region.max[0] - 1, 0), (region.max[0] - 1, region.max[1] - 1)] {
+                let pixel = [x * step, y * step];
+                let tile = [pixel[0] / TILE - origin_x, pixel[1] / TILE - origin_y];
+                let offset = packed[(packed[0] + tile[1] * columns + tile[0]) as usize];
+                let sub = step.min(TILE);
+                let local = [pixel[0] % TILE, pixel[1] % TILE];
+                let at = (local[1] / sub) * (TILE / sub) + local[0] / sub;
+                let texel = (offset + at * 2) as usize;
+                assert_eq!([packed[texel], packed[texel + 1]], [pixel[0] | (pixel[1] << 16), 7 | (9 << 16)], "texel {pixel:?} at step {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_small_paint_budget_splits_the_output_without_losing_padding_sources() {
+        let mut paint = TileImage::new(256, 256, 4);
+        let pixels = Arc::new(vec![65535; 64 * 64 * 4]);
+        for y in 0..4 {
+            for x in 0..4 {
+                paint.set_tile(x, y, Some(pixels.clone()));
+            }
+        }
+        let program = program_of(paint);
         let region = CompositeRegion { min: [0, 0], max: [128, 128] };
         let limit = 6 * 64 * 64 * 2 + 32;
-        let windows = paint_windows(&program, region, (256, 256), 1, 8, limit).unwrap();
+        let windows = paint_windows(&program, region, (256, 256), (1, false), 8, limit, &|_| true).unwrap();
         assert!(windows.len() > 1);
         let mut coverage = vec![0; 128 * 128];
         for (chunk, window, words) in windows {

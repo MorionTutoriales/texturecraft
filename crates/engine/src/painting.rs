@@ -9,7 +9,7 @@ use texturecraft_core::{BlendMode, Channel, Effect, EffectKind, LayerId, LayerKi
 use texturecraft_geom::glam::Vec2;
 use texturecraft_paint::{
     CommitSource, PickCtx, Pickup, PickupMode, RasterCtx, Shape, Staging, Stamp, Stroke, StrokeCanvas, SurfaceHit, commit_layer, commit_mask, pick,
-    pick_filtered, rasterize,
+    pick_filtered,
 };
 use texturecraft_texel::{TILE, TILE_AREA};
 
@@ -19,7 +19,7 @@ use crate::session::{
     ActiveStroke, CloneFrom, DisplayStrokeEnd, QUICK_MASK_STROKE_LABEL, ReleasedDab, Session, StackTarget, Tool, history_label, next_mesh_id, stroke_template,
 };
 use crate::stroke_replay::{PaintPlacement, RecordedPaint, StrokeReplays, WorldPaint, record_sample, record_uv_dabs};
-use crate::uv_stroke_state::{UV_STAMP_BATCH, UvStrokeState};
+use crate::uv_stroke_state::UvStrokeState;
 use crate::uv_symmetry::UvMirror;
 use crate::{EngineError, Result};
 
@@ -173,7 +173,7 @@ impl Session {
         let snapshot = texturecraft_paint::pickup::PickupSnapshot {
             project,
             ts: 0,
-            target: PaintTarget::Layer(layer_id),
+            target: Some(PaintTarget::Layer(layer_id)),
             mesh: self.mesh.clone(),
             bounds: self.mesh.bounds(),
             pixels: Default::default(),
@@ -251,8 +251,11 @@ impl Session {
             _ => None,
         };
         let composite_pickup = matches!(target, Some(PaintTarget::Layer(_))) && pickup.is_some() && layer_source.is_none() && smudge_target.is_none();
-        if composite_pickup && self.solo.is_none() {
-            // Composite pickup reads the viewport cache
+
+        // Defer CPU pickup tiles until the stroke actually uses the CPU
+        let device_pickup = matches!(tool, Tool::Smudge | Tool::Clone) && allow_device && self.brush_device.is_some();
+        if composite_pickup && self.solo.is_none() && !device_pickup {
+            // Resolve pending set tiles only when the GPU refuses the pickup snapshot
             self.update();
         }
 
@@ -280,11 +283,12 @@ impl Session {
         let (bvh, depth) = if uv_mode {
             (self.bvh.clone(), None)
         } else {
+            // A GPU depth error ends the stroke with that error; no software depth replaces it
             let (bvh, depth) = match self.stroke_visibility(viewport) {
                 Ok(visibility) => visibility,
                 Err(error) => {
                     self.doc = before;
-                    return Err(error);
+                    return Err(EngineError::Other(error));
                 }
             };
 
@@ -296,6 +300,8 @@ impl Session {
             canvas.limit = self.stroke_limit(ts, size);
         }
 
+        // Keep the selected clone source until a stroke actually starts
+        let mut aligned_offset = None;
         if let Some((mode, offset)) = pickup
             && let Some(cache) = self.caches.get(ts)
         {
@@ -315,15 +321,17 @@ impl Session {
                 baked: before.baked.get(&ts).cloned().unwrap_or_default(),
                 images: self.images.clone(),
             };
+
             let mut pickup = match (&layer_source, mask_owner, smudge_target) {
                 // On a mask the stroke reads the mask's own values
-                (_, Some(owner), _) => Pickup::from_snapshot(mode, snapshot(PaintTarget::Mask(owner)), cache.gbuf.clone(), []),
+                (_, Some(owner), _) => Pickup::from_snapshot(mode, snapshot(Some(PaintTarget::Mask(owner))), cache.gbuf.clone(), []),
                 (Some(flat), None, _) => Pickup::from_layer(mode, flat, size, cache.gbuf.clone(), values.keys().copied()),
                 (None, None, Some(id)) => {
                     let pixels: BTreeMap<_, _> =
                         values.keys().filter_map(|&channel| before.pixels.layer(id, channel).map(|image| (channel, image.clone()))).collect();
                     Pickup::from_paint(mode, pixels, cache.gbuf.clone(), values.keys().copied())
                 }
+                (None, None, None) if device_pickup => Pickup::from_snapshot(mode, snapshot(None), cache.gbuf.clone(), values.keys().copied()),
                 (None, None, None) => Pickup::new(
                     mode,
                     self.document_composite(ts, &cache.covered_tiles).ok_or_else(|| EngineError::Other("texture set not ready".into()))?.into_owned(),
@@ -336,11 +344,8 @@ impl Session {
                 pickup.isolate_copies();
             }
             canvas.pickup = Some(pickup);
-            if tool == Tool::Clone
-                && self.tool.clone_aligned
-                && let Some(clone_source) = self.tool.clone_source.as_mut()
-            {
-                clone_source.offset.get_or_insert(offset);
+            if tool == Tool::Clone && self.tool.clone_aligned {
+                aligned_offset = Some(offset);
             }
         }
 
@@ -357,7 +362,6 @@ impl Session {
 
         let settings = &stroke.settings;
         let image_alpha = settings.alpha_image.as_ref().and_then(|name| self.images.get(name)).cloned();
-        let library_alpha = if image_alpha.is_none() { settings.library_alpha_image() } else { None };
 
         // Resolved once: staging, both previews and the commit paint this gray
         let mask_gray = self.mask_gray();
@@ -382,16 +386,23 @@ impl Session {
         };
 
         // Paths rasterize their outlines through the brush backend
-        let gpu_tool = matches!(tool, Tool::Paint | Tool::Eraser | Tool::Projection | Tool::Path);
+        let gpu_tool = matches!(tool, Tool::Paint | Tool::Eraser | Tool::Projection | Tool::Path | Tool::Clone | Tool::Smudge);
 
-        // The world shader only evaluates the surface that owns each texel
+        // Read carried channels back together after the device finishes cloning or smudging
+        let pickup = canvas.pickup.as_ref().filter(|_| allow_device && self.brush_device.is_some());
+        let clone = pickup.and_then(Pickup::clone_source);
+        let smudge = pickup.filter(|_| clone.is_none()).and_then(Pickup::smudge_source);
+
+        // A source with per-channel coverage keeps an alpha per channel on the device
+        let mut channel_alphas = smudge.as_ref().is_some_and(|source| source.coverage.is_some());
+
+        // Only the owner surface supplies the stencil sample on shared UVs
         let device = if allow_device
             && gpu_tool
-            && canvas.pickup.is_none()
-            && stencil.as_ref().is_none_or(|stencil| stencil.colors)
+            && (canvas.pickup.is_none() || clone.is_some() || smudge.is_some())
             && let Some(backend) = &self.brush_device
             && let Some(cache) = self.caches.get(ts)
-            && (uv_mode || !cache.gbuf.shared_surfaces)
+            && (uv_mode || !cache.gbuf.shared_surfaces || stencil.is_none())
             && backend.surface.ptr_eq(&std::sync::Arc::downgrade(&cache.gbuf))
         {
             let surface = crate::brush_device::BrushSurface {
@@ -404,20 +415,71 @@ impl Session {
                 alpha_image: image_alpha.clone(),
                 stencil: stencil.clone(),
                 limit: canvas.limit.clone(),
+                clone,
+                smudge,
             };
-            match backend.device.start(surface) {
-                Ok(device) => Some(device),
-                Err(error) => {
-                    self.log.performance(format!("GPU brush could not start: {error}"));
+            let brush = backend.device.clone();
+            let composited = surface.smudge.as_ref().is_some_and(|source| source.composited.is_some())
+                || surface.clone.as_ref().is_some_and(|source| source.composited.is_some());
+            let mut started = brush.start(surface.clone());
+
+            // The GPU brush can still paint when the CPU supplies an unsupported pickup source
+            if composited
+                && let Err(crate::gpu_failure::GpuFailure::Refused(reason)) = &started
+                && reason.starts_with(texturecraft_paint::PICKUP_SOURCE_REFUSED)
+                && let Some(pickup) = canvas.pickup.as_mut()
+            {
+                self.log.performance(format!("GPU clone or smudge source composited on the CPU: {reason}"));
+                self.read_whole_pickup_source(ts, pickup)?;
+                pickup.evaluate_whole();
+                let (smudge, clone) = (pickup.smudge_source(), pickup.clone_source());
+                channel_alphas = smudge.as_ref().is_some_and(|source| source.coverage.is_some());
+                started = if smudge.is_none() && clone.is_none() {
+                    Err(crate::gpu_failure::GpuFailure::Refused("the evaluated source's channels differ in coverage".into()))
+                } else {
+                    brush.start(crate::brush_device::BrushSurface { smudge, clone, ..surface })
+                };
+            }
+            match started {
+                Ok(device) => {
+                    // Carried channels may share one stroke alpha or each have their own coverage
+                    if let Some(pickup) = canvas.pickup.as_mut().filter(|_| !channel_alphas) {
+                        pickup.use_stroke_alpha();
+                    }
+                    Some(device)
+                }
+                Err(crate::gpu_failure::GpuFailure::Refused(reason)) => {
+                    self.log.performance(format!("GPU brush could not start: {reason}"));
                     None
+                }
+
+                // A device error fails the stroke: the CPU does not paint it instead
+                Err(crate::gpu_failure::GpuFailure::Device(error)) => {
+                    self.doc = before;
+                    return Err(self.fail_stroke(format!("GPU brush could not start: {error}")));
                 }
             }
         } else {
             None
         };
+
+        // A CPU clone or smudge reads the document's composite whole (the cache's, when it is current)
+        if device.is_none()
+            && let Some(pickup) = canvas.pickup.as_mut()
+        {
+            self.read_whole_pickup_source(ts, pickup)?;
+        }
+
+        // The device generates library tips itself: only a CPU stroke renders the CPU image
+        let library_alpha = if device.is_none() && image_alpha.is_none() { settings.library_alpha_image() } else { None };
         if device.is_some() {
             let detail = if stencil.is_some() { "stroke coverage, stencil sampling and live paint" } else { "stroke coverage and live paint" };
             self.log.performance(format!("Brush: GPU ({detail})"));
+        }
+        if let Some(offset) = aligned_offset
+            && let Some(clone_source) = self.tool.clone_source.as_mut()
+        {
+            clone_source.offset.get_or_insert(offset);
         }
         self.stroke = Some(ActiveStroke {
             display_id: next_mesh_id(),
@@ -442,10 +504,20 @@ impl Session {
             label,
             staging: Staging::default(),
             device,
-            device_uv_stamps: Vec::new(),
+            device_error: None,
             replay,
         });
 
+        Ok(())
+    }
+
+    /// A clone or smudge evaluating the document's composite lazily reads it whole instead
+    fn read_whole_pickup_source(&self, ts: usize, pickup: &mut Pickup) -> Result<()> {
+        if pickup.composites_lazily() {
+            let cache = self.caches.get(ts).ok_or_else(|| EngineError::Other("texture set not ready".into()))?;
+            let whole = self.document_composite(ts, &cache.covered_tiles).ok_or_else(|| EngineError::Other("texture set not ready".into()))?;
+            pickup.read_whole(whole.into_owned());
+        }
         Ok(())
     }
 
@@ -555,6 +627,10 @@ impl Session {
         let Some(active) = self.stroke.as_mut() else { return };
         let Some(progress) = active.uv.as_mut() else { return };
         let Some(cache) = self.caches.get_mut(active.ts) else { return };
+        if active.device_error.is_some() {
+            return;
+        }
+
         record_sample(&mut active.replay, uv, pressure);
 
         let settings = &active.stroke.settings;
@@ -565,7 +641,7 @@ impl Session {
         let mirror = (self.tool.tool != Tool::Clone)
             .then(|| UvMirror::new(&settings.symmetry, active.stroke.center(), &self.mesh, &self.bvh, &cache.gbuf, material))
             .flatten();
-        progress.sample(settings, uv, pressure, |batch| {
+        let _ = progress.sample(settings, uv, pressure, |batch| {
             record_uv_dabs(&mut active.replay, batch);
             if let Some(mirror) = &mirror {
                 for index in 0..batch.len() {
@@ -575,7 +651,6 @@ impl Session {
                 }
             }
             if let Some(device) = &mut active.device {
-                active.device_uv_stamps.extend(batch.iter().copied());
                 match device.append_uv(batch) {
                     Ok(tiles) => {
                         active.display_tiles.extend(&tiles);
@@ -583,16 +658,15 @@ impl Session {
                     }
                     Err(error) => {
                         active.device = None;
-                        active.display_tiles.append(&mut active.canvas.dirty);
-                        self.log.performance(format!("GPU brush switched to CPU: {error}"));
-                        for stamps in std::mem::take(&mut active.device_uv_stamps).chunks(UV_STAMP_BATCH) {
-                            texturecraft_paint::rasterize_uv(&mut active.canvas, &cache.gbuf, shape, stamps);
-                        }
+                        active.device_error = Some(format!("GPU brush failed: {error}"));
+                        return Err(());
                     }
                 }
             } else {
                 texturecraft_paint::rasterize_uv(&mut active.canvas, &cache.gbuf, shape, batch);
             }
+
+            Ok(())
         });
         self.stroke_painted();
     }
@@ -633,7 +707,7 @@ impl Session {
         };
 
         if let Some(device) = &mut active.device {
-            match device.append_world(&stamps) {
+            match device.append_world(&stamps, use_view) {
                 Ok(tiles) => {
                     active.display_tiles.extend(&tiles);
                     active.canvas.dirty.extend(tiles);
@@ -645,11 +719,12 @@ impl Session {
 
                 Err(error) => {
                     active.device = None;
-                    active.display_tiles.append(&mut active.canvas.dirty);
-                    self.log.performance(format!("GPU brush switched to CPU: {error}"));
-                    rasterize(&mut active.canvas, &raster_context, &active.stroke.stamps);
+                    active.device_error = Some(format!("GPU brush failed: {error}"));
+                    return hit;
                 }
             }
+        } else if active.device_error.is_some() {
+            return hit;
         } else {
             texturecraft_paint::raster::rasterize_with_stencil(&mut active.canvas, &raster_context, &stamps, active.stencil.as_mut());
         }
@@ -716,6 +791,7 @@ impl Session {
             mask_image: stroke.mask_gray.image_name(),
             opacity: stroke.stroke.settings.opacity,
             erase: stroke.erase,
+            pickup: stroke.canvas.pickup.is_some(),
             stroke: stroke.device.as_deref()?,
         })
     }
@@ -728,43 +804,46 @@ impl Session {
     fn take_device_stroke(&mut self, preview_fallback: Option<&str>) -> Option<Box<dyn DeviceStroke>> {
         let stroke = self.stroke.as_mut()?;
         let device = stroke.device.take()?;
-        let valid = match device.read_alpha(&stroke.canvas.dirty) {
+
+        // Read alpha and carried values back together for commit or CPU continuation
+        let read = match stroke.canvas.pickup.as_mut() {
+            Some(pickup) => device.read_carried(&stroke.canvas.dirty).and_then(|(alpha, values)| {
+                pickup.carry_device_values(values);
+
+                // A source with per-channel coverage: each channel's own alpha comes back too
+                if pickup.channel_alphas().is_some() {
+                    pickup.carry_device_alphas(device.read_channel_alphas(&stroke.canvas.dirty)?);
+                }
+                Ok(alpha)
+            }),
+            None => device.read_alpha(&stroke.canvas.dirty),
+        };
+        let valid = match read {
             Ok(alpha) => {
                 stroke.canvas.dirty = alpha.allocated().collect();
                 stroke.canvas.alpha = alpha;
                 true
             }
             Err(error) => {
-                stroke.display_tiles.append(&mut stroke.canvas.dirty);
-                self.log.performance(format!("GPU stroke readback failed, replaying stroke on CPU: {error}"));
-                let cache = self.caches.get(stroke.ts)?;
-                let settings = &stroke.stroke.settings;
-                let shape = Shape::new(settings.alpha, stroke.image_alpha.as_deref(), stroke.library_alpha.as_deref(), settings.alpha_params);
-                if stroke.uv.is_some() {
-                    for stamps in stroke.device_uv_stamps.chunks(UV_STAMP_BATCH) {
-                        texturecraft_paint::rasterize_uv(&mut stroke.canvas, &cache.gbuf, shape, stamps);
-                    }
-                } else {
-                    let context = RasterCtx {
-                        mesh: &self.mesh,
-                        bvh: &stroke.bvh,
-                        gbuf: &cache.gbuf,
-                        material: self.doc.project.texture_sets.get(stroke.ts).map_or(0, |set| set.material),
-                        depth: stroke.depth.as_deref(),
-                        eye: stroke.camera.eye(),
-                        backface_culling: stroke.stroke.settings.backface_culling,
-                        angle_fade: stroke.stroke.settings.angle_fade,
-                        shape,
-                    };
-                    rasterize(&mut stroke.canvas, &context, &stroke.stroke.stamps);
-                }
+                stroke.device_error = Some(format!("GPU stroke readback failed: {error}"));
                 false
             }
         };
-        stroke.device_uv_stamps.clear();
         stroke.display_tiles.extend(&stroke.canvas.dirty);
         stroke.canvas.recent.extend(&stroke.canvas.dirty);
         if let Some(reason) = preview_fallback {
+            // A smudge continues the device's trails: each copy's previous center and own deposits
+            if let Some(pickup) = stroke.canvas.pickup.as_mut().filter(|pickup| matches!(pickup.mode, PickupMode::Smudge { .. })) {
+                match device.read_smudge_lanes(&stroke.canvas.dirty) {
+                    Ok(lanes) => pickup.resume_smudge(lanes),
+                    Err(error) => stroke.device_error = Some(format!("GPU stroke readback failed: {error}")),
+                }
+            }
+
+            // The rest of the stroke rasterizes on the CPU, which needs the library tip's image
+            if stroke.image_alpha.is_none() {
+                stroke.library_alpha = stroke.stroke.settings.library_alpha_image();
+            }
             self.log.performance(format!("Brush: CPU ({reason})"));
             self.stroke_painted();
         }
@@ -772,8 +851,9 @@ impl Session {
     }
 
     /// Identity and tiles of a supported live stroke since the display last drew it, on its own
-    /// texture set or another one it feeds. A pickup (clone, smudge, brush material) shows
-    /// through [`Session::display_stroke_pixels`].
+    /// texture set or another one it feeds. A pickup (clone, smudge, brush material) on the GPU
+    /// brush shows from the device's carried values, a CPU one through
+    /// [`Session::display_stroke_pixels`].
     pub fn pending_display_stroke(&self, ts: usize) -> Option<(u64, &BTreeSet<(u32, u32)>)> {
         let stroke = self.stroke.as_ref()?;
         let tiles = &stroke.display_tiles;
@@ -862,6 +942,16 @@ impl Session {
     /// Commit the active stroke (one undo step).
     pub fn end_stroke(&mut self) -> Result<()> {
         let device = self.take_device_stroke(None);
+        self.end_stroke_with(device)
+    }
+
+    /// Commit the active stroke whose device coverage was read back (`device`: the GPU brush that
+    /// still answers a stencil's projection readback)
+    fn end_stroke_with(&mut self, device: Option<Box<dyn DeviceStroke>>) -> Result<()> {
+        if let Some(error) = self.stroke.as_ref().and_then(|stroke| stroke.device_error.clone()) {
+            return Err(self.fail_stroke(error));
+        }
+
         let brush_tile = self.tile_demand(None).brush;
         let Some(mut stroke) = self.stroke.take() else { return Ok(()) };
 
@@ -895,6 +985,9 @@ impl Session {
             return Ok(());
         };
 
+        // Later stencil readbacks can fail after earlier batches wrote to an independently edited layer
+        let batched_projection = device.is_some() && stroke.stencil.is_some() && stroke.canvas.dirty.len() > PROJECTION_READBACK_BATCH;
+        let rollback = (batched_projection && self.revision != stroke.start_revision).then(|| self.doc.pixels.clone());
         let pixels = &mut self.doc.pixels;
         let mut commit = |tiles: &BrushTiles, projection: Option<&ProjectedTiles>| {
             with_commit_source(&stroke, gbuf.as_deref(), &mesh, tiles, projection, |src| match target {
@@ -904,27 +997,33 @@ impl Session {
         };
         if let Some(device) = device.as_deref().filter(|_| stroke.stencil.is_some()) {
             let tiles: Vec<_> = stroke.canvas.dirty.iter().copied().collect();
-            let mut gpu_readback = Some(device);
             for batch in tiles.chunks(PROJECTION_READBACK_BATCH) {
                 let tiles: BrushTiles = batch.iter().copied().collect();
-                let projection = gpu_readback.and_then(|device| match device.read_projection(&tiles) {
-                    Ok(samples) if tiles.iter().all(|tile| samples.get(tile).is_some_and(|data| data.len() == TILE_AREA)) => Some(samples),
-                    Ok(_) => {
-                        self.log.performance("GPU stencil readback missed tiles, sampling remaining tiles on CPU");
-                        gpu_readback = None;
-                        None
-                    }
+                let projection = match device.read_projection(&tiles) {
+                    Ok(samples) if tiles.iter().all(|tile| samples.get(tile).is_some_and(|data| data.len() == TILE_AREA)) => Ok(samples),
+                    Ok(_) => Err("The GPU stencil readback missed tiles.".to_string()),
+                    Err(error) => Err(error),
+                }
+                .map_err(|error| format!("GPU stencil readback failed: {error}"));
+                match projection {
+                    Ok(projection) => commit(&tiles, Some(&projection)),
                     Err(error) => {
-                        self.log.performance(format!("GPU stencil readback failed, sampling remaining tiles on CPU: {error}"));
-                        gpu_readback = None;
-                        None
+                        drop(commit);
+                        if let Some(pixels) = rollback {
+                            self.doc.pixels = pixels;
+                        }
+
+                        stroke.staging = staging;
+                        self.stroke = Some(stroke);
+                        return Err(self.fail_stroke(error));
                     }
-                });
-                commit(&tiles, projection.as_ref());
+                }
             }
         } else {
             commit(&stroke.canvas.dirty, None);
         }
+        drop(rollback);
+
         let fed_before = self.fed_revisions(&stroke);
 
         // A layer stroke paints channel values, and a mask stroke painting an image is never recorded
@@ -999,6 +1098,14 @@ impl Session {
         }
     }
 
+    /// Cancel the active stroke after a GPU brush error, which the commit returns: the CPU does not
+    /// redo the GPU's work.
+    fn fail_stroke(&mut self, error: String) -> EngineError {
+        self.log.error("brush", format!("The stroke was not applied: {error}"));
+        self.cancel_stroke();
+        EngineError::Other(format!("The stroke was not applied: {error}"))
+    }
+
     /// Abandon the active stroke (Esc).
     pub fn cancel_stroke(&mut self) {
         if let Some(st) = self.stroke.take() {
@@ -1007,7 +1114,13 @@ impl Session {
             if st.target.is_none() {
                 self.quick_mask.revision = self.quick_mask.revision.wrapping_add(1);
             }
-            self.doc = st.before;
+            if self.revision == st.start_revision {
+                self.doc = st.before;
+            } else if let Some(PaintTarget::Mask(effect)) = st.target
+                && effect.0 >= st.before.project.next_id
+            {
+                self.remove_cancelled_mask_effect(effect, &st.before.project);
+            }
 
             // A paint effect created by the stroke can get the same ID on a different owner
             for cache in &mut self.caches {
@@ -1018,6 +1131,27 @@ impl Session {
                 self.display_stroke_end =
                     Some(DisplayStrokeEnd { id: st.display_id, ts: st.ts, previous_revision: revision, revision, tiles: st.canvas.dirty, fed });
             }
+        }
+    }
+
+    fn remove_cancelled_mask_effect(&mut self, effect: LayerId, before: &texturecraft_core::Project) {
+        let owner = remove_stroke_mask_effect(&mut self.doc.project, before, effect);
+
+        // Intervening edits may have captured the provisional effect in undo history
+        for (_, snapshot) in self.undo.iter_mut().rev().take_while(|(_, snapshot)| snapshot.project.next_id > effect.0) {
+            remove_stroke_mask_effect(&mut snapshot.project, before, effect);
+        }
+
+        if let Some(owner) = owner {
+            for texture_set in self.doc.project.sets_drawing(owner) {
+                if let Some(cache) = self.caches.get_mut(texture_set) {
+                    cache.invalidate_all();
+                }
+            }
+        }
+
+        if self.target == StackTarget::Effect(effect) {
+            self.target = StackTarget::Mask;
         }
     }
 
@@ -1038,11 +1172,11 @@ impl Session {
     }
 
     /// Paint a 3D path in one stroke, using camera visibility only for screen-space samples.
-    pub(crate) fn stroke_surface_points(&mut self, samples: impl Iterator<Item = SurfaceSample>, viewport: Vec2, all_visible: bool) -> Result<usize> {
+    pub(crate) fn stroke_surface_points(&mut self, samples: impl Iterator<Item = SurfaceSample>, viewport: Vec2) -> Result<usize> {
         self.cancel_stroke();
 
-        // A mixed stroke needs one CPU canvas because the device applies view tests to every dab
-        self.start_stroke(viewport, false, None, all_visible)?;
+        // Surface samples may be hidden from the camera
+        self.start_stroke(viewport, false, None, true)?;
         let mut stamp_count = 0usize;
         for sample in samples {
             match sample {
@@ -1059,9 +1193,8 @@ impl Session {
                 }
             }
 
-            // CPU paths need only the count once a batch is rasterized
+            // Only replayable strokes need their dabs after rasterization
             if let Some(active) = self.stroke.as_mut()
-                && active.device.is_none()
                 && active.replay.is_none()
             {
                 stamp_count = stamp_count.saturating_add(active.stroke.stamps.len());
@@ -1081,9 +1214,11 @@ impl Session {
         for q in points.iter().skip(1) {
             self.continue_stroke_uv(*q, 1.0);
         }
-        self.materialize_device_stroke(None);
+
+        // The device stays until the commit, which reads a stencil's projection from it
+        let device = self.take_device_stroke(None);
         let tiles = self.stroke_tiles();
-        self.end_stroke()?;
+        self.end_stroke_with(device)?;
         Ok(tiles)
     }
 
@@ -1235,7 +1370,10 @@ fn with_commit_source<R>(
             let tile = projection.get(&(x / TILE, y / TILE))?;
             let offset = ((y % TILE) * TILE + x % TILE) as usize;
             let &[red, green, blue, alpha] = tile.get(offset)?;
-            return Some((Some([red, green, blue]), alpha));
+
+            // A mask stencil's sample carries its factor in alpha and no pigment
+            let colors = stroke.stencil.as_ref().is_some_and(|stencil| stencil.colors);
+            return Some((colors.then_some([red, green, blue]), alpha));
         }
 
         stroke.stencil.as_ref()?.paint_texel(x, y, || {
@@ -1260,13 +1398,148 @@ fn with_commit_source<R>(
     })
 }
 
+fn remove_stroke_mask_effect(project: &mut texturecraft_core::Project, before: &texturecraft_core::Project, effect: LayerId) -> Option<LayerId> {
+    let (owner, _) = project.effect(effect)?;
+    let layer = project.layers.get_mut(&owner)?;
+    let mask = layer.mask.as_mut()?;
+    let index = mask.effects.iter().position(|entry| entry.id == effect)?;
+    mask.effects.remove(index);
+
+    // A newly allocated black mask can be removed only while its other settings are untouched
+    if before.layers.get(&owner).is_some_and(|previous| previous.mask.is_none()) && *mask == Mask::new(MaskBackground::Black) {
+        layer.mask = None;
+    }
+
+    Some(owner)
+}
+
 #[cfg(test)]
 mod tests {
+    mod idle_brush;
+    use idle_brush::IdleBrush;
+    mod idle_stroke;
+    use idle_stroke::IdleStroke;
+    mod pickup_source_recorder;
+    use pickup_source_recorder::PickupSourceRecorder;
+    mod counting_stroke;
+    use counting_stroke::CountingStroke;
+    mod counting_brush;
+    use counting_brush::CountingBrush;
+
     use serde_json::{Value, json};
     use texturecraft_core::{Channel, LayerId};
     use texturecraft_geom::glam::Vec2;
 
     use crate::{Session, StackTarget, execute};
+
+    /// A GPU smudge or clone leaves its source to the GPU compositor (the CPU composites none of
+    /// it): a smudge on a Pass through layer (it smears the stack) and on a mask, a clone of the
+    /// composite and a brush material's pattern; when the device refuses to composite the
+    /// material, the CPU evaluates the source and the GPU brush still paints the stroke. A smudge
+    /// of a layer's own paint deposits per channel where the layer has it: the device takes its
+    /// per-channel coverage
+    #[test]
+    fn a_gpu_pickup_leaves_its_source_to_the_gpu_compositor() {
+        for kind in ["smudge", "mask smudge", "clone", "pattern", "own paint smudge"] {
+            let mut s = Session::new_project("t", texturecraft_geom::primitives::plane(1.0, 1), "builtin:plane", None, 256).unwrap();
+            if kind == "mask smudge" {
+                execute(&mut s, "layer.add.fill", &json!({"color": [1.0, 0.0, 0.0]})).unwrap();
+                execute(&mut s, "mask.add.black", &json!({})).unwrap();
+            } else {
+                execute(&mut s, "layer.add.paint", &Value::Null).unwrap();
+            }
+            if kind == "smudge" {
+                execute(&mut s, "layer.blend", &json!({"channel": "all", "mode": "passthrough"})).unwrap();
+            }
+            match kind {
+                "clone" => {
+                    execute(&mut s, "tool.clone", &json!({})).unwrap();
+                    s.tool.clone_source = Some(crate::session::CloneSource { uv: [0.3, 0.5], offset: None });
+                }
+                "pattern" => {
+                    execute(&mut s, "tool.paint", &json!({})).unwrap();
+                    execute(&mut s, "tool.material", &json!({"material": "cobblestone"})).unwrap();
+                }
+                _ => {
+                    execute(&mut s, "tool.smudge", &json!({})).unwrap();
+                }
+            }
+            s.update();
+
+            for refuse in [false, true] {
+                let recorder = std::sync::Arc::new(PickupSourceRecorder { refuse, composited: Default::default() });
+                s.brush_device = Some(crate::brush_device::BrushBackend { device: recorder.clone(), surface: std::sync::Arc::downgrade(&s.caches[0].gbuf) });
+                s.begin_stroke_uv(Vec2::splat(0.5), 1.0).unwrap();
+                if kind == "own paint smudge" {
+                    // The device drags the layer's own paint with its per-channel coverage
+                    assert_eq!(*recorder.composited.lock().unwrap(), vec![false], "the device starts for a smudge of the layer's own paint");
+                    let source = s.stroke.as_ref().and_then(|stroke| stroke.canvas.pickup.as_ref()).and_then(texturecraft_paint::Pickup::smudge_source);
+                    assert!(source.is_some_and(|source| source.coverage.is_some()), "with its per-channel coverage");
+                    assert!(s.stroke.as_ref().is_some_and(|stroke| stroke.device.is_some()));
+                    assert!(!s.log.entries().iter().any(|entry| entry.message.starts_with("Brush: CPU")));
+                    s.cancel_stroke();
+                    continue;
+                }
+
+                let expected = if refuse { vec![true, false] } else { vec![true] };
+                assert_eq!(*recorder.composited.lock().unwrap(), expected, "{kind}, refused {refuse}");
+                let refused = s.log.entries().iter().any(|entry| entry.message.starts_with("GPU brush could not start"));
+                assert!(!refused, "{kind}, refused {refuse}: the GPU brush paints it");
+                s.cancel_stroke();
+            }
+        }
+    }
+
+    /// A GPU smudge or clone reads its carried values back once, when it commits, not after
+    /// every batch of dabs (the live compositor reads them on the device)
+    #[test]
+    fn a_device_pickup_reads_its_values_back_only_at_the_commit() {
+        for tool in ["tool.smudge", "tool.clone"] {
+            let mut s = Session::new_project("t", texturecraft_geom::primitives::plane(1.0, 1), "builtin:plane", None, 256).unwrap();
+            execute(&mut s, "layer.add.paint", &Value::Null).unwrap();
+
+            // A Pass through layer's smudge smears the stack, which the device carries
+            execute(&mut s, "layer.blend", &json!({"channel": "all", "mode": "passthrough"})).unwrap();
+            execute(&mut s, tool, &json!({})).unwrap();
+            s.tool.clone_source = Some(crate::session::CloneSource { uv: [0.3, 0.5], offset: None });
+            s.update();
+            let (appends, reads) = (std::sync::Arc::default(), std::sync::Arc::<std::sync::atomic::AtomicUsize>::default());
+            let device = std::sync::Arc::new(CountingBrush(std::sync::Arc::clone(&appends), std::sync::Arc::clone(&reads)));
+            s.brush_device = Some(crate::brush_device::BrushBackend { device, surface: std::sync::Arc::downgrade(&s.caches[0].gbuf) });
+            s.begin_stroke_uv(Vec2::new(0.5, 0.5), 1.0).unwrap();
+            for step in 1..8 {
+                s.continue_stroke_uv(Vec2::new(0.5 + step as f32 * 0.03, 0.5), 1.0);
+            }
+            let load = |count: &std::sync::atomic::AtomicUsize| count.load(std::sync::atomic::Ordering::Relaxed);
+            assert!(load(&appends) > 1, "{tool}: the stroke paints several batches on the device");
+            assert_eq!(load(&reads), 0, "{tool}: no readback while the stroke paints");
+            s.end_stroke().unwrap();
+            assert_eq!(load(&reads), 1, "{tool}: one readback at the commit");
+        }
+    }
+
+    /// A GPU stroke with a library alpha leaves the tip to the device; a CPU stroke renders it
+    #[test]
+    fn only_a_cpu_stroke_renders_the_library_alpha_image() {
+        let mut s = Session::new_project("t", texturecraft_geom::primitives::plane(1.0, 1), "builtin:plane", None, 256).unwrap();
+        execute(&mut s, "layer.add.paint", &Value::Null).unwrap();
+        s.tool.brush.alpha_library = texturecraft_paint::alphas::library().first().map(|alpha| alpha.id.clone());
+        s.update();
+
+        for device in [true, false] {
+            s.brush_device = device
+                .then(|| crate::brush_device::BrushBackend { device: std::sync::Arc::new(IdleBrush), surface: std::sync::Arc::downgrade(&s.caches[0].gbuf) });
+            s.begin_stroke_uv(Vec2::splat(0.5), 1.0).unwrap();
+            let stroke = s.stroke.as_ref().unwrap();
+            assert_eq!(stroke.device.is_some(), device);
+            assert_eq!(stroke.library_alpha.is_some(), !device, "device stroke: {device}");
+
+            // A stroke the viewport moves to the CPU mid-way gets the image for its remaining dabs
+            s.materialize_device_stroke(Some("a test"));
+            assert!(s.stroke.as_ref().unwrap().library_alpha.is_some(), "device stroke: {device}");
+            s.cancel_stroke();
+        }
+    }
 
     /// A mask stroke the stencil rejects rolls its new paint effect back; the paint margin cached
     /// for that effect must go too, since the ID is handed out again on another layer

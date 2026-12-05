@@ -80,6 +80,7 @@ impl LayerPanel {
         if !self.pictures_begun {
             self.pictures_begun = true;
             self.frame += 1;
+            self.service.set_composite_device(crate::preview_device::current());
             self.service.begin_frame(session, now);
         }
     }
@@ -120,6 +121,10 @@ impl LayerPanel {
 
         if self.service.poll(session) {
             ctx.request_repaint_after(Duration::from_millis(POLL_INTERVAL_MS));
+        }
+
+        for error in self.service.take_errors() {
+            crate::preview_device::show_error(error);
         }
 
         // Textures of rows no longer drawn go once they outnumber the service's pictures

@@ -75,6 +75,7 @@ pub(super) fn band_uniform(program: &CompositeProgram) -> [u32; 4] {
 pub(super) fn prepare(layout: Option<&UdimLayout>, inputs: &mut ProceduralInputs) {
     let Some(layout) = layout else { return };
 
+    inputs.tile_grid = Some(layout.grid);
     let resolutions = layout.level_resolutions();
     inputs.resolution = resolutions.first().copied().unwrap_or(layout.block);
     inputs.texture_set = layout.texture_set;
@@ -404,6 +405,67 @@ mod tests {
     fn image_fills_follow_each_uv_tile() {
         let Some(mut gpu) = headless() else { return };
         uv_tile_fills(&mut gpu, Some((Channel::Height, Source::image("stripes"))), false);
+    }
+
+    /// One image per UV tile (a MaterialX import's tiles) composites on the GPU: each block reads
+    /// its own tile's image and the tile without one (1012) covers nothing, in the fill layer,
+    /// a content material and a mask fill, through the UV projection and through a placed frame
+    /// cropped to the alpha of each tile's image.
+    #[test]
+    fn image_tile_fills_read_each_tiles_image() {
+        let Some(mut gpu) = headless() else { return };
+        let channels = [Channel::BaseColor, Channel::Roughness];
+        let image = |seed: u32| {
+            let texels = (0..16 * 16)
+                .map(|texel: u32| {
+                    let (x, y) = (texel % 16, texel / 16);
+                    let tone = |k: u32| 0.1 + 0.8 * (((x * (seed + k) + y * (seed + 2)) % 7) as f32 / 6.0);
+                    [tone(0), tone(1), tone(3), if (x + y + seed) % 5 < 2 { 0.3 } else { 1.0 }]
+                })
+                .collect();
+            Arc::new(ImageRes::new(16, 16, texels, false))
+        };
+        let images = ImageStore::from([("1001.png".to_owned(), image(1)), ("1002.png".to_owned(), image(2)), ("1011.png".to_owned(), image(3))]);
+        let tiles = BTreeMap::from([(1001, "1001.png".to_owned()), (1002, "1002.png".to_owned()), (1011, "1011.png".to_owned())]);
+        let tiled = Source::ImageTiles { tiles, normal_format: Default::default() };
+        let frame = texturecraft_core::Decal {
+            center: [2.25, 0.0, 0.05],
+            normal: [0.0, 1.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            size: [5.4, 0.8],
+            rotation: 7.0,
+            offset: [0.0; 2],
+            depth: 0.1,
+            symmetry: None,
+            flip: [false; 2],
+        };
+        let (baked, pixels) = (BakedMaps::default(), PixelStore::default());
+
+        for (label, projection) in [("the UV projection", Projection::default()), ("a placed frame", Projection::decal(frame))] {
+            let (mut project, mesh) = atlas(false, &channels);
+            let under = BTreeMap::from([(Channel::BaseColor, Source::Uniform([0.3, 0.5, 0.7])), (Channel::Roughness, Source::Uniform([0.4; 3]))]);
+            let under = Layer::new(project.alloc_id(), "Under", LayerKind::Fill(Fill { sources: under, ..Fill::default() }), &channels);
+            assert!(project.insert_layer(0, under, None, false).is_ok());
+
+            let owner = project.alloc_id();
+            let sources = BTreeMap::from([(Channel::BaseColor, tiled.clone()), (Channel::Roughness, tiled.clone())]);
+            let fill = Fill { sources: sources.clone(), projection: projection.clone(), ..Fill::default() };
+            let mut layer = Layer::new(owner, "Tiles", LayerKind::Fill(fill), &channels);
+            let mut material = Effect::new(project.alloc_id(), EffectKind::Material(Fill { sources, projection: projection.clone(), ..Fill::default() }));
+            material.opacity = 0.6;
+            material.blend = BlendMode::Multiply;
+            layer.content_effects.push(material);
+
+            // A white mask, so the tile without an image shows the layer's own fill there
+            let mut mask = Mask::new(MaskBackground::White);
+            mask.effects.push(Effect::new(project.alloc_id(), EffectKind::Fill { source: tiled.clone(), projection, sampling: Sampling::default() }));
+            layer.mask = Some(mask);
+            assert!(project.insert_layer(0, layer, None, false).is_ok());
+            let mut case = OracleCase::new(&project, &pixels, &baked, &images, &mesh);
+            case.mask_owner = Some(owner);
+
+            assert_matches_cpu(&mut gpu, &case, Tolerance::BILINEAR, &format!("image tiles through {label}"));
+        }
     }
 
     /// The mask view of tile grids that are not 2 × 2 (2 × 1, 3 × 1, 3 × 2 with tiles at their own
@@ -974,7 +1036,14 @@ mod tests {
         let tiles: Vec<(u32, u32)> = (0..SIDE / TILE).flat_map(|ty| (0..SIDE / TILE).map(move |tx| (tx, ty))).collect();
         let mut cpu = Composite { block_scales: set.block_scales(), ..Composite::new(&channels, SIDE) };
         composite_tiles(&inputs, &mut cpu, &tiles);
-        let live = LiveBrush { target: live_target, opacity: 0.85, erase: false, alpha: alpha.create_view(&Default::default()), stencil: None };
+        let live = LiveBrush {
+            target: live_target,
+            opacity: 0.85,
+            erase: false,
+            alpha: alpha.create_view(&Default::default()),
+            stencil: None,
+            carried: Default::default(),
+        };
 
         gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[(size, 0)], 1);
         let mut program = CompositeProgram::try_compile_with_brush(project, pixels, 0, None, Some(live)).unwrap();

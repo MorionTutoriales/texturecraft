@@ -140,6 +140,7 @@ mod placement;
 mod pointer_lock;
 mod popup_drag;
 mod press_edit;
+mod preview_device;
 mod preview_dots;
 mod preview_image;
 mod preview_request;
@@ -245,6 +246,7 @@ pub use control::ControlRequest;
 pub use high_poly_job::HighPolyJob;
 pub use running_bake::RunningBake;
 pub use state::UiState;
+pub use texturecraft_render::gpu_memory;
 
 /// The app as the updater knows it: its releases, and the icon and color of its update prompt.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1147,8 +1149,11 @@ impl TextureCraftApp {
 
         match self.session.resize_task_to(ts, width, height) {
             Ok(task) => {
+                // Recorded strokes repaint on the GPU brush in every view and mode while GPU compositing is on
+                #[cfg(not(target_arch = "wasm32"))]
+                let task = task.with_brush_device(self.gpu.as_ref().filter(|_| self.ui.prefs.gpu_compositing).and_then(gpu::GpuLink::resize_brush_device));
                 let progress = Arc::new(Progress::new());
-                let p = progress.clone();
+                let worker_progress = progress.clone();
                 #[cfg(not(target_arch = "wasm32"))]
                 let gpu = self
                     .render_state
@@ -1158,10 +1163,10 @@ impl TextureCraftApp {
                 let rx = spawn_worker("texturecraft-resize", move || {
                     #[cfg(not(target_arch = "wasm32"))]
                     if let Some((device, queue)) = gpu {
-                        return resize_on_gpu(task, &p, &device, &queue);
+                        return resize_on_gpu(task, &worker_progress, &device, &queue);
                     }
 
-                    task.run(&p)
+                    task.run(&worker_progress)
                 });
                 self.resize = Some(ResizeJob { progress, rx, project: self.session.project_id });
             }
@@ -1430,6 +1435,16 @@ impl eframe::App for TextureCraftApp {
             } else {
                 None
             };
+            self.session.depth_device = if self.ui.prefs.gpu_compositing { self.gpu.as_ref().and_then(gpu::GpuLink::depth_device) } else { None };
+            preview_device::set(if self.ui.prefs.gpu_compositing { self.gpu.as_ref().and_then(gpu::GpuLink::composite_device) } else { None });
+
+            // A preview that failed on the GPU stays empty (no CPU preview stands in): say why
+            for error in preview_device::take_errors() {
+                let text = i18n::trf("GPU error: {error}", &[("error", &error)]);
+                if !self.toasts.iter().any(|toast| toast.text == text) {
+                    self.toast(text, true);
+                }
+            }
 
             // Flattening runs on the GPU unless the GPU is turned off or composites nothing
             self.session.flatten_device = if self.ui.prefs.gpu_compositing { self.gpu.as_ref().and_then(gpu::GpuLink::flatten_device) } else { None };

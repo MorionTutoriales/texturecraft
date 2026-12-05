@@ -24,6 +24,7 @@ mod tests {
             })
             .collect();
         variants.push(PipelineFeatures { mask_preview: true, spatial: true, mask_effects: true, packages: ShaderFlags::ALL, ..PipelineFeatures::default() });
+        variants.push(PipelineFeatures { thumb: 1, mask_effects: true, content_effects: true, ..PipelineFeatures::default() });
 
         // Generators without authored images: Grayscale Conversion's image read is a stub
         variants.push(PipelineFeatures { generators: true, mask_effects: true, ..PipelineFeatures::default() });
@@ -35,6 +36,7 @@ mod tests {
             authored_images: true,
             built_in_image_fills: true,
             mask_preview: false,
+            thumb: 0,
             extended_blend_modes: true,
             generators: true,
             generator_controls: true,

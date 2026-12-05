@@ -472,10 +472,10 @@ fn bake_neutral_material_shades_the_low_poly_in_its_settings() {
 fn bake_neutral_material_reads_the_bent_normal_in_the_tangent_frame() {
     let Some((mut h, frame)) = setup() else { return };
     let upload_bent = |h: &mut Headless, texel: [u8; 4]| {
-        let size = texturecraft_render::aux_size((256, 256));
-        let rgba = texel.repeat((size * size) as usize);
+        let extent = texturecraft_render::aux_extent((256, 256), 0);
+        let rgba = texel.repeat((extent.0 * extent.1) as usize);
         for ts in 0..2 {
-            h.renderer.upload_aux(&h.device, &h.queue, ts, size, &rgba);
+            h.renderer.upload_aux(&h.device, &h.queue, ts, extent, &rgba);
         }
     };
 
@@ -1335,14 +1335,14 @@ fn widths(h: &Headless) -> Vec<Vec<u32>> {
 
 #[test]
 fn texture_sets_take_no_gpu_memory_until_painted() {
-    // A mesh with many materials (one texture set each) must not reserve full-size textures
-    // for every set up front: that ran a 4 GB GPU out of memory, and wgpu's handler aborted.
+    // Full-size placeholders for every material exhausted a 4 GB GPU
     let Some((mut h, _)) = setup() else { return };
     let sets: Vec<((u32, u32), usize)> = (0..40).map(|m| ((2048, 2048), m)).collect();
     h.renderer.set_texture_sets(&h.device, &h.queue, &sets, 40);
     assert!(widths(&h).iter().flatten().all(|w| *w == 1), "every display texture starts as a 1×1 placeholder");
-    assert!((0..40).all(|ts| h.renderer.aux_size(ts) == Some(1)), "so does every aux texture");
-    // A neutral tile changes nothing; the first painted one allocates that kind alone.
+    assert!((0..40).all(|ts| h.renderer.aux_extent(ts) == Some((1, 1))), "so does every aux texture");
+
+    // Only the first non-neutral tile needs storage for its map
     let kind = DisplayKind::BaseColor;
     let neutral = kind.default_texel().repeat(64 * 64);
     h.renderer.upload_tile(&h.device, &h.queue, 3, kind, 0, 0, &neutral);
@@ -1351,11 +1351,12 @@ fn texture_sets_take_no_gpu_memory_until_painted() {
     let w = widths(&h);
     assert_eq!(w[3][0], 2048, "the painted kind is full size");
     assert!(w[3][1..].iter().all(|w| *w == 1) && w[2].iter().all(|w| *w == 1), "nothing else was allocated");
-    // The aux texture is allocated by its first upload, at the set's aux size only.
-    h.renderer.upload_aux(&h.device, &h.queue, 3, 512, &[0; 512 * 512 * 4]);
-    assert_eq!(h.renderer.aux_size(3), Some(1), "a wrong aux size is ignored");
-    h.renderer.upload_aux(&h.device, &h.queue, 3, 2048, &[90; 2048 * 2048 * 4]);
-    assert_eq!(h.renderer.aux_size(3), Some(2048));
+
+    // Allocate the auxiliary texture at its own resolution on first use
+    h.renderer.upload_aux(&h.device, &h.queue, 3, (512, 512), &[0; 512 * 512 * 4]);
+    assert_eq!(h.renderer.aux_extent(3), Some((1, 1)), "a wrong aux size is ignored");
+    h.renderer.upload_aux(&h.device, &h.queue, 3, (2048, 2048), &[90; 2048 * 2048 * 4]);
+    assert_eq!(h.renderer.aux_extent(3), Some((2048, 2048)));
     assert!(h.renderer.take_memory_failures().is_empty());
 }
 

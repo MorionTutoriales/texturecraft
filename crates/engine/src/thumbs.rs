@@ -7,9 +7,12 @@
 //!   project, copy-on-write pixel tiles, baked maps, images and the mesh) plus a 64 px G-buffer.
 //!   It is rebuilt only when the document really changed, at most every [`DEBOUNCE`] seconds
 //!   (a slider drag renders at that pace, not once per frame).
-//! * A **worker thread** evaluates one target at a time from a snapshot with
-//!   [`texturecraft_compose::thumb::render`]. On wasm32 (no threads) one job runs per
-//!   [`ThumbService::poll`] instead.
+//! * A **worker thread** evaluates one target at a time from a snapshot: on the GPU through the
+//!   [`CompositeDevice`] when the app gives one ([`ThumbService::set_composite_device`]), at a
+//!   reduced display size of the set; otherwise, or where the GPU compositor refuses the layer,
+//!   with [`ThumbPlan::render`]. A GPU error leaves the thumbnail empty and
+//!   is reported ([`ThumbService::take_errors`]), not redone on the CPU. On wasm32 (no threads)
+//!   one job runs per [`ThumbService::poll`] instead.
 //! * Results are kept in a **cache** counted in the cache ledger, which empties it of rows out of
 //!   view when memory gets tight. A result computed from an
 //!   older snapshot than the current one is dropped, so a slow job can never overwrite a newer
@@ -19,14 +22,17 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use texturecraft_compose::cache_budget::LedgerShare;
-use texturecraft_compose::{BakedMaps, ImageStore, Inputs, PixelStore, THUMB_TEXELS, ThumbImage, ThumbTarget, thumb};
+use texturecraft_compose::{BakedMaps, ImageStore, Inputs, PixelStore, THUMB_TEXELS, ThumbImage, ThumbOutput, ThumbPlan, ThumbTarget};
 use texturecraft_core::Project;
 use texturecraft_geom::glam::Vec3;
 use texturecraft_geom::{Mesh, UvGBuffer};
 
 use crate::Session;
+use crate::composite_device::{CompositeDevice, CompositeJob};
+use crate::gpu_failure::GpuFailure;
 
 /// Seconds between checks for a changed document while it keeps changing.
 pub const DEBOUNCE: f64 = 0.12;
@@ -44,11 +50,18 @@ pub struct ThumbSnapshot {
     mesh: Arc<Mesh>,
     gbuf: Arc<UvGBuffer>,
     bounds: (Vec3, Vec3),
+    /// The set's own G-buffer, which the GPU composites read at every 2^shift-th texel
+    set_gbuf: Option<Arc<UvGBuffer>>,
+    device: Option<Arc<dyn CompositeDevice>>,
+    /// Set when the app changes the composite device: the snapshot's jobs stop before their
+    /// next attempt and free the worker for the new device's pictures
+    cancel: Arc<AtomicBool>,
 }
 
 impl ThumbSnapshot {
-    /// Snapshot texture set `ts` of `s`, with the G-buffer from `gbufs` (built on a miss).
-    pub fn new(s: &Session, ts: usize, gbufs: &mut GbufCache) -> Option<ThumbSnapshot> {
+    /// Snapshot texture set `ts` of `s`, with the G-buffer from `gbufs` (built on a miss),
+    /// rendering on `device` when given.
+    pub fn new(s: &Session, ts: usize, gbufs: &mut GbufCache, device: Option<Arc<dyn CompositeDevice>>) -> Option<ThumbSnapshot> {
         let material = s.doc.project.texture_set(ts).ok()?.material;
         let gbuf = gbufs.get(&s.mesh, s.mesh_id, material);
         Some(ThumbSnapshot {
@@ -61,6 +74,9 @@ impl ThumbSnapshot {
             mesh: s.mesh.clone(),
             gbuf,
             bounds: s.mesh.bounds(),
+            set_gbuf: s.caches.get(ts).map(|cache| cache.gbuf.clone()),
+            device,
+            cancel: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -87,8 +103,24 @@ impl ThumbSnapshot {
             && self.images.iter().all(|(key, image)| session.images.get(key).is_some_and(|current| Arc::ptr_eq(current, image)))
     }
 
-    /// Render `target`: the work of one job.
-    pub fn render(&self, target: ThumbTarget) -> Option<ThumbImage> {
+    /// Render `target`: the work of one job. On the device when the snapshot has one (a refusal
+    /// renders on the CPU); its error is returned.
+    pub fn render(&self, target: ThumbTarget) -> Result<Option<ThumbImage>, String> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err("the thumbnail was cancelled".into());
+        }
+
+        let Some(plan) = ThumbPlan::new(&self.project, self.ts, target) else { return Ok(None) };
+        if let (Some(device), Some(set_gbuf)) = (&self.device, &self.set_gbuf)
+            && let Some(image) = self.render_on(device.as_ref(), set_gbuf, &plan)?
+        {
+            return Ok(Some(image));
+        }
+
+        if self.cancel.load(Ordering::Acquire) {
+            return Err("the thumbnail was cancelled".into());
+        }
+
         let inp = Inputs {
             project: &self.project,
             ts: self.ts,
@@ -101,13 +133,59 @@ impl ThumbSnapshot {
             images: &self.images,
             bounds: self.bounds,
         };
-        thumb::render(&inp, target)
+        Ok(plan.render(&inp))
+    }
+
+    /// The prepared plan composited on `device` (None when it refuses the layer): at the set's size
+    /// halved down to at least [`THUMB_TEXELS`] per side, picked to a [`THUMB_TEXELS`] square
+    fn render_on(&self, device: &dyn CompositeDevice, set_gbuf: &Arc<UvGBuffer>, plan: &ThumbPlan) -> Result<Option<ThumbImage>, String> {
+        // A layer kept with the stack it reads draws among the other layers: the CPU cuts it out
+        if !matches!(plan.output, ThumbOutput::Mask(_)) && !plan.draws_alone(self.ts) {
+            return Ok(None);
+        }
+
+        let side = set_gbuf.width.min(set_gbuf.height);
+        let shift = (side / THUMB_TEXELS).checked_ilog2().unwrap_or(0);
+        let job = CompositeJob {
+            project: &plan.project,
+            ts: self.ts,
+            pixels: &self.pixels,
+            mesh: &self.mesh,
+            gbuf: set_gbuf,
+            baked: &self.baked,
+            images: &self.images,
+            shift,
+            padding: None,
+            cancel: Some(&self.cancel),
+        };
+        match device.thumbnail(&job, plan.output) {
+            Ok(image) => Ok(Some(square(image, THUMB_TEXELS))),
+            Err(GpuFailure::Refused(_)) => Ok(None),
+            Err(GpuFailure::Device(error)) => Err(error),
+        }
     }
 
     /// Whether the layer or effect `target` shows still exists in the snapshot's project.
     fn has(&self, target: ThumbTarget) -> bool {
         has_target(&self.project, target)
     }
+}
+
+/// `image` picked to a `side` square at the nearest texels (the CPU thumbnails are square)
+fn square(image: ThumbImage, side: u32) -> ThumbImage {
+    if (image.width, image.height) == (side, side) {
+        return image;
+    }
+
+    let pick = |at: u32, length: u32| (u64::from(2 * at + 1) * u64::from(length) / u64::from(2 * side)) as u32;
+    let mut rgba = Vec::with_capacity((side * side) as usize * 4);
+    for y in 0..side {
+        for x in 0..side {
+            let offset = (pick(y, image.height) * image.width + pick(x, image.width)) as usize * 4;
+            rgba.extend_from_slice(image.rgba.get(offset..offset + 4).unwrap_or(&[0; 4]));
+        }
+    }
+    ThumbImage { width: side, height: side, rgba }
 }
 
 fn has_target(p: &Project, target: ThumbTarget) -> bool {
@@ -161,7 +239,8 @@ struct Job {
 struct Done {
     generation: u64,
     target: ThumbTarget,
-    image: Option<ThumbImage>,
+    /// The picture, or the GPU's error (the entry stays empty)
+    image: Result<Option<ThumbImage>, String>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -214,6 +293,11 @@ pub struct ThumbService {
     inline: VecDeque<Job>,
     /// Pictures computed (tests, benchmarks).
     pub rendered: u64,
+    device: Option<Arc<dyn CompositeDevice>>,
+    /// GPU errors of finished jobs, for the app to report
+    errors: Vec<String>,
+    /// The last error reported: the same error of the next pictures is not repeated
+    last_error: Option<String>,
     /// The cached pictures' bytes in the cache ledger
     ledger: LedgerShare,
 }
@@ -240,6 +324,17 @@ impl Default for ThumbService {
             spawned: false,
             inline: VecDeque::new(),
             rendered: 0,
+            device: None,
+            errors: Vec::new(),
+            last_error: None,
+        }
+    }
+}
+
+impl Drop for ThumbService {
+    fn drop(&mut self) {
+        if let Some(snapshot) = &self.snapshot {
+            snapshot.cancel.store(true, Ordering::Release);
         }
     }
 }
@@ -247,6 +342,31 @@ impl Default for ThumbService {
 impl ThumbService {
     pub fn new() -> ThumbService {
         ThumbService::default()
+    }
+
+    /// Render the next pictures on `device` (None: GPU compositing off or no GPU, the CPU
+    /// renders them). A change redraws every picture on the new device.
+    pub fn set_composite_device(&mut self, device: Option<Arc<dyn CompositeDevice>>) {
+        let same = match (&self.device, &device) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            // Jobs of the old device stop, and its errors are reported again on the new one
+            if let Some(snapshot) = &self.snapshot {
+                snapshot.cancel.store(true, Ordering::Release);
+            }
+            self.device = device;
+            self.snapshot = None;
+            self.seen = None;
+            self.last_error = None;
+        }
+    }
+
+    /// The GPU errors of thumbnails finished since the last call
+    pub fn take_errors(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.errors)
     }
 
     /// Start of a frame: forget what the last frame asked for (but what it asked for after its poll) and notice document changes
@@ -271,7 +391,11 @@ impl ThumbService {
             return;
         }
 
-        self.snapshot = ThumbSnapshot::new(session, texture_set, &mut self.gbufs).map(Arc::new);
+        // Pending GPU compiles must stop polling once their snapshot is superseded
+        if let Some(outgoing) = &self.snapshot {
+            outgoing.cancel.store(true, Ordering::Release);
+        }
+        self.snapshot = ThumbSnapshot::new(session, texture_set, &mut self.gbufs, self.device.clone()).map(Arc::new);
         self.seen = Some(session.revision);
         self.generation = self.generation.wrapping_add(1);
 
@@ -413,8 +537,17 @@ impl ThumbService {
                 continue;
             }
 
+            // A GPU error is reported once and leaves the picture empty until the document changes
+            let image = result.image.unwrap_or_else(|error| {
+                let message = format!("The layer thumbnail failed on the GPU: {error}");
+                if self.last_error.as_ref() != Some(&message) {
+                    self.last_error = Some(message.clone());
+                    self.errors.push(message);
+                }
+                None
+            });
             self.versions = self.versions.wrapping_add(1);
-            let entry = Entry { image: result.image.map(Arc::new), generation: result.generation, version: self.versions };
+            let entry = Entry { image: image.map(Arc::new), generation: result.generation, version: self.versions };
             self.cache.insert(result.target, entry);
             changed = true;
         }
@@ -451,6 +584,9 @@ impl ThumbService {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
+    mod thumb_device;
+    use thumb_device::ThumbDevice;
+
     use super::*;
     use texturecraft_core::Channel;
     use texturecraft_geom::primitives;
@@ -462,7 +598,9 @@ mod tests {
     fn held_worker() -> (ThumbService, std::sync::mpsc::Receiver<Job>, std::sync::mpsc::Sender<Done>) {
         let (sender, jobs) = std::sync::mpsc::channel();
         let (results, receiver) = std::sync::mpsc::channel();
-        let service = ThumbService { worker: Some(Worker { tx: sender, rx: receiver }), spawned: true, ..Default::default() };
+        let mut service = ThumbService::new();
+        service.worker = Some(Worker { tx: sender, rx: receiver });
+        service.spawned = true;
         (service, jobs, results)
     }
 
@@ -472,7 +610,7 @@ mod tests {
         let baked = session.doc.baked.entry(0).or_default();
         baked.resolution = 1;
         baked.maps.insert(texturecraft_core::BakedMap::Height, Arc::new(vec![f32::NAN]));
-        let snapshot = ThumbSnapshot::new(&session, 0, &mut GbufCache::default()).unwrap();
+        let snapshot = ThumbSnapshot::new(&session, 0, &mut GbufCache::default(), None).unwrap();
 
         assert!(snapshot.matches(&session, 0), "unchanged shared data must not invalidate every frame");
 
@@ -489,7 +627,7 @@ mod tests {
         baked.resolution = 4096;
         baked.maps.insert(texturecraft_core::BakedMap::Normal, Arc::new(vec![0.5; 4096 * 4096 * 3]));
         baked.maps.insert(texturecraft_core::BakedMap::AmbientOcclusion, Arc::new(vec![0.5; 4096 * 4096]));
-        let snapshot = ThumbSnapshot::new(&session, 0, &mut GbufCache::default()).unwrap();
+        let snapshot = ThumbSnapshot::new(&session, 0, &mut GbufCache::default(), None).unwrap();
         let start = std::time::Instant::now();
 
         for _ in 0..20 {
@@ -497,6 +635,94 @@ mod tests {
         }
 
         eprintln!("20 unchanged snapshot comparisons, 4K normal + AO (256 MiB): {:?}", start.elapsed());
+    }
+
+    /// A job dispatched for one device stops once the app switches devices, instead of keeping
+    /// the worker busy with a picture nobody shows
+    #[test]
+    fn a_device_change_cancels_the_old_devices_jobs() {
+        let session = test_session().unwrap();
+        let target = ThumbTarget::Content { layer: session.selected_layer().unwrap(), channel: Channel::BaseColor };
+        let (mut service, jobs, _results) = held_worker();
+        service.set_composite_device(Some(Arc::new(ThumbDevice(None))));
+        service.begin_frame(&session, 0.0);
+        service.get(&session, target);
+        service.poll(&session);
+        let job = jobs.try_recv().unwrap();
+
+        service.set_composite_device(None);
+        assert!(job.snapshot.render(target).is_err(), "the old device's job stops");
+    }
+
+    #[test]
+    fn dropping_the_service_cancels_dispatched_previews() {
+        let session = test_session().unwrap();
+        let target = ThumbTarget::Content { layer: session.selected_layer().unwrap(), channel: Channel::BaseColor };
+        let (mut service, jobs, _results) = held_worker();
+        service.set_composite_device(Some(Arc::new(ThumbDevice(None))));
+        service.begin_frame(&session, 0.0);
+        service.get(&session, target);
+        service.poll(&session);
+        let job = jobs.try_recv().unwrap();
+
+        drop(service);
+
+        assert!(job.snapshot.render(target).is_err());
+    }
+
+    /// The same GPU error on a new device is reported again
+    #[test]
+    fn a_device_change_reports_the_same_error_again() {
+        let session = test_session().unwrap();
+        let target = ThumbTarget::Content { layer: session.selected_layer().unwrap(), channel: Channel::BaseColor };
+        let error = GpuFailure::Device("Not enough GPU memory for a test".into());
+        let (mut service, jobs, results) = held_worker();
+        let mut reported = Vec::new();
+        for frame in 0..2 {
+            service.set_composite_device(Some(Arc::new(ThumbDevice(Some(error.clone())))));
+            service.begin_frame(&session, f64::from(frame));
+            service.get(&session, target);
+            service.poll(&session);
+            let job = jobs.try_recv().unwrap();
+            results.send(Done { generation: job.generation, target, image: job.snapshot.render(target) }).unwrap();
+            service.begin_frame(&session, f64::from(frame) + 0.5);
+            service.get(&session, target);
+            service.poll(&session);
+            reported.push(service.take_errors().len());
+        }
+        assert_eq!(reported, [1, 1], "each device reports its error");
+    }
+
+    /// A layer thumbnail comes from the device as a square of the thumbnail size; a device error
+    /// is reported once and leaves the picture empty; a refusal renders on the CPU
+    #[test]
+    fn layer_thumbnails_render_on_the_device_and_report_its_errors() {
+        let session = test_session().unwrap();
+        let target = ThumbTarget::Content { layer: session.selected_layer().unwrap(), channel: Channel::BaseColor };
+        let snapshot = |device: Option<GpuFailure>| ThumbSnapshot::new(&session, 0, &mut GbufCache::default(), Some(Arc::new(ThumbDevice(device)))).unwrap();
+
+        let image = snapshot(None).render(target).unwrap().unwrap();
+        assert_eq!((image.width, image.height), (THUMB_TEXELS, THUMB_TEXELS));
+        assert!(image.rgba.as_chunks::<4>().0.iter().all(|pixel| *pixel == [9, 8, 7, 6]));
+        let error = "The GPU reported an error in a test".to_string();
+        assert_eq!(snapshot(Some(GpuFailure::Device(error.clone()))).render(target), Err(error.clone()));
+        let on_cpu = ThumbSnapshot::new(&session, 0, &mut GbufCache::default(), None).unwrap().render(target);
+        assert_eq!(snapshot(Some(GpuFailure::Refused("a test refusal".into()))).render(target), on_cpu);
+
+        let (mut service, jobs, results) = held_worker();
+        service.set_composite_device(Some(Arc::new(ThumbDevice(Some(GpuFailure::Device(error))))));
+        service.begin_frame(&session, 0.0);
+        service.get(&session, target);
+        service.poll(&session);
+        let job = jobs.try_recv().unwrap();
+        results.send(Done { generation: job.generation, target, image: job.snapshot.render(target) }).unwrap();
+        service.begin_frame(&session, 0.1);
+        service.get(&session, target);
+        service.poll(&session);
+
+        assert_eq!(service.take_errors().len(), 1);
+        assert!(service.is_fresh(target) && service.get(&session, target).image.is_none(), "the failed picture is not queued again");
+        assert!(jobs.try_recv().is_err());
     }
 
     #[test]
@@ -625,7 +851,7 @@ mod tests {
 
         // Finishing stale work frees a slot for the newest document, without caching old results
         for job in queued {
-            results.send(Done { generation: job.generation, target: job.target, image: None }).unwrap();
+            results.send(Done { generation: job.generation, target: job.target, image: Ok(None) }).unwrap();
         }
 
         assert_eq!(snapshots.iter().filter(|snapshot| snapshot.strong_count() > 0).count(), 1, "completed jobs release stale snapshots");

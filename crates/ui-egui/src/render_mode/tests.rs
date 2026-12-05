@@ -215,6 +215,107 @@ fn settling_after_the_first_gpu_frame_keeps_its_image() {
     assert_eq!(view.held, Some(previous_texture));
 }
 
+/// An error the GPU reports while tracing is shown and the scene stays off the CPU tracer, until it changes.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_gpu_trace_error_is_shown_without_a_cpu_render() {
+    let Some(mut app) = gpu_app() else { return };
+
+    let context = egui::Context::default();
+    draw_gpu(&mut app, &context, 0.0).drop_without_applying_deltas();
+    let error = "The GPU reported an error in GPU path tracing: a test";
+    app.render.gpu.as_ref().unwrap().status.lock().unwrap().error = Some(error.into());
+
+    for frame in 1..=2 {
+        draw_gpu(&mut app, &context, f64::from(frame) * 0.01).drop_without_applying_deltas();
+        assert!(app.render.job.is_none(), "frame {frame}: no CPU render");
+        assert_eq!(app.render.gpu_failure.as_ref().map(|(_, shown)| shown.as_str()), Some(error));
+    }
+    assert!(app.toasts.iter().any(|toast| toast.text.contains(error)));
+}
+
+/// After a GPU error the retained image can still be saved: the save reads it back although
+/// no more samples are traced
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_failed_gpu_render_still_reads_its_image_back_for_saving() {
+    let Some(mut app) = gpu_app() else { return };
+
+    let context = egui::Context::default();
+    draw_gpu(&mut app, &context, 0.0).drop_without_applying_deltas();
+    let error = "The GPU reported an error in GPU path tracing: a test";
+    app.render.gpu.as_ref().unwrap().status.lock().unwrap().error = Some(error.into());
+    draw_gpu(&mut app, &context, 0.01).drop_without_applying_deltas();
+    assert!(app.render.gpu_failure.is_some());
+
+    // "Save render..." asks for the copy
+    *app.render.gpu.as_ref().unwrap().read.lock().unwrap() = super::Read::Wanted;
+    draw_gpu(&mut app, &context, 0.02).drop_without_applying_deltas();
+    assert!(!matches!(*app.render.gpu.as_ref().unwrap().read.lock().unwrap(), super::Read::Wanted), "the failed render copies its image for the save");
+}
+
+/// A save while the failure view shows the retained smaller image copies that image, not the
+/// new full-size texture the failed trace never resolved
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_failed_render_saves_the_image_it_shows() {
+    let Some(mut app) = gpu_app() else { return };
+
+    let context = egui::Context::default();
+    draw_gpu(&mut app, &context, 0.0).drop_without_applying_deltas();
+    let view = app.render.gpu.as_ref().unwrap();
+    let retained = (view.out.width(), view.out.height());
+    view.status.lock().unwrap().samples = 1;
+
+    // The camera settles: the view grows to full size and keeps the smaller image up
+    draw_gpu(&mut app, &context, MOTION_SETTLE_S + 0.1).drop_without_applying_deltas();
+    let view = app.render.gpu.as_ref().unwrap();
+    assert!(view.held.is_some() && (view.out.width(), view.out.height()) != retained);
+    let error = "The GPU reported an error in GPU path tracing: a test";
+    view.status.lock().unwrap().error = Some(error.into());
+    draw_gpu(&mut app, &context, MOTION_SETTLE_S + 0.11).drop_without_applying_deltas();
+    assert!(app.render.gpu_failure.is_some());
+
+    // "Save render..." asks for the copy: it holds the retained image
+    *app.render.gpu.as_ref().unwrap().read.lock().unwrap() = super::Read::Wanted;
+    draw_gpu(&mut app, &context, MOTION_SETTLE_S + 0.12).drop_without_applying_deltas();
+    let view = app.render.gpu.as_ref().unwrap();
+    let read = view.read.lock().unwrap();
+    let readback = match &*read {
+        super::Read::Copied(readback) => {
+            readback.map();
+            readback
+        }
+        super::Read::Mapping(readback) => readback,
+        _ => panic!("the failed render copies its image for the save"),
+    };
+    let device = &app.render_state.as_ref().unwrap().device;
+    device.poll(texturecraft_render::wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+    let (width, height, _) = readback.take().flatten().expect("the copy maps");
+    assert_eq!((width, height), retained, "the save copies the image on screen");
+}
+
+/// An error of the scene traced before a change is not held against the changed scene,
+/// which renders on the GPU
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_gpu_trace_error_of_a_previous_scene_is_discarded() {
+    let Some(mut app) = gpu_app() else { return };
+
+    let context = egui::Context::default();
+    draw_gpu(&mut app, &context, 0.0).drop_without_applying_deltas();
+    let error = "The GPU reported an error in GPU path tracing: a test";
+    app.render.gpu.as_ref().unwrap().status.lock().unwrap().error = Some(error.into());
+
+    // The scene changes before the next frame reads the error
+    texturecraft_engine::execute(&mut app.session, "textureSet.settings", &serde_json::json!({"heightStrength": 5.0})).unwrap();
+    app.session.update();
+    draw_gpu(&mut app, &context, 0.01).drop_without_applying_deltas();
+    assert!(app.render.gpu_failure.is_none() && app.render.gpu_error.is_none(), "the changed scene is not refused");
+    assert!(app.render.job.is_none(), "no CPU render");
+    assert_eq!(app.render.gpu.as_ref().unwrap().scene_key, gpu_scene_key(&app.session), "the changed scene is traced");
+}
+
 /// A finished low-sample render must wake again to release its retained preview.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]

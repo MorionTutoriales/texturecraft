@@ -32,7 +32,17 @@ impl PreviewRequest {
             ShelfPreview::GeneratorSet { generator, images } => {
                 Some(mask_preview_image(self.size_px, &shape.get()?.generator_reading(generator.as_ref().clone(), images, self.size_px)?))
             }
-            ShelfPreview::SmartMaterial(id) => Some(material_preview_image(self.size_px, &shape.get()?.material(id, self.size_px)?)),
+            ShelfPreview::SmartMaterial(id) => {
+                let orb = shape.get()?;
+                orb.set_composite_device(crate::preview_device::current());
+                match orb.material(id, self.size_px) {
+                    Ok(pixels) => Some(material_preview_image(self.size_px, &pixels?)),
+                    Err(error) => {
+                        crate::preview_device::report_error(id, &error.to_string());
+                        None
+                    }
+                }
+            }
             preview => preview.image(self.size_px),
         }
     }

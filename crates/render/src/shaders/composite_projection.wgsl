@@ -900,7 +900,7 @@ fn p1_tile_cover(op: Operation, uv: vec2<f32>) -> f32 {
 
 // The alpha of a cropped frame's image (its frame record) at the first image point, with the fill's sampling (compose Texel::shape_cover)
 fn p1_frame_alpha(op: Operation, samples: P1Samples, uv: vec2<f32>, neighbours: P1Neighbours, copy: P1Copy) -> f32 {
-    let alpha_image = srgb[u32(op.uv.x) + P1_DECAL_ALPHA_WORD];
+    let alpha_image = decal_alpha_image(srgb[u32(op.uv.x) + P1_DECAL_ALPHA_WORD], uv);
     if alpha_image == P1_MISSING {
         return 1.0;
     }

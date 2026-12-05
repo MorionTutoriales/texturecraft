@@ -102,5 +102,5 @@ pub mod distance_test_hooks {
     pub use crate::distance_envelope::DistanceEnvelope;
     pub use crate::shape_distance::{edge_distances, trail_distances};
 }
-pub use thumb::{THUMB_TEXELS, ThumbImage, ThumbTarget};
+pub use thumb::{THUMB_TEXELS, ThumbImage, ThumbOutput, ThumbPlan, ThumbTarget};
 pub use tile_pattern::{TileLayout, prepare_tile_layout};

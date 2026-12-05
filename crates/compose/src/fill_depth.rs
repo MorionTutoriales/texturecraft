@@ -18,7 +18,7 @@ impl FillDepth {
             return ProjectorDepth::build(view, mesh).map(Self::Single);
         };
 
-        // Share one grid's storage and raster budget across the copy views
+        // Share one grid's storage across the copy views
         let maps: Box<_> = ProjectorDepth::build_copies(view, mesh, &symmetry, center, radius).into_boxed_slice();
 
         maps.iter().any(Option::is_some).then_some(Self::Copies(maps))

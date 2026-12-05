@@ -122,6 +122,35 @@ fn the_general_page_starts_at_the_reference_defaults() {
 }
 
 #[test]
+fn gpu_budget_can_be_set_and_restored_to_auto_by_keyboard() {
+    let mut harness = harness(Session::closed().unwrap());
+    open_settings(&mut harness);
+    let label = "Auto GPU memory budget";
+    let toggle = harness.get_by_role_and_label(Role::CheckBox, label);
+    assert_eq!(toggle.accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    toggle.scroll_to_me();
+    harness.run_steps(3);
+    harness.get_by_role_and_label(Role::CheckBox, label).focus();
+    harness.run_steps(2);
+
+    harness.key_press(egui::Key::Space);
+    harness.run_steps(3);
+    let input = harness.get_by_role_and_label(Role::SpinButton, "GPU memory budget");
+    assert!(!input.accesskit_node().is_disabled());
+    input.set_value_accesskit(256.0);
+    harness.run_steps(3);
+
+    assert_eq!(harness.state().ui.windows.settings_draft.as_ref().unwrap().prefs.gpu_memory_budget_mb, 256);
+    harness.get_by_role_and_label(Role::CheckBox, label).focus();
+    harness.run_steps(2);
+    harness.key_press(egui::Key::Space);
+    harness.run_steps(3);
+
+    assert_eq!(harness.state().ui.windows.settings_draft.as_ref().unwrap().prefs.gpu_memory_budget_mb, 0);
+    assert!(harness.query_by_role_and_label(Role::SpinButton, "GPU memory budget").is_none());
+}
+
+#[test]
 fn plus_leaves_a_saved_auto_cache_budget_for_a_cap() {
     let mut h = harness(texturecraft_engine::sample_session(128, 32).unwrap());
     open_settings(&mut h);

@@ -38,3 +38,4 @@ rustix = { workspace = true }
 [dev-dependencies]
 tempfile = "3"
 rmcp = { workspace = true, features = ["client"] }
+texturecraft-render = { workspace = true, features = ["test-support"] }

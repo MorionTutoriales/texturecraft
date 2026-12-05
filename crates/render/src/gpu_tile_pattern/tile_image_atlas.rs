@@ -1,6 +1,6 @@
 use super::{
-    Arc, AtlasMips, ColorPart, IMAGE_ROWS, ImageRegion, ImageRes, MAX_ATLAS_BYTES, MAX_COLOR_ATLAS_BYTES, MAX_PENDING_UPLOAD_BYTES, RawPlane, RgbaEncoding,
-    RgbaLevel, RgbaRegion, Weak, arrange_images, atlas_texture, levels_of,
+    Arc, AtlasMips, ColorPart, IMAGE_ROWS, ImageRegion, ImageRes, MAX_PENDING_UPLOAD_BYTES, RawPlane, RgbaEncoding, RgbaLevel, RgbaRegion, Weak,
+    arrange_images, atlas_texture, levels_of,
 };
 
 pub(crate) struct TileImageAtlas {
@@ -9,7 +9,11 @@ pub(crate) struct TileImageAtlas {
     pub(super) color: Vec<RgbaRegion>,
     pub(super) color_mips: Vec<AtlasMips>,
     pub(super) raw: Vec<(Weak<Vec<f32>>, ImageRegion)>,
+    /// Projector planes in a composite share its surface mesh
+    projector_mesh: Option<Weak<texturecraft_geom::Mesh>>,
     pub(crate) view: wgpu::TextureView,
+    /// Bytes of its texture, counted against the memory budget
+    pub(crate) bytes: u64,
 }
 
 impl TileImageAtlas {
@@ -23,7 +27,9 @@ impl TileImageAtlas {
     }
 
     pub(crate) fn is_live(&self) -> bool {
-        self.images.iter().all(|image| image.strong_count() != 0) && self.raw.iter().all(|(texels, _)| texels.strong_count() != 0)
+        self.projector_mesh.as_ref().is_none_or(|mesh| mesh.strong_count() != 0)
+            && self.images.iter().all(|image| image.strong_count() != 0)
+            && self.raw.iter().all(|(texels, _)| texels.strong_count() != 0)
     }
 
     pub(crate) fn empty_view(device: &wgpu::Device) -> wgpu::TextureView {
@@ -68,13 +74,15 @@ impl TileImageAtlas {
     }
 
     /// Upload `gray` (one plane each), `color` (one to four planes each by encoding, plus the
-    /// chosen halved levels) and `raw` (one exact-f32 plane each) into one array texture.
+    /// chosen halved levels) and `raw` (one exact-f32 plane each, `depth` rasterizing the planes
+    /// the GPU writes) into one array texture.
     pub(crate) fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         gray: &[&Arc<ImageRes>],
         color: &[(&Arc<ImageRes>, AtlasMips)],
         raw: &[RawPlane],
+        depth: Option<&crate::gpu_image_source::GpuProjectorDepth>,
     ) -> Result<Self, String> {
         let limits = device.limits();
         let size = |image: &Arc<ImageRes>| [image.width.max(1), image.height.max(1)];
@@ -95,9 +103,7 @@ impl TileImageAtlas {
             .chain(color_parts.iter().flatten().flat_map(|&(_, size, encoding)| std::iter::repeat_n(size, encoding as usize)))
             .chain(raw.iter().map(|plane| plane.size.map(|side| side.max(1))))
             .collect();
-        let budget = if color.is_empty() && raw.is_empty() { MAX_ATLAS_BYTES } else { MAX_COLOR_ATLAS_BYTES };
-        let (extent, regions) =
-            arrange_images(&sizes, limits.max_texture_dimension_2d, limits.max_texture_array_layers, device.adapter_info().backend, budget)?;
+        let (extent, regions) = arrange_images(&sizes, limits.max_texture_dimension_2d, limits.max_texture_array_layers, device.adapter_info().backend)?;
         let texture = atlas_texture(device, extent[0], extent[1], extent[2]);
         let mut pixels = Vec::new();
         let mut pending = 0;
@@ -151,7 +157,13 @@ impl TileImageAtlas {
         }
         let mut raw_layout = Vec::new();
         for (plane, region) in raw.iter().zip(remaining) {
-            upload(region, &|index| plane.texels.get(index).copied().unwrap_or_default().to_bits())?;
+            match &plane.raster {
+                Some(grid) => {
+                    let depth = depth.ok_or("The GPU projector depth passes are missing.")?;
+                    depth.raster_into((device, queue), &grid.pack()?, &texture, region.origin)?;
+                }
+                None => upload(region, &|index| plane.texels.get(index).copied().unwrap_or_default().to_bits())?,
+            }
             raw_layout.push((Arc::downgrade(&plane.texels), *region));
         }
         let view = texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
@@ -161,7 +173,9 @@ impl TileImageAtlas {
             color: color_layout,
             color_mips: color.iter().map(|&(_, mips)| mips).collect(),
             raw: raw_layout,
+            projector_mesh: raw.iter().find_map(|plane| plane.raster.as_ref()).map(|grid| grid.mesh.clone()),
             view,
+            bytes: extent.into_iter().map(u64::from).product::<u64>() * size_of::<u32>() as u64,
         })
     }
 }
