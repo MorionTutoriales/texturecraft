@@ -28,6 +28,15 @@ pub(crate) struct AutosaveRecovery {
     deleting: Option<String>,
     /// Move the keyboard to the dialog's first answer on its next frame
     take_focus: bool,
+    /// The copy being opened: the dialog says so for a frame before the app stops to read it
+    opening: Option<Opening>,
+}
+
+/// A copy Recover was pressed for
+struct Opening {
+    path: String,
+    /// The dialog has been drawn saying so, so the opening may begin
+    announced: bool,
 }
 
 /// What a button of the dialog asks for, by the copy's place in the list
@@ -103,7 +112,31 @@ impl AutosaveRecovery {
             retire(marker);
         }
 
-        (!offered.is_empty()).then_some(Self { markers: kept, copies: offered, closed: false, deleting: None, take_focus: true })
+        (!offered.is_empty()).then_some(Self { markers: kept, copies: offered, closed: false, deleting: None, take_focus: true, opening: None })
+    }
+}
+
+/// Whether the dialog is on screen
+pub(crate) fn visible(app: &TextureCraftApp) -> bool {
+    app.autosave_recovery.as_ref().is_some_and(|recovery| !recovery.closed && !recovery.copies.is_empty())
+}
+
+/// Escape answers the delete question first, then closes the dialog; it goes no further, so it doesn't cancel a stroke.
+/// Read in `menus::shortcuts` while no widget has the keyboard, as the other dialogs' keys are
+pub(crate) fn keys_in(app: &mut TextureCraftApp, input: &mut egui::InputState, popup_open: bool) {
+    if popup_open || app.ui.windows.unsaved.is_some() || !input.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+        return;
+    }
+
+    if let Some(recovery) = &mut app.autosave_recovery
+        && recovery.opening.is_none()
+    {
+        if recovery.deleting.is_some() {
+            recovery.deleting = None;
+            recovery.take_focus = true;
+        } else {
+            recovery.closed = true;
+        }
     }
 }
 
@@ -119,9 +152,21 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
         return;
     }
 
+    if let Some(opening) = &mut recovery.opening {
+        if opening.announced {
+            open_copy(app);
+            return;
+        }
+
+        opening.announced = true;
+        ctx.request_repaint();
+    }
+
+    let Some(recovery) = &mut app.autosave_recovery else { return };
     let take_focus = std::mem::take(&mut recovery.take_focus);
-    let escape = ctx.input(|input| input.raw.events.iter().any(|event| matches!(event, egui::Event::Key { key: egui::Key::Escape, pressed: true, .. })));
-    let escape = escape && app.ui.windows.unsaved.is_none() && !egui::Popup::is_any_open(ctx);
+    // Not the raw events: `keys_in` takes an Escape no widget had, and it must not answer twice
+    let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+    let escape = escape && app.ui.windows.unsaved.is_none() && !egui::Popup::is_any_open(ctx) && recovery.opening.is_none();
     let asking = recovery.deleting.is_some();
     let mut open = true;
     let mut not_now = false;
@@ -132,11 +177,20 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
         egui::ScrollArea::vertical().max_height(LIST_HEIGHT).auto_shrink([false, true]).show(ui, |ui| {
             for (index, copy) in recovery.copies.iter().enumerate() {
                 let deleting = recovery.deleting.as_deref() == Some(copy.path.as_str());
-                row(ui, index, copy, deleting, take_focus && (index == 0 || deleting), &mut request);
+                let opening = recovery.opening.is_some();
+                ui.add_enabled_ui(!opening, |ui| row(ui, index, copy, deleting, take_focus && (index == 0 || deleting), &mut request));
                 ui.separator();
             }
         });
-        not_now = ui.button(tr("Not now")).clicked();
+        if let Some(opening) = &recovery.opening {
+            let name = recovery.copies.iter().find(|copy| copy.path == opening.path).map_or_else(String::new, |copy| project_stem(&copy.name).to_owned());
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(trf("Recovering {name}...", &[("name", &name)]));
+            });
+        } else {
+            not_now = ui.button(tr("Not now")).clicked();
+        }
     });
 
     // Escape answers the delete question first, then closes the dialog
@@ -224,15 +278,22 @@ fn answer(app: &mut TextureCraftApp, request: Request) {
     };
     let Some(copy) = recovery.copies.get(index).cloned() else { return };
 
-    if !still_listed(&copy) {
-        app.answer_recovery(Path::new(&copy.path));
-        app.toast(trf("{name} has changed since this list was made", &[("name", &project_stem(&copy.name))]), true);
+    if matches!(request, Request::Recover(_)) {
+        // Opening a project stops the app until it is read, so the dialog says what is happening first
+        let name = project_stem(&copy.name).to_owned();
+        recovery.opening = Some(Opening { path: copy.path, announced: false });
+        app.toast(trf("Recovering {name}...", &[("name", &name)]), false);
         app.announce_latest_toast();
         return;
     }
 
+    if !still_listed(&copy) {
+        stale(app, &copy);
+        return;
+    }
+
     match request {
-        Request::Recover(_) => crate::windows::open_path(app, &copy.path),
+        Request::Recover(_) => {}
         Request::Show(_) => {
             let folder = Path::new(&copy.path).parent().map(Path::to_path_buf).unwrap_or_default();
             if let Err(error) = app.file_dialogs.show_folder(&folder) {
@@ -254,6 +315,26 @@ fn answer(app: &mut TextureCraftApp, request: Request) {
             }
         }
         Request::Keep => {}
+    }
+}
+
+/// A copy this run's autosave replaced since the list was made
+fn stale(app: &mut TextureCraftApp, copy: &AutosaveCopy) {
+    app.answer_recovery(Path::new(&copy.path));
+    app.toast(trf("{name} has changed since this list was made", &[("name", &project_stem(&copy.name))]), true);
+    app.announce_latest_toast();
+}
+
+/// Open the copy Recover was pressed for, now that the dialog has said so
+fn open_copy(app: &mut TextureCraftApp) {
+    let Some(recovery) = &mut app.autosave_recovery else { return };
+    let Some(opening) = recovery.opening.take() else { return };
+    let Some(copy) = recovery.copies.iter().find(|copy| copy.path == opening.path).cloned() else { return };
+
+    if still_listed(&copy) {
+        crate::windows::open_path(app, &copy.path);
+    } else {
+        stale(app, &copy);
     }
 }
 

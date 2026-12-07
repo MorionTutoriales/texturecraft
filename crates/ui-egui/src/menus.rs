@@ -457,6 +457,17 @@ fn effect_command<'a>(app: &TextureCraftApp, id: &'a str) -> &'a str {
     }
 }
 
+/// Whether the dialog offering what an interrupted run left is on screen (never in the browser)
+fn recovery_dialog_open(app: &TextureCraftApp) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    return crate::autosave_recovery::visible(app);
+    #[cfg(target_arch = "wasm32")]
+    return {
+        let _ = app;
+        false
+    };
+}
+
 /// Runs the commands bound to the keys pressed this frame, with no widget but the viewport focused, outside key capture
 pub fn shortcuts(app: &mut TextureCraftApp, ctx: &egui::Context) {
     if crate::keymap::capturing(ctx) || crate::framework::widget_has_keyboard(ctx) {
@@ -565,6 +576,9 @@ pub fn shortcuts(app: &mut TextureCraftApp, ctx: &egui::Context) {
         } else if app.ui.windows.import_resources.is_some() {
             #[cfg(not(target_arch = "wasm32"))]
             crate::import_resources::keys_in(app, input, nothing_focused, popup_open);
+        } else if recovery_dialog_open(app) {
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::autosave_recovery::keys_in(app, input, popup_open);
         } else if popup_open || modal_open || export_input_active {
             // The open list, dialog or export input handles the key
         } else if escape_is_free && app.layer_pick_list.is_some() && input.consume_key(Modifiers::NONE, Key::Escape) {

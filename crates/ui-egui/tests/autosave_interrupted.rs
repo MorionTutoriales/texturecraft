@@ -65,10 +65,21 @@ fn an_interrupted_runs_copies_are_offered_until_answered() {
     let mut first = start();
     assert!(offers(&first, "kept") && offers(&first, "unwanted"));
     assert!(!offers(&first, "quit"), "a run that quit normally left nothing to recover");
-    press(&mut first, "Not now");
-    assert!(!offers(&first, "kept"));
+    // With no widget holding the keyboard, Escape still closes the dialog
+    let focused = first.ctx.memory(|memory| memory.focused());
+    first.ctx.memory_mut(|memory| memory.surrender_focus(focused.expect("the dialog took the keyboard")));
+    first.run_steps(2);
+    first.key_press(egui::Key::Escape);
+    first.run_steps(3);
+    assert!(!offers(&first, "kept"), "Escape closes the dialog");
     first.state_mut().finish_session();
     drop(first);
+
+    let mut closed = start();
+    press(&mut closed, "Not now");
+    assert!(!offers(&closed, "kept"));
+    closed.state_mut().finish_session();
+    drop(closed);
 
     let mut second = start();
     let focused = |name: &str| second.get_by_label(&format!("Recover: {name}")).is_focused();
@@ -82,7 +93,14 @@ fn an_interrupted_runs_copies_are_offered_until_answered() {
     press(&mut second, "Discard: unwanted");
     press(&mut second, "Delete copy: unwanted");
     assert!(!unwanted.exists());
-    press(&mut second, "Recover: kept");
+    second.get_by_label("Recover: kept").click();
+    // The dialog and the notice a screen reader hears both say so, before the app stops to read the project
+    let mut said = false;
+    for _ in 0..6 {
+        second.step();
+        said |= second.query_all_by_label("Recovering kept...").count() >= 2 && second.state().session.doc.project.name != "kept";
+    }
+    assert!(said, "the dialog said it was opening before the project was read");
     assert_eq!(second.state().session.path, None, "the recovered project is saved wherever the user chooses");
     assert_eq!(second.state().session.doc.project.name, "kept");
     assert!(kept.exists());
