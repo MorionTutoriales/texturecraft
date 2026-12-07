@@ -1,7 +1,7 @@
 //! Toolbar layout and input coverage
 
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use texturecraft_engine::{Session, Tool};
 use texturecraft_ui_egui::state::{Mode, ViewLayout};
 use texturecraft_ui_egui::{TextureCraftApp, theme, toolbar};
@@ -245,4 +245,18 @@ fn toolbar_window_snapshots() {
         harness.run_steps(6);
         harness.render().unwrap().save(directory.join(format!("toolbar-{width}-{scale}.png"))).unwrap();
     }
+}
+
+#[test]
+fn compositor_status_announces_the_cpu_fallback_and_its_reason() {
+    let session = Session::new_project("Compositor status", texturecraft_engine::geom::primitives::cube(1.0), "builtin:cube", None, 128).unwrap();
+    let context = eframe::CreationContext::_new_kittest(egui::Context::default());
+    let app = TextureCraftApp::new(&context, session);
+    let mut harness = Harness::builder().build_ui_state(|ui, app| toolbar::status_bar(app, ui), app);
+
+    harness.run();
+    let status = harness.get_by_label("Layers: CPU");
+
+    assert_eq!(status.accesskit_node().live(), egui::accesskit::Live::Polite);
+    assert_eq!(status.accesskit_node().description().as_deref(), Some("The GPU renderer is unavailable."));
 }

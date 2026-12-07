@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 chrono = { workspace = true }
+half = { workspace = true }
 texturecraft-core = { workspace = true }
 texturecraft-texel = { workspace = true }
 texturecraft-geom = { workspace = true }
@@ -18,9 +19,11 @@ texturecraft-paint = { workspace = true }
 texturecraft-bake = { workspace = true }
 texturecraft-formats = { workspace = true }
 rayon = { workspace = true }
-serde = { workspace = true }
+serde = { workspace = true, features = ["rc"] }
+log = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+web-time = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # The built-in text fonts; the web build gets them from the app (`text_cmds::provide_built_in_fonts`).

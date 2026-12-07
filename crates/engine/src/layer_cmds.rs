@@ -87,6 +87,24 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             select
         ),
+        cmd!(
+            "layer.layersAt",
+            "Layers under the cursor",
+            [],
+            None,
+            "{x, y, viewport?: [w,h]} a point on the mesh — {layers: [{layer, name, channels}]}: the layers laying something down there in the shown channels, top first, each with the channels it changes there (R + click lists them)",
+            always,
+            layers_at
+        ),
+        cmd!(
+            "layer.pickAt",
+            "Pick layer under the cursor",
+            [],
+            None,
+            "{x, y, viewport?: [w,h], layer?} a point on the mesh — selects the top layer laying something down there in the shown channels, or `layer`, refused when it lays nothing down there (R + click)",
+            always,
+            pick_at
+        ),
         cmd!("layer.rename", "Rename layer", [], None, "{layer?, name}", has_layer, rename),
         cmd!(
             "layer.visible",
@@ -125,6 +143,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_layer,
             fill_set
         ),
+        cmd!("layer.fill.copyChannel", "Copy channel settings", [], None, "{layer? | effect?: content fill effect id, from, to}", has_layer, fill_copy_channel),
         cmd!(
             "layer.fill.projection",
             "Set fill projection",
@@ -282,6 +301,35 @@ fn new_folder(id: LayerId, name: String, channels: &[Channel]) -> Layer {
     folder
 }
 
+fn pick_at(s: &mut Session, p: &Value) -> Result<Value> {
+    let (Some(x), Some(y)) = (f32p(p, "x"), f32p(p, "y")) else { return Err(bad("layer.pickAt", "`x` and `y` are required")) };
+
+    let viewport = crate::tool_cmds::viewport_of(s, p);
+
+    // An explicitly supplied layer must parse before falling back to the top layer
+    let wanted = match p.get("layer").filter(|layer| !layer.is_null()) {
+        Some(_) => Some(u64p(p, "layer").map(LayerId).ok_or_else(|| bad("layer.pickAt", "`layer` must be a layer id"))?),
+        None => None,
+    };
+    let id = s.pick_layer(texturecraft_geom::glam::Vec2::new(x, y), viewport, wanted)?;
+    Ok(json!({ "layer": id.0 }))
+}
+
+fn layers_at(s: &mut Session, p: &Value) -> Result<Value> {
+    let (Some(x), Some(y)) = (f32p(p, "x"), f32p(p, "y")) else { return Err(bad("layer.layersAt", "`x` and `y` are required")) };
+
+    let viewport = crate::tool_cmds::viewport_of(s, p);
+    let (_, layers) = s.layers_under(texturecraft_geom::glam::Vec2::new(x, y), viewport)?;
+    let layers: Vec<Value> = layers
+        .iter()
+        .map(|(id, channels)| {
+            let name = s.doc.project.layers.get(id).map(|layer| layer.name.as_str()).unwrap_or_default();
+            json!({ "layer": id.0, "name": name, "channels": channels.iter().map(|channel| channel.id()).collect::<Vec<_>>() })
+        })
+        .collect();
+    Ok(json!({ "layers": layers }))
+}
+
 fn select(s: &mut Session, p: &Value) -> Result<Value> {
     if boolp(p, "all") == Some(true) {
         return crate::layer_selection::select_all(s);
@@ -349,6 +397,7 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     if name.chars().count() > 256 {
         return Err(bad("layer.rename", "name is longer than 256 characters"));
     }
+
     s.edit("Rename layer", |s| {
         s.doc.project.layer_mut(id)?.name = name;
         Ok(())
@@ -633,7 +682,7 @@ fn fill_set(session: &mut Session, params: &Value) -> Result<Value> {
         // `normalFormat` alone: the convention of the channel's image
         if let Some(format) = format_existing_image {
             match source.as_mut().or_else(|| fill.sources.get_mut(&channel)) {
-                Some(Source::Image { normal_format, .. }) => *normal_format = format,
+                Some(Source::Image { normal_format, .. } | Source::ImageTiles { normal_format, .. }) => *normal_format = format,
                 _ => return Err(bad(FILL_SET, "`normalFormat` needs an image on the channel")),
             }
         }
@@ -676,6 +725,7 @@ fn fill_set(session: &mut Session, params: &Value) -> Result<Value> {
         }
         Ok(())
     })?;
+
     Ok(Value::Null)
 }
 
@@ -1156,6 +1206,72 @@ fn floats<const N: usize>(p: &Value, key: &str, lo: f32, hi: f32) -> Option<[f32
         }
         value => number(value).map(|given| [given; N]),
     }
+}
+
+/// `source` as a copy onto channel `to`: a colour channel keeps its gradient map stops and any
+/// other channel drops them, the normalization [`with_ramp`] gives a source set on one channel.
+/// The copied source stands in for the channel's current one, so the stops it carries are the
+/// ones a colour destination keeps.
+fn copied_source(to: Channel, source: Source) -> Result<Source> {
+    let carried = source.clone();
+    with_ramp(to, Some(&carried), Some(source), None)?.ok_or_else(|| EngineError::Other("a copied source".into()))
+}
+
+/// Copy the source of fill channel `from` onto channel `to` of the same fill layer or
+/// fill effect, enabling `to` when it was off.
+fn fill_copy_channel(s: &mut Session, p: &Value) -> Result<Value> {
+    let target = fill_target(s, p, "layer.fill.copyChannel")?;
+    let from = channel_param("layer.fill.copyChannel", p, "from")?.ok_or_else(|| bad("layer.fill.copyChannel", "`from` is required"))?;
+    let to = channel_param("layer.fill.copyChannel", p, "to")?.ok_or_else(|| bad("layer.fill.copyChannel", "`to` is required"))?;
+
+    if from == to {
+        return Err(bad("layer.fill.copyChannel", "cannot copy a channel onto itself"));
+    }
+
+    // Reject mask fills before starting an edit so an active box fill stays open
+    if matches!(target, FillTarget::Mask(_)) {
+        return Err(bad("layer.fill.copyChannel", "a mask fill has no channels"));
+    }
+
+    s.edit("Copy channel settings", |s| {
+        match target {
+            // Refused above; kept so the match stays exhaustive
+            FillTarget::Mask(_) => Err(bad("layer.fill.copyChannel", "a mask fill has no channels")),
+            FillTarget::Effect(_) => {
+                let fill = fill_mut(s, target)?;
+                let source = fill.sources.get(&from).cloned().ok_or_else(|| bad("layer.fill.copyChannel", "the channel has no source to copy"))?;
+
+                fill.sources.insert(to, copied_source(to, source)?);
+                fill.material = None;
+                Ok(())
+            }
+            FillTarget::Layer(id) => {
+                let layer = s.doc.project.layer_mut(id)?;
+                if !layer.channels.contains_key(&from) {
+                    return Err(bad("layer.fill.copyChannel", "the channel has no source to copy"));
+                }
+
+                let source = match &layer.kind {
+                    // Enabled channels can take their implicit uniform source
+                    LayerKind::Fill(fill) => fill.source(from),
+                    _ => return Err(EngineError::Other("not a fill layer".into())),
+                };
+
+                let layer = s.doc.project.layer_mut(id)?;
+                match &mut layer.kind {
+                    LayerKind::Fill(fill) => {
+                        fill.sources.insert(to, copied_source(to, source)?);
+                        fill.material = None;
+                    }
+                    _ => return Err(EngineError::Other("not a fill layer".into())),
+                };
+                layer.channels.entry(to).or_default();
+                Ok(())
+            }
+        }
+    })?;
+
+    Ok(Value::Null)
 }
 
 fn fill_projection(s: &mut Session, p: &Value) -> Result<Value> {

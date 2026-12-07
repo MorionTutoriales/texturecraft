@@ -8,7 +8,7 @@ use texturecraft_engine::Tool;
 use crate::TextureCraftApp;
 use crate::drawn_icon::DrawnIcon;
 use crate::frame_gizmo::warp_toolbar::{self, WarpTarget};
-use crate::i18n::{tr, trf};
+use crate::i18n::{n_, tr, trf};
 use crate::keymap::{shortcut_of, tip};
 use crate::state::{Mode, ViewLayout};
 use crate::theme::{GUTTER, Tokens, card};
@@ -333,11 +333,8 @@ fn tool_controls(app: &mut TextureCraftApp, ui: &mut egui::Ui, tokens: &Tokens) 
                 }
             }
 
-            ui.separator();
-            if icon_button(ui, ic::CLOUD_RAIN, tr("Particle brush: particles slide down the surface"), brush.particles.enabled, button_size).clicked() {
-                brush.particles.enabled = !brush.particles.enabled;
-            }
             if crate::symmetry::applies_to(tool) {
+                ui.separator();
                 crate::symmetry::toolbar_controls(app, ui);
             }
 
@@ -585,6 +582,16 @@ pub fn status_bar(app: &mut TextureCraftApp, ui: &mut egui::Ui) {
         .frame(egui::Frame::NONE.fill(tk.chrome).inner_margin(egui::Margin::symmetric(10, 0)))
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
+                if app.session.project_open {
+                    let (label, reason) = app.gpu.as_ref().map_or((n_("Layers: CPU"), n_("The GPU renderer is unavailable.")), |gpu| gpu.compositor_status());
+                    let reason = tr(reason);
+                    let status = ui.label(RichText::new(tr(label)).size(11.0)).on_hover_text(reason);
+                    ui.ctx().accesskit_node_builder(status.id, |node| {
+                        node.set_live(egui::accesskit::Live::Polite);
+                        node.set_description(reason);
+                    });
+                    ui.separator();
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(progress) = app.save_progress() {
                     ui.add(
@@ -607,15 +614,21 @@ pub fn status_bar(app: &mut TextureCraftApp, ui: &mut egui::Ui) {
                     }
                 } else if let Some(job) = &app.resize {
                     let bar = egui::ProgressBar::new(job.progress.fraction()).desired_width(PROGRESS_WIDTH_PT).desired_height(PROGRESS_HEIGHT_PT);
-                    ui.add(bar.animate(true).text(RichText::new(tr("Resizing")).size(PROGRESS_TEXT_SIZE_PT)));
+                    ui.add(bar.animate(true).text(RichText::new(tr("Resizing textures")).size(PROGRESS_TEXT_SIZE_PT)));
+                } else if app.gpu.as_ref().is_some_and(|gpu| gpu.cpu_padding_pending()) {
+                    ui.add(egui::Spinner::new().size(10.0));
+                    ui.label(RichText::new(tr("CPU preparing UV padding")).size(11.0));
                 } else if let Some(progress) = app.gpu.as_ref().and_then(|g| g.composite_progress(&app.session)) {
                     ui.add(
                         egui::ProgressBar::new(progress)
                             .desired_width(PROGRESS_WIDTH_PT)
                             .desired_height(PROGRESS_HEIGHT_PT)
-                            .text(RichText::new(tr("Compositing")).size(PROGRESS_TEXT_SIZE_PT)),
+                            .text(RichText::new(tr("CPU compositing")).size(PROGRESS_TEXT_SIZE_PT)),
                     );
                     ui.ctx().request_repaint();
+                } else if app.gpu.as_ref().is_some_and(|gpu| gpu.gpu_composite_pending()) {
+                    ui.add(egui::Spinner::new().size(10.0));
+                    ui.label(RichText::new(tr("GPU compositing")).size(11.0));
                 } else if let Some(msg) = app.session.log.last() {
                     ui.label(RichText::new(&msg.message).size(11.0).color(tk.text_dim));
                 }

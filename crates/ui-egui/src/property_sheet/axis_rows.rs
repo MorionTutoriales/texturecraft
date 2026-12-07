@@ -5,7 +5,7 @@ use std::ops::RangeInclusive;
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Rect, Response, Role, Sense, Stroke, StrokeKind, WidgetInfo, pos2, vec2};
 
 use super::row::SECTION_CAPTION_CENTER;
-use super::slider::{DIAL_AIR, DIAL_RADIUS, KNOB_RADIUS};
+use super::slider::{DIAL_AIR, DIAL_RADIUS, KNOB_RADIUS, shown_value};
 use super::switch_control::PILL_SIZE;
 use super::track::Track;
 use super::{BLOCK_MARGIN, PropertySheet, SMALL_TEXT_SIZE, StackSlider, TEXT_SIZE};
@@ -168,7 +168,11 @@ impl PropertySheet<'_> {
             }
 
             let dragged = self.track(id, slider.label, &track, slider.value, &slider.range);
-            let typed = self.value_field(id, slider.label, center_y, *slider.value, &slider.typed, slider.decimals, slider.suffix);
+
+            // Reserve for track values while still measuring any wider typed value on display
+            self.measure_track_values(&slider.range, |end| shown_value(end, slider.decimals, slider.suffix));
+            let shown = shown_value(*slider.value, slider.decimals, slider.suffix);
+            let typed = self.column_value_field(id, &slider.label, center_y, &shown, slider.suffix, *slider.value, &slider.typed, slider.decimals);
             *edit = Self::apply_typed(slider.value, typed, dragged);
             y += STACK_CAPTION_LINE + STACK_PART_LINE + STACK_GAP;
         }

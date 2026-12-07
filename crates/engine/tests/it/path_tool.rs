@@ -1,5 +1,4 @@
-//! The Path tool (stroked and filled paths, 3D and 2D) and the particle brush, driven through
-//! engine commands the way agents paint.
+//! The Path tool (stroked and filled paths, 3D and 2D) and brush symmetry, driven through commands.
 
 use serde_json::{Value, json};
 use texturecraft_engine::core::Channel;
@@ -137,37 +136,6 @@ fn wall() -> Mesh {
     m.normals.iter_mut().for_each(|n| *n = Vec3::Z);
     m.tangents.iter_mut().for_each(|t| *t = Vec4::new(1.0, 0.0, 0.0, 1.0));
     m
-}
-
-/// Painted texel rows (v) after one particle dab at the wall's center.
-fn particle_rows() -> Vec<u32> {
-    let mut s = session(wall());
-    execute(&mut s, "tool.brush", &json!({"size": 10, "particles": {"enabled": true, "count": 6, "lifetime": 40, "gravity": 1.5}})).unwrap();
-    let hit = s.pick(Vec2::new(200.0, 200.0), s.viewport).unwrap();
-    assert!((hit.uv.y - 0.5).abs() < 0.02, "{hit:?}");
-    execute(&mut s, "tool.stroke", &json!({"points": [[200, 200]]})).unwrap();
-    let mut rows = Vec::new();
-    for y in 0..RES as u32 {
-        for x in 0..RES as u32 {
-            let c = s.caches[0].composite.value(Channel::BaseColor, x, y);
-            if c[0] > 0.85 && c[1] < 0.5 {
-                rows.push(y);
-            }
-        }
-    }
-    rows
-}
-
-#[test]
-fn particle_brush_paints_below_the_start_and_is_deterministic() {
-    let rows = particle_rows();
-    assert!(!rows.is_empty());
-    let start = (0.5 * RES) as u32;
-    let lowest = rows.iter().max().copied().unwrap();
-    let highest = rows.iter().min().copied().unwrap();
-    assert!(lowest > start + 40, "trails run down the wall: {lowest}");
-    assert!(highest + 20 > start, "nothing well above the start: {highest}");
-    assert_eq!(rows, particle_rows());
 }
 
 #[test]
@@ -398,6 +366,28 @@ fn moving_a_point_recomposites_only_the_paths_tiles() {
     // Another row than the applied one, so the edit changes the path
     let (dirty, all) = move_middle_point(&mut s, 200.0);
     assert!(dirty > 0 && dirty * SHORT_PATH_TILE_SHARE_DIVISOR < all, "an applied path being edited: {dirty} of {all} tiles to recomposite");
+}
+
+#[test]
+fn moving_a_mask_path_refreshes_the_blur_outside_its_old_tile() {
+    let mut s = session(primitives::plane(1.0, 1));
+    let layer = execute(&mut s, "layer.add.fill", &json!({"color": [1.0, 1.0, 1.0]})).unwrap()["layer"].clone();
+    execute(&mut s, "mask.add.black", &json!({})).unwrap();
+    execute(&mut s, "layer.select", &json!({"layer": layer, "target": "mask"})).unwrap();
+    execute(&mut s, "tool.brush", &json!({"size": 2.0, "hardness": 100})).unwrap();
+    execute(&mut s, "tool.material", &json!({"maskValue": 1.0})).unwrap();
+    let clear = s.caches[0].composite.value(Channel::BaseColor, 64, 38);
+    let u = 60.5 / RES;
+    let original = json!([[u, 32.5 / RES], [u, 44.5 / RES]]);
+    let result = execute(&mut s, "tool.path", &json!({"uvPoints": original, "commit": true})).unwrap();
+    let effect = result["committed"]["effect"].clone();
+    execute(&mut s, "effect.add.filter", &json!({"target": "mask", "filter": "blur", "radius": 32})).unwrap();
+    s.update();
+    assert_ne!(s.caches[0].composite.value(Channel::BaseColor, 64, 38), clear, "blur crosses the boundary");
+
+    execute(&mut s, "path.edit", &json!({"effect": effect, "index": 0})).unwrap();
+    execute(&mut s, "tool.path", &json!({"uvPoints": [[0.8, 0.8], [0.85, 0.8]]})).unwrap();
+    assert_eq!(s.caches[0].composite.value(Channel::BaseColor, 64, 38), clear, "the halo at the old location clears");
 }
 
 #[test]
@@ -829,4 +819,101 @@ fn paths_saved_without_corner_flags_load_smooth() {
     assert!(s.tool.path.corners.is_empty());
     assert!(!s.path_live().unwrap(), "a loaded smooth path matches what is stored");
     assert_eq!(s.doc.pixels.layers, pixels.layers);
+}
+
+/// Reproduction for #552: dragging one point of a 3D path must not re-project the other points
+#[test]
+fn dragging_one_point_keeps_the_other_points_where_they_are_stored() {
+    let mut s = session(primitives::sphere(1.0, 48, 24));
+    execute(&mut s, "tool.path", &json!({"points": [[200, 200], [150, 200]]})).unwrap();
+
+    // The far point is behind the near side of the sphere
+    let far = Vec3::new(-0.53, 0.0, -0.848);
+    assert!((far.length() - 1.0).abs() < 0.01, "the far point is on the sphere");
+    s.tool.path.points = vec![Vec3::new(0.0, 0.0, 1.0), Vec3::new(-0.707, 0.0, 0.707), far];
+    s.path_live().unwrap();
+
+    // Drag the first point the way the 3D view does: pick under the pointer, move that point only
+    let before = s.tool.path.points.clone();
+    let pointer = Vec2::new(230.0, 200.0);
+    let target = s.pick(pointer, s.viewport).unwrap().pos;
+    assert!(s.move_path_point(0, target, true), "the drag moved the point");
+    s.path_live().unwrap();
+    s.update();
+
+    assert_eq!(&s.tool.path.points[1..], &before[1..], "the other points stay where they are stored");
+    assert_ne!(s.tool.path.points[0], before[0], "the dragged point changed");
+    assert!((s.tool.path.points[0].length() - 1.0).abs() < 0.02, "the dragged point lies on the surface: {:?}", s.tool.path.points[0]);
+
+    // Verify the rendered curve and paint against the same stored far point
+    let surface = s.path_surface(&s.tool.path.points, false, s.camera, s.viewport);
+    let painted_far = surface.last().and_then(|segment| segment.last().copied()).flatten();
+    assert!(painted_far.is_some_and(|p| p.distance(far) < 0.05), "the untouched far point is drawn at {painted_far:?}, stored at {far:?}");
+
+    s.camera.yaw = std::f32::consts::PI;
+    let ndc = s.camera.project(far, 1.0).unwrap();
+    let screen = Vec2::new((ndc.x * 0.5 + 0.5) * s.viewport.x, (0.5 - ndc.y * 0.5) * s.viewport.y);
+    assert!(red_at(&s, screen.x, screen.y), "the far point is painted where it is stored");
+}
+
+/// Two camera-facing sheets with separate UV regions for the visible and occluded paint.
+fn two_sheets(separation: f32) -> Mesh {
+    let front = [Vec3::new(-1.0, -1.0, 0.05), Vec3::new(1.0, -1.0, 0.05), Vec3::new(1.0, 1.0, 0.05), Vec3::new(-1.0, 1.0, 0.05)];
+    let back = front.map(|p| p - Vec3::Z * separation);
+    let uv = |half: f32, p: Vec3| Vec2::new(half + (p.x + 1.0) * 0.25, (p.y + 1.0) * 0.5);
+    let uvs = front.iter().map(|p| uv(0.0, *p)).chain(back.iter().map(|p| uv(0.5, *p))).collect();
+    let positions = front.into_iter().chain(back).collect();
+    let normals = [Vec3::Z; 8].to_vec();
+    let quad = [0u32, 1, 2, 0, 2, 3];
+    let indices = quad.iter().copied().chain(quad.iter().map(|i| i + 4)).collect();
+    Mesh::from_parts(positions, Some(normals), uvs, indices, "two sheets").unwrap()
+}
+
+/// A path the view can see entirely must paint exactly like a pointer stroke: with backface
+/// culling on, the sheet hidden behind the painted one (within the brush radius) stays clean
+#[test]
+fn a_visible_3d_path_does_not_paint_the_surface_hidden_behind_it() {
+    let mut s = session(two_sheets(0.1));
+    execute(&mut s, "tool.brush", &json!({"size": 60, "backfaceCulling": true})).unwrap();
+
+    // Both points lie on the front sheet
+    execute(&mut s, "tool.path", &json!({"points": [[170, 200], [230, 200]], "commit": true})).unwrap();
+
+    assert!(red_uv(&s, 0.25, 0.5), "the visible sheet is painted where the path runs");
+    assert!(!red_uv(&s, 0.75, 0.5), "the sheet hidden behind it, within the brush radius, stays clean");
+}
+
+#[test]
+fn a_thin_occluder_does_not_take_over_the_stored_path() {
+    let separation = 0.006;
+    let mut session = session(two_sheets(separation));
+    execute(&mut session, "tool.brush", &json!({"size": 2, "stampDepth": 0.05})).unwrap();
+    execute(&mut session, "tool.path", &json!({})).unwrap();
+    let back_z = 0.05 - separation;
+    session.tool.path.points = vec![Vec3::new(-0.3, 0.0, back_z), Vec3::new(0.3, 0.0, back_z)];
+
+    execute(&mut session, "tool.path", &json!({"commit": true})).unwrap();
+
+    assert!(red_uv(&session, 0.75, 0.5), "the stored path paints its own sheet");
+    assert!(!red_uv(&session, 0.25, 0.5), "the closer sheet remains clean");
+}
+
+#[test]
+fn a_filled_world_path_preview_still_follows_its_lasso_projection() {
+    let mut session = session(two_sheets(0.1));
+    execute(&mut session, "tool.path", &json!({"closed": true, "fill": true})).unwrap();
+    session.tool.path.points = vec![Vec3::new(-0.4, -0.4, -0.05), Vec3::new(0.4, -0.4, -0.05), Vec3::new(0.0, 0.4, -0.05)];
+    let live = session.live_path_surface(&session.tool.path, session.camera, session.viewport);
+
+    let result = execute(&mut session, "tool.path", &json!({"commit": true})).unwrap();
+    let effect = texturecraft_engine::core::LayerId(result["committed"]["effect"].as_u64().unwrap());
+    let stored = session.stored_path_surface(effect, 0).unwrap();
+
+    for curve in [live, stored] {
+        let points = curve.into_iter().flatten().flatten().collect::<Vec<_>>();
+        assert!(!points.is_empty());
+        assert!(points.iter().all(|point| point.z > 0.0), "the outline follows the visible lasso surface");
+    }
+    assert!(red_uv(&session, 0.25, 0.5));
+    assert!(!red_uv(&session, 0.75, 0.5));
 }

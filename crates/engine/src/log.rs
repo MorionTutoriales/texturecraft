@@ -6,6 +6,23 @@ pub use crate::log_entry::LogEntry;
 pub use crate::log_level::LogLevel;
 pub use crate::session_log::SessionLog;
 
+/// Set the optional file for desktop diagnostics before opening a project.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_performance_log_path(path: std::path::PathBuf) {
+    crate::session_log::set_performance_log_path(path);
+}
+
+/// Enable detailed viewport, paint and cache timings for a diagnostic run.
+pub fn gpu_diagnostics_enabled() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var("TEXTURECRAFT_GPU_DIAGNOSTICS").as_deref() == Ok("1"))
+    }
+    #[cfg(target_arch = "wasm32")]
+    false
+}
+
 /// The source of entries that came without one (plain `push`)
 pub const DEFAULT_SOURCE: &str = "TextureCraft";
 

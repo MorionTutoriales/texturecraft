@@ -16,3 +16,16 @@ interfaces did not expose searchable results in this review environment.
 - [Adobe's published trademark list](https://www.adobe.com/cc-shared/assets/pdf/legal/documents/adobe-trademark-database-external.pdf)
 - [Painter generator documentation](https://experienceleague.adobe.com/en/docs/substance-3d-painter/using/effects/generators/dripping-rust)
 - [Designer fiberglass wear documentation](https://experienceleague.adobe.com/en/docs/substance-3d-designer/using/substance-graphs/nodes-reference-for-substance-graphs/node-library/mesh-based-generators/mask-generators/fiber-glass-edge-wear)
+
+## Brush stamp overlap
+
+The Brush panel uses **Stamp Overlap** and **Coverage Rule** for how stamps
+combine within one stroke. **Build coverage** uses the existing default
+accumulation rule, **Keep strongest** uses the larger coverage, and **Sum
+coverage** adds coverage up to the full range. The command and saved presets
+still use `normal`, `lighten`, and `add`.
+
+The labels describe TextureCraft's behavior in independent wording. The review
+compared them with the wording recorded in [#663](https://github.com/storytold/texturecraft/issues/663)
+and looked for exact phrase matches in painting software on 2026-12-01.
+Trademark registry coverage remains open.

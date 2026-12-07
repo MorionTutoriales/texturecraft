@@ -25,9 +25,11 @@ pub struct Item {
 const fn it(menu: &'static str, label: &'static str, id: &'static str, shortcut: Option<&'static str>) -> Item {
     Item { menu, sub: None, label, id, shortcut }
 }
+
 const fn sub(menu: &'static str, sub: &'static str, label: &'static str, id: &'static str, shortcut: Option<&'static str>) -> Item {
     Item { menu, sub: Some(sub), label, id, shortcut }
 }
+
 const fn sep(menu: &'static str) -> Item {
     Item { menu, sub: None, label: "-", id: "", shortcut: None }
 }
@@ -413,16 +415,32 @@ fn menu_item(app: &mut TextureCraftApp, ctx: &egui::Context, ui: &mut egui::Ui, 
 /// plus the fixed brush keys.
 /// Keys pressed in a floating panel's own OS window run the shortcuts the main window's keys do.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn forwarded_shortcuts(app: &mut TextureCraftApp, ctx: &egui::Context, events: Vec<egui::Event>, held: Modifiers) {
+pub fn forwarded_shortcuts(app: &mut TextureCraftApp, ctx: &egui::Context, mut events: Vec<egui::Event>, held: Modifiers) {
+    // Keys blocked now must not run later, once the modal or key capture has closed
+    if events.is_empty() || crate::keymap::capturing(ctx) || crate::updates_ui::blocks_input(app) {
+        return;
+    }
+
+    if app.paint_release.defer_shortcuts(&mut events, held, app.session.project_id) {
+        return;
+    }
+
+    dispatch_forwarded_shortcuts(app, ctx, events, held);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn dispatch_forwarded_shortcuts(app: &mut TextureCraftApp, ctx: &egui::Context, events: Vec<egui::Event>, held: Modifiers) {
     if crate::keymap::capturing(ctx) || crate::updates_ui::blocks_input(app) {
         return;
     }
+
     app.bindings.sync(&app.ui.keymap, craft_keymap::egui::platform(ctx));
     for event in events {
         let event = forwarded_press(&app.bindings, event, held);
         if !matches!(event, egui::Event::Key { pressed: true, repeat: false, .. }) {
             continue;
         }
+
         let Some(id) = app.bindings.command_of(&event) else { continue };
         run_shortcut(app, ctx, &id);
     }
@@ -440,6 +458,7 @@ pub(crate) fn forwarded_press(bindings: &crate::keymap::Bindings, event: egui::E
     if let Some(key) = shift_key.filter(|_| shift_only(held) && !bindings.shift_clipboard_is_free(&event)) {
         return egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: held };
     }
+
     clipboard_key(&event, held).unwrap_or(event)
 }
 
@@ -567,6 +586,9 @@ pub fn shortcuts(app: &mut TextureCraftApp, ctx: &egui::Context) {
             crate::import_resources::keys_in(app, input, nothing_focused, popup_open);
         } else if popup_open || modal_open || export_input_active {
             // The open list, dialog or export input handles the key
+        } else if escape_is_free && app.layer_pick_list.is_some() && input.consume_key(Modifiers::NONE, Key::Escape) {
+            // The list opens over an armed eyedropper or point pick, so it closes first
+            app.layer_pick_list = None;
         } else if app.picking_color.is_some() && input.consume_key(Modifiers::NONE, Key::Escape) {
             app.picking_color = None;
         } else if point_pick_armed && input.consume_key(Modifiers::NONE, Key::Escape) {

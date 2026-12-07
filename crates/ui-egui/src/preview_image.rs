@@ -4,7 +4,7 @@ use egui::{Color32, ColorImage};
 use texturecraft_engine::compose::ImageRes;
 use texturecraft_engine::core::ProceduralKind;
 use texturecraft_engine::geom::glam::Vec3;
-use texturecraft_engine::paint::alphas::{self, LibraryAlpha};
+use texturecraft_engine::paint::alphas::{LibraryAlpha, LibraryAlphaParams};
 use texturecraft_engine::paint::{BrushSettings, Shape};
 use texturecraft_engine::preview::{self, Sample};
 use texturecraft_engine::texel::linear_to_srgb;
@@ -130,7 +130,12 @@ pub fn procedural_image(kind: ProceduralKind, size: usize) -> ColorImage {
 
 /// White-on-black `size²` swatch of library alpha `alpha`
 pub fn alpha_image(alpha: &LibraryAlpha, size: usize) -> ColorImage {
-    let pixels = alpha.render(size, ALPHA_SUPERSAMPLE).into_iter().map(|v| Color32::from_gray((v * 255.0 + 0.5) as u8)).collect();
+    library_alpha_image(alpha, &LibraryAlphaParams::new(), size)
+}
+
+/// White-on-black preview of the selected generator settings.
+pub fn library_alpha_image(alpha: &LibraryAlpha, params: &LibraryAlphaParams, size: usize) -> ColorImage {
+    let pixels = alpha.render_configured(size, ALPHA_SUPERSAMPLE, params).into_iter().map(|v| Color32::from_gray((v * 255.0 + 0.5) as u8)).collect();
     ColorImage::new([size, size], pixels)
 }
 
@@ -209,8 +214,8 @@ fn stamp_coverage(
     const MIN_STAMP_SPACING_PX: f32 = 0.5;
     const MAX_STAMPS: u32 = 2000;
 
-    let library = brush.alpha_library.as_deref().and_then(alphas::find).map(alphas::LibraryAlpha::image);
-    let shape = Shape { alpha: brush.alpha, image, library, params: brush.alpha_params, level: 0 }.at_radius(radius(1.0));
+    let library = if image.is_none() { brush.library_alpha_image() } else { None };
+    let shape = Shape::new(brush.alpha, image, library.as_deref(), brush.alpha_params).at_radius(radius(1.0));
     let mut cover = vec![0f32; width * height];
 
     // Odd multipliers decorrelate reproducible jitter across stamps and channels
@@ -250,7 +255,7 @@ fn stamp_coverage(
                 let (dx, dy) = ((x as f32 + 0.5 - center_x) / stamp_radius, (center_y - y as f32 - 0.5) / stamp_radius);
                 let alpha = shape.sample(dx * cos + dy * sin, -dx * sin + dy * cos, brush.hardness, stamp_index) * flow;
                 let coverage = &mut cover[y * width + x];
-                *coverage = 1.0 - (1.0 - *coverage) * (1.0 - alpha.clamp(0.0, 1.0));
+                *coverage = brush.stamp_blending.accumulate(*coverage, alpha.clamp(0.0, 1.0));
             }
         }
     }

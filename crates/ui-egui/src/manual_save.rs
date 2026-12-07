@@ -28,6 +28,13 @@ impl TextureCraftApp {
             return false;
         }
 
+        if let Some(queued) = self.paint_release.defer_save(path, adopt, for_prompt, remember) {
+            if !queued {
+                self.toast(tr("A project save is already running"), true);
+            }
+            return queued;
+        }
+
         if let Err(error) = self.session.end_stroke() {
             self.toast(error.to_string(), true);
             return false;
@@ -64,7 +71,7 @@ impl TextureCraftApp {
         }
 
         self.quit_after_stroke = None;
-        if project_id == self.session.project_id && !crate::windows::ask_to_save(self, Unsaved::Quit) {
+        if project_id == self.session.project_id && !crate::windows::close_requested(self) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -198,6 +205,21 @@ mod tests {
     }
 
     #[test]
+    fn closing_after_a_released_stroke_waits_for_a_running_save() {
+        let _language = crate::i18n::TEST_LANGUAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut h = harness();
+        let file = temp_file("close-after-release");
+        let (task, sender) = start_held_save(&mut h, &file, true);
+        let app = h.state_mut();
+        app.session.modified = false;
+        app.quit_after_stroke = Some(app.session.project_id);
+
+        assert!(!sends_close(&mut h));
+        assert!(finish(&mut h, task, &sender));
+        assert!(file.exists());
+    }
+
+    #[test]
     fn closing_during_a_regular_save_quits_once_it_has_saved() {
         let _language = crate::i18n::TEST_LANGUAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let file = temp_file("close-then-saved");
@@ -234,6 +256,25 @@ mod tests {
         let message = &h.state().toasts.iter().find(|toast| toast.error).expect("the failed write shows an error").text;
         let announced = h.get_all_by_label(message).any(|node| node.accesskit_node().live() == egui::accesskit::Live::Polite);
         assert!(announced, "the save error is announced away from focus");
+    }
+
+    #[test]
+    fn autosave_failure_is_announced_until_a_successful_save() {
+        let _language = crate::i18n::TEST_LANGUAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut h = harness();
+        let path = std::path::PathBuf::from("backup.tcraft");
+        let context = egui::Context::default();
+
+        h.state().autosave_notice.reporter(&context).report(path.clone(), Err("disk full".into()));
+        h.run_steps(2);
+
+        let message = h.state().toasts.iter().find(|toast| toast.error).expect("the failed autosave shows an error").text.clone();
+        assert!(h.get_all_by_label(&message).any(|node| node.accesskit_node().live() == egui::accesskit::Live::Polite));
+
+        h.state().autosave_notice.reporter(&context).report(path, Ok(()));
+        h.run_steps(2);
+
+        assert!(h.state().toasts.iter().all(|toast| toast.text != message));
     }
 
     #[test]

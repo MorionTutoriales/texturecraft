@@ -2,7 +2,7 @@
 //! Small synchronous renders are limited per frame
 //! Smart masks, smart materials and hover previews use [`PreviewWorker`]
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
@@ -14,7 +14,7 @@ use texturecraft_engine::paint::presets::BrushPreset;
 use texturecraft_engine::paint::{BrushAlpha, BrushSettings, alphas};
 use texturecraft_engine::texel::linear_to_srgb;
 
-use crate::preview_image::{aces, image_preview, shade};
+use crate::preview_image::{aces, image_preview, library_alpha_image, shade};
 use crate::preview_request::PreviewRequest;
 use crate::preview_worker::PreviewWorker;
 use crate::shelf_preview::ShelfPreview;
@@ -41,14 +41,18 @@ const STENCIL_KEY_PREFIX: &str = "stencil:";
 /// Big hover previews kept at most (the least recently shown go first)
 const BIG_PREVIEWS_KEPT: usize = 32;
 
-/// Parsed settings, weak image identity and preview revision for a saved brush
-type SavedBrushCacheEntry = (Option<BrushSettings>, Option<Weak<ImageRes>>, u64);
+/// Most recent customized alpha drawn in Properties.
+type SelectedAlpha = (&'static alphas::LibraryAlpha, alphas::LibraryAlphaParams, TextureHandle);
+
+/// Parsed settings, weak image identity and preview revision for a saved brush.
+type SavedBrushCacheEntry = (Option<Arc<BrushSettings>>, Option<Weak<ImageRes>>, u64);
 
 /// The shelf's and the brush panel's preview textures
 #[derive(Default)]
 pub struct Thumbs {
     /// Shelf thumbnails by [`ShelfPreview::key`]
     shelf: HashMap<String, TextureHandle>,
+    selected_alpha: Option<SelectedAlpha>,
     /// Parsed settings, weak image identity and preview revision for each saved brush
     saved_brush_previews: HashMap<PathBuf, SavedBrushCacheEntry>,
     /// Refresh generation; queued results from earlier generations must not match new requests
@@ -68,6 +72,8 @@ pub struct Thumbs {
     budget: (u64, usize),
     /// Renders the orb thumbnails and the big previews
     worker: PreviewWorker,
+    /// Previews start only while the user is idle
+    activity: Arc<crate::user_activity::UserActivity>,
     /// Worker-rendered previews by [`worker_key`]
     rendered: HashMap<String, WorkerPreview>,
     /// The keys of the big previews in `rendered`, least recently shown first
@@ -100,6 +106,11 @@ fn file_version(path: &std::path::Path) -> FileVersion {
 }
 
 impl Thumbs {
+    /// Thumbnails that wait for `activity` to clear before rendering
+    pub(crate) fn with_activity(activity: Arc<crate::user_activity::UserActivity>) -> Thumbs {
+        Thumbs { activity, ..Thumbs::default() }
+    }
+
     /// A larger cached texture of an image resource for the stencil overlay (up to 1024 px)
     pub fn stencil(&mut self, ctx: &egui::Context, name: &str, image: &Arc<ImageRes>) -> TextureHandle {
         if let Some((cached_image, texture)) = &self.stencil
@@ -255,17 +266,25 @@ impl Thumbs {
         true
     }
 
-    /// Request once per asset and size; return None while pending or after failure
+    /// Request once per asset and size. A failed filter shows the empty thumbnail.
     /// Hover requests take priority in the native worker
     fn worker_rendered(&mut self, ctx: &egui::Context, preview: ShelfPreview, size_px: usize, hover: bool) -> Option<TextureHandle> {
         self.receive(ctx);
 
         let key = self.worker_key(&preview, size_px);
-        if !self.rendered.contains_key(&key) && self.may_request(ctx) {
-            let queued = self.worker.request(ctx, PreviewRequest { key: key.clone(), preview, size_px, hover });
+        let filter = matches!(preview, ShelfPreview::Filter(_));
+        if !self.rendered.contains_key(&key) && !self.activity.is_active() && self.may_request(ctx) {
+            let queued = self.worker.request(ctx, PreviewRequest { key: key.clone(), preview, size_px, hover }, &self.activity);
             self.rendered.insert(key.clone(), if queued { WorkerPreview::Rendering } else { WorkerPreview::Failed });
         }
 
+        if filter
+            && !hover
+            && let Some(entry @ WorkerPreview::Failed) = self.rendered.get_mut(&key)
+        {
+            let empty = ColorImage::filled([1, 1], Color32::TRANSPARENT);
+            *entry = WorkerPreview::Ready(ctx.load_texture(format!("thumb_{key}"), empty, TextureOptions::LINEAR));
+        }
         self.ready(&key)
     }
 
@@ -348,7 +367,7 @@ impl Thumbs {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn scan_user_materials(&mut self, files: &[std::path::PathBuf]) {
         let versions: HashMap<std::path::PathBuf, FileVersion> = files.iter().map(|file| (file.clone(), file_version(file))).collect();
-        let mut outdated = HashSet::new();
+        let mut outdated = std::collections::HashSet::new();
         for (file, version) in &self.user_material_versions {
             if versions.get(file) != Some(version) {
                 *self.user_material_generations.entry(file.clone()).or_insert(0) += 1;
@@ -458,7 +477,7 @@ impl Thumbs {
 
     /// Sphere thumbnail of library filter `id` applied to a sample material
     pub fn filter(&mut self, ctx: &egui::Context, id: &'static str) -> Option<TextureHandle> {
-        self.shelf(ctx, ShelfPreview::Filter(id), SPHERE_PX)
+        self.worker_rendered(ctx, ShelfPreview::Filter(id), SPHERE_PX, false)
     }
 
     /// Grayscale swatch of procedural `kind`
@@ -469,6 +488,35 @@ impl Thumbs {
     /// White-on-black swatch of library alpha `alpha`
     pub fn alpha(&mut self, ctx: &egui::Context, alpha: &'static alphas::LibraryAlpha) -> Option<TextureHandle> {
         self.shelf(ctx, ShelfPreview::Alpha(alpha), SWATCH_PX)
+    }
+
+    /// Keep the latest configured swatch per panel so dragging a slider cannot grow the shelf cache.
+    pub fn configured_alpha(
+        &mut self,
+        ctx: &egui::Context,
+        alpha: &'static alphas::LibraryAlpha,
+        params: &alphas::LibraryAlphaParams,
+    ) -> Option<TextureHandle> {
+        if params.is_empty() {
+            self.selected_alpha = None;
+            return self.alpha(ctx, alpha);
+        }
+
+        if let Some((previous, values, texture)) = &self.selected_alpha
+            && previous.id == alpha.id
+            && values == params
+        {
+            return Some(texture.clone());
+        }
+
+        if !self.spend_budget(ctx, 1) {
+            return self.selected_alpha.as_ref().filter(|(previous, ..)| previous.id == alpha.id).map(|(_, _, texture)| texture.clone());
+        }
+
+        let image = library_alpha_image(alpha, params, SWATCH_PX);
+        let texture = ctx.load_texture("active_brush_alpha", image, TextureOptions::LINEAR);
+        self.selected_alpha = Some((alpha, params.clone(), texture.clone()));
+        Some(texture)
     }
 
     /// A lighting environment's panorama
@@ -506,7 +554,7 @@ impl Thumbs {
         }
 
         if let Some(settings) = initial_settings {
-            self.saved_brush_previews.entry(path.to_path_buf()).or_insert_with(|| (Some(settings.clone()), None, 0));
+            self.saved_brush_previews.entry(path.to_path_buf()).or_insert_with(|| (Some(Arc::new(settings.clone())), None, 0));
         }
 
         let preview = cached_preview.unwrap_or_else(|| self.saved_brush_preview(path, images));
@@ -743,7 +791,8 @@ mod user_material_tests {
         // A worker that never takes a request, so both stay queued
         let (requests, _paused_worker) = std::sync::mpsc::channel();
         let (_sender, results) = std::sync::mpsc::channel();
-        let mut thumbs = Thumbs { worker: PreviewWorker::Running { requests, pending: Default::default(), results }, ..Thumbs::default() };
+        let mut thumbs =
+            Thumbs { worker: PreviewWorker::Running { requests, pending: Default::default(), shutdown: Default::default(), results }, ..Thumbs::default() };
         thumbs.scan_user_materials(&[steel.clone(), rust.clone()]);
         let ctx = egui::Context::default();
         thumbs.user_material(&ctx, &steel);
@@ -775,6 +824,41 @@ mod tests {
 
     static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn opening_filters_returns_while_the_first_preview_is_pending() {
+        let ctx = egui::Context::default();
+        let (requests, jobs) = std::sync::mpsc::channel();
+        let (_sender, results) = std::sync::mpsc::channel();
+        let mut thumbs =
+            Thumbs { worker: PreviewWorker::Running { requests, pending: Default::default(), results, shutdown: Default::default() }, ..Thumbs::default() };
+        for _ in 0..2 {
+            assert!(thumbs.filter(&ctx, "blur").is_none());
+        }
+
+        assert_eq!(jobs.try_iter().count(), 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn failed_filter_previews_stop_showing_as_pending() {
+        let ctx = egui::Context::default();
+        let mut thumbs = Thumbs { worker: PreviewWorker::Stopped, ..Thumbs::default() };
+        let empty = thumbs.filter(&ctx, "blur").expect("failed preview has a terminal placeholder");
+
+        assert_eq!(thumbs.filter(&ctx, "blur").unwrap().id(), empty.id());
+
+        let preview = ShelfPreview::Filter("blur");
+        let small_key = thumbs.worker_key(&preview, SPHERE_PX);
+        let small = ctx.load_texture("valid small preview", ColorImage::filled([2, 2], Color32::WHITE), TextureOptions::LINEAR);
+        thumbs.rendered.insert(small_key, WorkerPreview::Ready(small.clone()));
+        let hover_size = 2 * SPHERE_PX;
+
+        assert!(thumbs.big(&ctx, preview.clone(), hover_size).is_none());
+        assert!(thumbs.rendered_big(&ctx, &preview, hover_size).is_none());
+        assert_eq!(thumbs.filter(&ctx, "blur").unwrap().id(), small.id());
+    }
+
     #[test]
     fn the_pictures_of_a_removed_generator_go() {
         let mut thumbs = Thumbs::default();
@@ -795,7 +879,8 @@ mod tests {
         let ctx = egui::Context::default();
         let (requests, _paused_worker) = mpsc::channel();
         let (_sender, results) = mpsc::channel();
-        let mut thumbs = Thumbs { worker: PreviewWorker::Running { requests, pending: Default::default(), results }, ..Thumbs::default() };
+        let mut thumbs =
+            Thumbs { worker: PreviewWorker::Running { requests, pending: Default::default(), results, shutdown: Default::default() }, ..Thumbs::default() };
         let mut images = Vec::new();
         let project = || Session::new_project("Preview", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
         thumbs.sync_project_previews(&project());
@@ -905,7 +990,7 @@ mod tests {
         let mut thumbs = Thumbs { worker: PreviewWorker::Inline { shape: OrbShape::default(), results: Vec::new() }, ..Thumbs::default() };
         let path = PathBuf::from("changed-alpha.tcbrush");
         let settings = BrushSettings { alpha_image: Some("alpha.png".into()), ..BrushSettings::default() };
-        thumbs.saved_brush_previews.insert(path.clone(), (Some(settings), None, 0));
+        thumbs.saved_brush_previews.insert(path.clone(), (Some(Arc::new(settings)), None, 0));
         let image = |value| Arc::new(ImageRes::new(2, 2, vec![[value; 4]; 4], false));
         let mut images: ImageStore = [("alpha.png".into(), image(0.2))].into();
 
@@ -1004,8 +1089,8 @@ mod tests {
         assert!(old_image.rgba.iter().map(|pixel| std::hint::black_box(pixel[0])).sum::<f32>() > 0.0);
         assert!(other_image.rgba.iter().map(|pixel| std::hint::black_box(pixel[0])).sum::<f32>() > 0.0);
 
-        thumbs.saved_brush_previews.insert(first_path.clone(), (Some(settings.clone()), None, 0));
-        thumbs.saved_brush_previews.insert(second_path.clone(), (Some(settings), None, 0));
+        thumbs.saved_brush_previews.insert(first_path.clone(), (Some(Arc::new(settings.clone())), None, 0));
+        thumbs.saved_brush_previews.insert(second_path.clone(), (Some(Arc::new(settings)), None, 0));
         let mut images: ImageStore = [("alpha.png".into(), old_image.clone())].into();
         drop(thumbs.saved_brush_preview(&first_path, &images));
         images.insert("alpha.png".into(), other_image.clone());

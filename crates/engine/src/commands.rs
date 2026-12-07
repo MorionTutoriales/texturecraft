@@ -124,6 +124,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(crate::add_mask_cmds::specs());
         v.extend(crate::color_selection_cmds::specs());
         v.extend(crate::effect_clipboard::specs());
+        v.extend(crate::mask_clipboard::specs());
         v.extend(crate::effect_blending_cmds::specs());
         v.extend(crate::tool_cmds::specs());
         v.extend(crate::brush_preset_cmds::specs());
@@ -193,6 +194,46 @@ pub fn check_enabled(spec: &CommandSpec, s: &Session) -> std::result::Result<(),
     (spec.enabled)(s)
 }
 
+/// [`check_enabled`] for a run with `params`, checking a command that takes `layer`, or `effect` first, as if the named layer (one drawing the effect) were selected
+fn check_enabled_for(spec: &CommandSpec, s: &mut Session, params: &Value) -> std::result::Result<(), String> {
+    let refused = match check_enabled(spec, s) {
+        Ok(()) => return Ok(()),
+        Err(why) => why,
+    };
+    let id_param = |key: &str| u64p(params, key).map(texturecraft_core::LayerId);
+    let ts = s.ts();
+    let project = &s.doc.project;
+    let in_active_set = |id| project.locate(id).is_some_and(|(found, _, _)| found == ts);
+    let named_layer = id_param("layer").filter(|_| spec.params.contains("layer?")).filter(|id| in_active_set(*id));
+    let named_effect = id_param("effect").filter(|_| spec.params.starts_with("{effect"));
+
+    // An effect's layer may sit in another texture set, drawn here by an instance
+    let layer_drawing_effect = || {
+        let owner = project.effect(named_effect?)?.0;
+        if in_active_set(owner) {
+            return Some(owner);
+        }
+
+        project.texture_set(ts).ok()?.stack.iter().copied().find(|id| project.render_tree(&[*id]).contains(&owner))
+    };
+    let Some(id) = named_layer.or_else(layer_drawing_effect) else { return Err(refused) };
+
+    let selected = s.selected.insert(ts, id);
+    let target = s.target;
+    if let Some(effect) = named_effect {
+        s.target = crate::StackTarget::Effect(effect);
+    }
+
+    let enabled = check_enabled(spec, s);
+
+    s.target = target;
+    match selected {
+        Some(old) => s.selected.insert(ts, old),
+        None => s.selected.remove(&ts),
+    };
+    enabled
+}
+
 pub fn find(id: &str) -> Option<&'static CommandSpec> {
     command_specs().iter().find(|c| c.id == id)
 }
@@ -201,7 +242,7 @@ pub fn find(id: &str) -> Option<&'static CommandSpec> {
 /// `merge: true` its edits continue the previous undo step of the same label (drags).
 pub fn execute(s: &mut Session, id: &str, params: &Value) -> Result<Value> {
     let spec = find(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
-    check_enabled(spec, s).map_err(|why| EngineError::Disabled { cmd: id.to_string(), why })?;
+    check_enabled_for(spec, s, params).map_err(|why| EngineError::Disabled { cmd: id.to_string(), why })?;
     let outer = std::mem::replace(&mut s.merge_edits, boolp(params, "merge").unwrap_or(false));
     let result = (spec.run)(s, params);
     s.merge_edits = outer;
@@ -318,6 +359,7 @@ pub(crate) fn color_of(v: &Value) -> Option<[f32; 3]> {
                 if !f.is_finite() {
                     return None;
                 }
+
                 out[i] = f;
             }
             Some(out)
@@ -328,6 +370,7 @@ pub(crate) fn color_of(v: &Value) -> Option<[f32; 3]> {
             if s.len() != 6 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return None;
             }
+
             let c = |i: usize| u8::from_str_radix(s.get(i..i + 2)?, 16).ok().map(|v| texturecraft_texel::srgb_to_linear(v as f32 / 255.0));
             Some([c(0)?, c(2)?, c(4)?])
         }
