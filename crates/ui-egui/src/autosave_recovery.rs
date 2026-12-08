@@ -42,7 +42,7 @@ impl TextureCraftApp {
             return;
         }
 
-        let folder = user_dir("autosave");
+        let folder = user_dir(crate::autosave_name::AUTOSAVE_DIR);
         match SessionMarker::start(&folder) {
             Ok(marker) => self.session_marker = Some(marker),
             Err(error) => log::warn!("an unexpected exit of this run will go unnoticed: {error}"),

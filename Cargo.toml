@@ -5,7 +5,7 @@ exclude = ["vendor"]
 default-members = ["crates/core", "crates/texel", "crates/geom", "crates/compose", "crates/bake", "crates/formats", "crates/paint", "crates/engine", "crates/render", "crates/automation", "crates/ui-egui", "apps/texturecraft", "apps/texturecraft-cli", "xtask"]
 
 [workspace.package]
-version = "0.6.1"
+version = "0.7.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -44,6 +44,8 @@ skrifa = { version = "0.44", default-features = false, features = ["std"] }
 # The UI's built-in fonts (Ubuntu Light, Hack): text alphas fall back to them without system fonts.
 epaint_default_fonts = "0.37"
 log = "0.4"
+# Canonical Unicode names for export collision checks
+icu_normalizer = "2.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga", "tiff", "exr", "hdr", "bmp", "webp"] }
 craft-image-codecs = { git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
 half = "2"
@@ -89,6 +91,11 @@ craft-menu = { git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a
 craft-host = { git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
 # The theme mode the app hands the runtime (crates/ui-egui/src/framework.rs).
 craft-theme = { git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
+# Agents in the open window through the ArtCraft Launcher's switch: the link host (control server, token,
+# connection file) and the Agents page of Settings (`craft-automation`), the switch, the agent settings and
+# the CLI's live client (`craft-control`).
+craft-automation = { git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
+craft-control = { git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
 # Nightly profile isolation, launch protocol, and security fence (apps/texturecraft).
 craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "1f6c3a21f85ed96f8fd4ddd5a959d4e1edbedb24" }
 
@@ -123,9 +130,11 @@ field_reassign_with_default = "allow"
 
 [profile.dev.package."*"]
 opt-level = 2
+debug = false
 
 [profile.dev]
 opt-level = 1
+debug = "line-tables-only"
 
 [profile.release]
 lto = "thin"

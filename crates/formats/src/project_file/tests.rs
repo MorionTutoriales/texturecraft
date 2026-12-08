@@ -30,6 +30,7 @@ fn sample() -> Sample {
     let pf = ProjectFile {
         project: p,
         pixels,
+        stroke_replay: None,
         baked: [(0, baked)].into(),
         mesh: Some(("glb".into(), vec![1, 2, 3, 4, 5])),
         mesh_uvs: None,
@@ -82,6 +83,23 @@ fn round_trip_is_identical_and_deterministic() {
     builtin.thumbnail = None;
     builtin.project.mesh = "builtin:sphere".into();
     assert_same(&builtin, &load_project_bytes(&save_project_bytes(&builtin).unwrap()).unwrap());
+}
+
+#[test]
+fn large_stroke_replay_is_saved_with_the_raster() {
+    let mut project = sample().pf;
+    const REPLAY_BYTES: usize = (32 << 20) + 1;
+    project.stroke_replay = Some(StrokeReplayData::snapshot(|| Ok(vec![1; REPLAY_BYTES])));
+
+    let saved = save_project_bytes(&project).unwrap();
+    let reopened = load_project_bytes(&saved).unwrap();
+
+    assert_same(&project, &reopened);
+    assert!(reopened.warnings.is_empty());
+    let restored = reopened.stroke_replay.unwrap();
+    let bytes = restored.bytes().unwrap();
+    assert_eq!(bytes.len(), REPLAY_BYTES);
+    assert!(bytes.iter().all(|&byte| byte == 1));
 }
 
 #[test]
@@ -228,6 +246,24 @@ fn tile_bin(res: u32, comps: usize, tiles: &[(u32, u32)]) -> Vec<u8> {
         b.extend(vec![7u8; TILE_AREA * comps * 2]);
     }
     b
+}
+
+#[test]
+fn an_unreadable_stroke_replay_member_preserves_raster_paint() {
+    let paint = sample().paint;
+    let raster_name = format!("pixels/layer_{}_baseColor.bin", paint.0);
+    let mut bytes = zip_with(&[(STROKE_REPLAY_ENTRY, b"optional replay data".to_vec()), (&raster_name, tile_bin(128, 4, &[(1, 1)]))]);
+    let replay_offset = {
+        let mut zip = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        usize::try_from(zip.by_name(STROKE_REPLAY_ENTRY).unwrap().data_start().unwrap()).unwrap()
+    };
+    bytes[replay_offset] ^= 0xff;
+
+    let loaded = load_project_bytes(&bytes).unwrap();
+
+    assert!(loaded.stroke_replay.is_none());
+    assert!(loaded.warnings.iter().any(|warning| warning.contains("raster paint")));
+    assert_eq!(loaded.pixels.layer(paint, Channel::BaseColor).unwrap().get(64, 64), [0x0707; 4]);
 }
 
 #[test]
@@ -564,6 +600,7 @@ fn a_failing_entry_is_an_error_not_a_hang() {
                     if i == fail_at {
                         return Err(std::io::Error::other("boom"));
                     }
+
                     if i == 5 && fail_at == 9 {
                         panic!("worker panic");
                     }
@@ -838,6 +875,7 @@ fn actual_decompression_is_bounded_even_when_the_declared_size_is_small() {
     writer.write_all(&vec![0; 1 << 20]).unwrap();
     let mut bytes = writer.finish().unwrap().into_inner();
     let directory = ZipArchive::new(Cursor::new(&bytes)).unwrap().central_directory_start() as usize;
+
     // The central header stores the uncompressed size at byte 24
     bytes.get_mut(directory + 24..directory + 28).unwrap().copy_from_slice(&1u32.to_le_bytes());
     let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
@@ -845,7 +883,7 @@ fn actual_decompression_is_bounded_even_when_the_declared_size_is_small() {
     let mut entry = archive.by_index(0).unwrap();
     let mut budget = LoadBudget::new(1024);
 
-    let error = read_all(&mut entry, MAX_RESOURCE, &mut budget, "resource").unwrap_err();
+    let error = read_all(&mut entry, u64::MAX, &mut budget, "resource").unwrap_err();
 
     assert!(
         matches!(error, FormatError::TooLarge(_)) || error.to_string().contains("larger than its declared uncompressed size"),
@@ -903,8 +941,9 @@ fn archive_indexing_does_not_scan_large_payloads_and_rejects_large_metadata() {
 }
 
 #[test]
-fn zip64_entry_counts_remain_supported_and_bounded() {
-    for count in [65_536, MAX_ENTRIES + 1] {
+fn zip64_entry_counts_remain_supported_without_an_entry_cap() {
+    // Above the 100 000 entries a project once allowed
+    for count in [65_536, 100_001] {
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
         for index in 0..count {
             writer.start_file(format!("e{index}"), SimpleFileOptions::default().compression_method(CompressionMethod::Stored)).unwrap();
@@ -915,11 +954,7 @@ fn zip64_entry_counts_remain_supported_and_bounded() {
         let result = check_archive(&mut archive, 0);
 
         assert_eq!(archive.len(), count);
-        if count <= MAX_ENTRIES {
-            result.unwrap();
-        } else {
-            assert!(matches!(result, Err(FormatError::TooLarge(_))), "{result:?}");
-        }
+        result.unwrap();
     }
 }
 

@@ -10,7 +10,7 @@ const STARTUP_FRAMES: usize = 4;
 const SETTLE_FRAMES: usize = 3;
 
 fn changed_params() -> AlphaParams {
-    AlphaParams { size_x: 0.5, size_y: 0.25, roundness: 0.2, contrast: 3.0, invert: true }
+    AlphaParams { size_x: 0.5, size_y: 0.25, rotation: 90.0, roundness: 0.2, contrast: 3.0, invert: true }
 }
 
 /// The app showing the Alpha tab of Properties, with `brush`
@@ -80,8 +80,10 @@ fn the_invert_checkbox_sets_the_brush_parameter() {
     show_group(&mut harness);
     assert!(restore_defaults(&harness).accesskit_node().is_disabled(), "at the defaults there is nothing to restore");
 
+    let revision = harness.state().session.revision;
     click_invert(&mut harness);
 
+    assert!(harness.state().session.revision > revision, "editing the alpha advances the session revision");
     assert!(harness.state().session.tool.brush.alpha_params.invert);
     assert!(!restore_defaults(&harness).accesskit_node().is_disabled());
 

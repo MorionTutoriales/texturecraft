@@ -77,7 +77,7 @@ pub(crate) fn adjusted(kind: GeneratorKind, section: &SectionParameters, signal:
         value = if kind == GeneratorKind::AmbientOcclusion {
             GeneratorGlobal { balance, ..GeneratorGlobal::default() }.apply(value)
         } else {
-            value.powf(BALANCE_POWER_BASE.powf(2.0 * balance - 1.0))
+            value.powf(balance_power(balance))
         };
     }
 
@@ -91,6 +91,11 @@ pub(crate) fn adjusted(kind: GeneratorKind, section: &SectionParameters, signal:
     if section.invert { 1.0 - value } else { value }
 }
 
+/// The power a balance (0..1) raises the signal to: 1/25 at 0, 1 at 0.5, 25 at 1
+pub(crate) fn balance_power(balance: f32) -> f32 {
+    BALANCE_POWER_BASE.powf(2.0 * balance - 1.0)
+}
+
 /// `value` with its range narrowed around the middle by `contrast` (1 a step just above the middle)
 fn contrasted(value: f32, contrast: f32) -> f32 {
     if contrast <= 0.0 {
@@ -101,6 +106,7 @@ fn contrasted(value: f32, contrast: f32) -> f32 {
     if 2.0 * half_range < GeneratorGlobal::MIN_RANGE {
         return if value > 0.5 + FULL_CONTRAST_STEP_OFFSET { 1.0 } else { 0.0 };
     }
+
     ((value - (0.5 - half_range)) / (2.0 * half_range)).clamp(0.0, 1.0)
 }
 

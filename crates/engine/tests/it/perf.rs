@@ -390,7 +390,7 @@ fn settle(s: &mut Session) -> Duration {
 }
 
 /// Undo and redo of one small stroke: the tiles left pending and the time to recomposite them.
-/// `blur` keeps the stack's blurred mask (a neighbourhood filter forces a full recomposite).
+/// `blur` keeps the stack's blurred mask to exercise neighbourhood invalidation.
 fn bench_undo_at(res: u32, blur: bool) {
     use texturecraft_engine::core::{EffectKind, Filter};
     let t = Instant::now();
@@ -470,44 +470,49 @@ fn bench_8k_resize() {
 #[ignore]
 fn bench_layer_thumbs_4k() {
     use texturecraft_engine::compose::ThumbTarget;
-    use texturecraft_engine::core::Channel;
     use texturecraft_engine::thumbs::{GbufCache, ThumbSnapshot};
-    let s = stack(4096);
-    let ts = s.ts();
-    let mut gbufs = GbufCache::default();
-    let t = Instant::now();
-    let snap = ThumbSnapshot::new(&s, ts, &mut gbufs).unwrap();
-    let first = t.elapsed();
-    let t = Instant::now();
-    let _again = ThumbSnapshot::new(&s, ts, &mut gbufs).unwrap();
-    let cached = t.elapsed();
-    let p = &s.doc.project;
+
+    let session = stack(4096);
+    let texture_set = session.ts();
+    let mut surface_cache = GbufCache::default();
+    let started = Instant::now();
+    let snapshot = ThumbSnapshot::new(&session, texture_set, &mut surface_cache, None).unwrap();
+    let cold = started.elapsed();
+
+    let started = Instant::now();
+    let _warm_snapshot = ThumbSnapshot::new(&session, texture_set, &mut surface_cache, None).unwrap();
+    let warm = started.elapsed();
+
+    let layers = &session.doc.project.layers;
     let mut targets = Vec::new();
-    for l in p.layers.values() {
-        targets.push(("content", ThumbTarget::Content { layer: l.id, channel: Channel::BaseColor }));
-        if l.mask.is_some() {
-            targets.push(("mask", ThumbTarget::Mask { layer: l.id }));
+    for layer in layers.values() {
+        targets.push(("content", ThumbTarget::Content { layer: layer.id, channel: Channel::BaseColor }));
+        if layer.mask.is_some() {
+            targets.push(("mask", ThumbTarget::Mask { layer: layer.id }));
         }
-        for e in l.mask.iter().flat_map(|m| m.effects.iter()).chain(l.content_effects.iter()) {
-            targets.push(("stage", ThumbTarget::Stage { effect: e.id, channel: Channel::BaseColor }));
+        for effect in layer.mask.iter().flat_map(|mask| &mask.effects).chain(&layer.content_effects) {
+            targets.push(("stage", ThumbTarget::Stage { effect: effect.id, channel: Channel::BaseColor }));
         }
     }
-    let mut per: std::collections::BTreeMap<&str, (Duration, usize, Duration)> = Default::default();
-    let all = Instant::now();
+
+    let mut timings: std::collections::BTreeMap<&str, (Duration, usize, Duration)> = Default::default();
+    let all_started = Instant::now();
     for (kind, target) in &targets {
-        let t = Instant::now();
-        let _ = snap.render(*target);
-        let d = t.elapsed();
-        let e = per.entry(kind).or_default();
-        e.0 += d;
-        e.1 += 1;
-        e.2 = e.2.max(d);
+        let started = Instant::now();
+        let _ = snapshot.render(*target);
+        let elapsed = started.elapsed();
+
+        let (sum, count, longest) = timings.entry(kind).or_default();
+        *sum += elapsed;
+        *count += 1;
+        *longest = (*longest).max(elapsed);
     }
-    let total = all.elapsed();
-    eprintln!("layer thumbnails, 4096 set, {} layers, 64 px:", p.layers.len());
-    eprintln!("  snapshot: {:.2} ms first (with the 64 px G-buffer), {:.2} ms after", first.as_secs_f64() * 1e3, cached.as_secs_f64() * 1e3);
-    for (kind, (sum, n, max)) in per {
-        eprintln!("  {kind:8} {n:3} × avg {:.2} ms, max {:.2} ms", sum.as_secs_f64() * 1e3 / n as f64, max.as_secs_f64() * 1e3);
+    let total = all_started.elapsed();
+
+    eprintln!("layer thumbnails, 4096 set, {} layers, 64 px:", layers.len());
+    eprintln!("  snapshot: {:.2} ms first (with the 64 px G-buffer), {:.2} ms after", cold.as_secs_f64() * 1e3, warm.as_secs_f64() * 1e3);
+    for (kind, (sum, count, longest)) in timings {
+        eprintln!("  {kind:8} {count:3} × avg {:.2} ms, max {:.2} ms", sum.as_secs_f64() * 1e3 / count as f64, longest.as_secs_f64() * 1e3);
     }
     eprintln!("  every target once: {:.1} ms ({} pictures)", total.as_secs_f64() * 1e3, targets.len());
 }
@@ -549,5 +554,140 @@ fn bench_sliced_filters_4k() {
 
         let label = if blur { "blurred mask" } else { "no filter" };
         println!("[sliced 4096², {label}] one call {direct:.2?}; in 30 ms slices {frames} frames, worst {longest_frame:.2?}, total {:.2?}", clock.elapsed());
+    }
+}
+
+/// Input to CPU display tiles ready for upload (excludes GPU submission and presentation).
+#[test]
+#[ignore]
+fn bench_filtered_mask_edits() {
+    let resolution = 1024;
+    let mut s = Session::new_project("filtered edits", primitives::plane(1.0, 1), "builtin:plane", None, resolution).unwrap();
+    let run = |s: &mut Session, command, params: Value| execute(s, command, &params).unwrap();
+    let layer = run(&mut s, "layer.add.fill", json!({"color": [1.0, 1.0, 1.0]}))["layer"].clone();
+    run(&mut s, "mask.add.black", Value::Null);
+    let paint = run(&mut s, "effect.add.paint", json!({"target": "mask"}))["effect"].clone();
+    run(&mut s, "effect.add.filter", json!({"target": "mask", "filter": "blur", "radius": 8}));
+    run(&mut s, "layer.select", json!({"layer": layer, "target": paint}));
+    run(&mut s, "tool.brush", json!({"size": 0.6, "hardness": 100}));
+    s.begin_stroke_uv(Vec2::splat(0.1), 1.0).unwrap();
+    s.end_stroke().unwrap();
+    s.update();
+    s.take_uploads(0);
+
+    let mut samples = [Vec::new(), Vec::new(), Vec::new()];
+    for i in 0..35 {
+        let uv = Vec2::new((124.5 + (i % 7) as f32 * 128.0) / resolution as f32, (160.5 + (i / 7) as f32 * 128.0) / resolution as f32);
+        for (phase, times) in samples.iter_mut().enumerate() {
+            let start = Instant::now();
+            match phase {
+                0 => s.begin_stroke_uv(uv, 1.0).unwrap(),
+                1 => {
+                    s.undo().unwrap();
+                }
+                _ => {
+                    s.redo().unwrap();
+                }
+            }
+            let pending = s.pending_tiles();
+            s.update();
+            let tiles = s.take_uploads(0);
+            let cache = &s.caches[0];
+            let channels: Vec<_> = cache.composite.channels.keys().copied().collect();
+            let fallback = Default::default();
+            let baked = s.doc.baked.get(&0).unwrap_or(&fallback);
+            tiles.par_iter().for_each(|&(x, y)| {
+                for kind in kinds_for(&channels) {
+                    std::hint::black_box(tile_bytes(&cache.composite, baked, texturecraft_core::AoMixing::Multiply, kind, x, y));
+                }
+            });
+            if i >= 3 {
+                times.push((start.elapsed(), pending));
+            }
+            if phase == 0 {
+                s.end_stroke().unwrap();
+                s.update();
+                s.take_uploads(0);
+            }
+        }
+    }
+    for (phase, mut times) in ["preview", "undo", "redo"].into_iter().zip(samples) {
+        times.sort_unstable();
+        let p50 = times[times.len().div_ceil(2) - 1];
+        let p95 = times[(times.len() * 95).div_ceil(100) - 1];
+        println!("{phase}: {} samples, CPU display ready P50 {:.2?}, P95 {:.2?}, {} pending tiles at median", times.len(), p50.0, p95.0, p50.1);
+    }
+}
+
+/// First whole-material image after opening a saved project or resizing its texture set.
+/// Compare overview sizes without warming the full-resolution layer cache.
+#[test]
+#[ignore = "material overview benchmark"]
+fn bench_open_resize_overview() {
+    let source = stack(1024).to_project_bytes().unwrap();
+    let started = Instant::now();
+    let mut session = Session::from_project_bytes(&source).unwrap();
+    println!("open 1K document and build UV cache: {:?}", started.elapsed());
+    for size in [1024, 4096] {
+        if size != 1024 {
+            let started = Instant::now();
+            execute(&mut session, "textureSet.resolution", &json!({"resolution":size})).unwrap();
+            println!("resize to {size} and build UV cache: {:?}", started.elapsed());
+        }
+        let pending = session.pending_tiles();
+        for edge in [128, 256, 256, 128] {
+            let started = Instant::now();
+            let preview = session.material_overview(0, edge).unwrap();
+            println!("{size} -> {edge} whole atlas: {:?}, {} bytes", started.elapsed(), preview.maps.iter().map(|(_, bytes)| bytes.len()).sum::<usize>());
+            assert_eq!(pending, session.pending_tiles());
+        }
+        let started = Instant::now();
+        session.update();
+        println!("{size} full-resolution CPU composite: {:?}", started.elapsed());
+    }
+}
+
+/// Batch the same 64px storage tiles into larger square CPU jobs for a cold 1K composite.
+/// Each run reads the same layer stack, with no cross-job filter lookahead or GPU work.
+#[test]
+#[ignore = "compositing work size benchmark"]
+fn bench_cold_work_regions() {
+    use texturecraft_engine::compose::{BakedMaps, BelowCache, Composite, Inputs, composite_tiles_cached};
+    let session = stack(1024);
+    let cache = &session.caches[0];
+    let set = &session.doc.project.texture_sets[0];
+    let empty = BakedMaps::default();
+    let inputs = Inputs {
+        project: &session.doc.project,
+        ts: 0,
+        mesh: &session.mesh,
+        gbuf: &cache.gbuf,
+        pixels: &session.doc.pixels,
+        baked: session.doc.baked.get(&0).unwrap_or(&empty),
+        block_scales: set.block_scales(),
+        preview: None,
+        images: &session.images,
+        bounds: session.mesh.bounds(),
+    };
+    let mut reference = None;
+    for edge in [64, 128, 256, 256, 128, 64] {
+        let mut composite = Composite::new(&set.channel_list(), 1024);
+        let mut cache = BelowCache::default();
+        cache.set_hot(session.selected_layer());
+        cache.pass = (1024 / TILE).pow(2) as usize;
+        let started = Instant::now();
+        for y in (0..1024).step_by(edge) {
+            for x in (0..1024).step_by(edge) {
+                let x_tiles = x / TILE..(x + edge as u32) / TILE;
+                let tiles: Vec<_> = (y / TILE..(y + edge as u32) / TILE).flat_map(|ty| x_tiles.clone().map(move |tx| (tx, ty))).collect();
+                composite_tiles_cached(&inputs, &mut composite, &tiles, Some(&mut cache));
+            }
+        }
+        println!("{edge}x{edge} work regions: {:?}", started.elapsed());
+        if let Some(expected) = &reference {
+            assert!(expected == &composite, "batch size changed the resulting pixels");
+        } else {
+            reference = Some(composite);
+        }
     }
 }

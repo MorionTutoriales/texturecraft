@@ -8,6 +8,12 @@ pub struct BlockScales {
 }
 
 impl BlockScales {
+    /// Preserve the UV layout when the working atlas is sampled at a lower resolution.
+    pub fn at_reduced_resolution(mut self, divisor: u32) -> Self {
+        self.block = (self.block / divisor.max(1)).max(1);
+        self
+    }
+
     /// Working atlas UV → uniform bake atlas UV, excluding unused portions of tile blocks
     pub fn bake_uv(&self, uv: [f32; 2], working_size: (u32, u32)) -> Option<[f32; 2]> {
         if working_size.0 == 0 || working_size.1 == 0 || uv.iter().any(|value| !value.is_finite() || !(0.0..1.0).contains(value)) {
@@ -46,6 +52,12 @@ impl BlockScales {
         let scale = self.at((origin[0] * block) as u32, (origin[1] * block) as u32);
         let local = [(position[0] - origin[0]) * scale, (position[1] - origin[1]) * scale];
         Some([(origin[0] + local[0]) * block / working_size.0 as f32, (origin[1] + local[1]) * block / working_size.1 as f32])
+    }
+
+    /// The block side in texels, the blocks across and each block's scale in row order (no
+    /// scales when every tile fills its block), for samplers outside this crate
+    pub fn layout(&self) -> (u32, u32, &[f32]) {
+        (self.block, self.cols, &self.scales)
     }
 
     /// The scale at atlas texel (x, y)

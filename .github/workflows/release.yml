@@ -32,6 +32,7 @@ jobs:
       app-title: "TextureCraft"
       craft-fonts-ref: aced4137c022f1f587624d48e81ec77e1914a9cc
       web-craft-fonts: true
+      trunk-version: "0.22.2" # release WASM compression and generated browser loader
       version: ${{ inputs.version }}
     secrets:
       APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}

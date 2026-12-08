@@ -1,4 +1,4 @@
-//! The Brush section of a paint tool's Properties: the Size, Opacity, Orientation, Jitter and Projection bands, grouped and named as the reference groups them
+//! Brush settings for size, opacity, orientation, jitter, projection and stamp overlap.
 
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -6,7 +6,7 @@ use std::sync::Arc;
 use egui::{Painter, Rect, Response, Sense, Stroke, StrokeKind, Ui, vec2};
 use serde_json::json;
 use texturecraft_engine::compose::ImageRes;
-use texturecraft_engine::paint::{Alignment, BrushSettings};
+use texturecraft_engine::paint::{Alignment, BrushSettings, StampBlending};
 
 use crate::TextureCraftApp;
 use crate::brush_pictures::{alignment_picture, dial_ring, jitter_image, stamp_image};
@@ -139,7 +139,27 @@ pub(crate) fn brush_section(app: &mut TextureCraftApp, sheet: &mut PropertySheet
         projection_rows(sheet, brush, &tokens);
     }
 
+    let band = sheet.band(tr("Stamp Overlap"), false, Some(brush.stamp_blending != defaults.stamp_blending), None);
+    let mut stamp_blending = band.reset.then_some(defaults.stamp_blending);
+    if band.open {
+        let name = |mode| {
+            match mode {
+                StampBlending::Normal => tr("Build coverage"),
+                StampBlending::Lighten => tr("Keep strongest"),
+                StampBlending::Add => tr("Sum coverage"),
+            }
+            .to_owned()
+        };
+        let modes = [StampBlending::Normal, StampBlending::Lighten, StampBlending::Add];
+        if let (Some(picked), _) = sheet.dropdown(tr("Coverage Rule"), brush.stamp_blending, &modes, name, None) {
+            stamp_blending = Some(picked);
+        }
+    }
+
     *brush = brush.sanitized();
+    if let Some(stamp_blending) = stamp_blending {
+        app.run("tool.brush", json!({"stampBlending": stamp_blending}));
+    }
 }
 
 /// Alignment, Backface culling with its Angle fade under it, Size Space and Stamp depth

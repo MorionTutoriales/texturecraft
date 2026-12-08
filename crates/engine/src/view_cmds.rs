@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 use texturecraft_core::project::{ENVIRONMENTS, MAX_INDEX_OF_REFRACTION, MIN_INDEX_OF_REFRACTION};
-use texturecraft_core::{BakedMap, Channel, EffectKind, EnvAlignment, Filter, Project, ShadowMode, ToneMapping};
+use texturecraft_core::{BakedMap, Channel, EnvAlignment, ShadowMode, ToneMapping};
 
 use crate::commands::{CommandSpec, always, bad, boolp, can_redo, can_undo, color_param, f32p, strp, u64p, vec3};
 use crate::frame_target::FrameTarget;
@@ -319,7 +319,7 @@ fn display(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     let scatter_color = color_param("display.set", p, "scatterColor")?;
-    let (environment_before, rotation_before) = (s.doc.project.display.environment.clone(), s.doc.project.display.env_rotation);
+    let (environment_before, rotation_before_degrees) = (s.doc.project.display.environment.clone(), s.doc.project.display.env_rotation);
     let settings = &mut s.doc.project.display;
     let (ior_before, ior_specular_before, spec_gloss_before) = (settings.ior, settings.ior_specular, settings.spec_gloss);
 
@@ -394,13 +394,7 @@ fn display(s: &mut Session, p: &Value) -> Result<Value> {
         s.camera.fov = s.doc.project.display.fov;
     }
 
-    // Baked Lighting Environment lights with the viewport environment: the layers it lights composite again when that turns or changes
-    let display = &s.doc.project.display;
-    if (display.environment.as_str(), display.env_rotation) != (environment_before.as_str(), rotation_before) && lit_by_environment(&s.doc.project) {
-        for cache in &mut s.caches {
-            cache.invalidate_all();
-        }
-    }
+    relight_environment(s, &environment_before, rotation_before_degrees);
     if saved_settings_changed {
         s.mark_modified();
     } else {
@@ -410,13 +404,24 @@ fn display(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(serde_json::to_value(&s.doc.project.display).unwrap_or(Value::Null))
 }
 
-/// Whether a layer's content has a Baked Lighting Environment
-fn lit_by_environment(project: &Project) -> bool {
-    project
-        .layers
-        .values()
-        .flat_map(|layer| layer.content_effects.iter())
-        .any(|effect| matches!(effect.kind, EffectKind::Filter(Filter::EnvironmentLighting { .. })))
+/// After the viewport environment changed from `environment_before` turned
+/// `rotation_before_degrees` (`display.set`, the Display Settings panel, Shift+right-drag in the
+/// viewport): the texture sets whose layers Baked Lighting Environment lights with it composite
+/// again when it turned or changed; the others keep their material.
+pub fn relight_environment(s: &mut Session, environment_before: &str, rotation_before_degrees: f32) {
+    let display = &s.doc.project.display;
+    if (display.environment.as_str(), display.env_rotation) == (environment_before, rotation_before_degrees) {
+        return;
+    }
+
+    // The compositor draws the solo view, which shows its soloed layer even when its eye is off
+    let solo_view = s.solo_view();
+    let project = solo_view.as_ref().unwrap_or(&s.doc.project);
+    for (texture_set_index, cache) in s.caches.iter_mut().enumerate() {
+        if texturecraft_compose::eval::lit_by_environment(project, texture_set_index) {
+            cache.invalidate_all();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -426,6 +431,61 @@ mod tests {
 
     fn sphere_session() -> Session {
         Session::new_project("t", texturecraft_geom::primitives::sphere(1.0, 16, 8), "builtin:sphere", None, 128).unwrap()
+    }
+
+    /// The environment relights the layers Baked Lighting Environment lights, only when it turned
+    /// or changed: the panel and the viewport's Shift+right-drag call this after `display.set`'s edit
+    #[test]
+    fn a_changed_environment_relights_only_the_layers_lit_by_it() {
+        let mut s = sphere_session();
+        execute(&mut s, "layer.add.fill", &json!({})).unwrap();
+        let revisions = |s: &Session| s.caches.iter().map(|cache| cache.material_revision).collect::<Vec<_>>();
+        let turn = |s: &mut Session, degrees: f32| {
+            let (environment, rotation) = (s.doc.project.display.environment.clone(), s.doc.project.display.env_rotation);
+            s.doc.project.display.env_rotation += degrees;
+            relight_environment(s, &environment, rotation);
+        };
+        assert!(!s.caches.is_empty());
+
+        let unlit = revisions(&s);
+        turn(&mut s, 30.0);
+        assert_eq!(revisions(&s), unlit, "nothing is lit by the environment");
+
+        execute(&mut s, "effect.add.filter", &json!({"target": "content", "filter": "bakedLightingEnvironment"})).unwrap();
+        let lit = revisions(&s);
+        turn(&mut s, 0.0);
+        assert_eq!(revisions(&s), lit, "the same environment");
+        turn(&mut s, 30.0);
+        let turned = revisions(&s);
+        assert!(turned.iter().zip(&lit).all(|(after, before)| after != before), "a turned environment");
+        let (environment, rotation) = (s.doc.project.display.environment.clone(), s.doc.project.display.env_rotation);
+        s.doc.project.display.environment = "Night".into();
+        relight_environment(&mut s, &environment, rotation);
+        assert!(revisions(&s).iter().zip(&turned).all(|(after, before)| after != before), "another environment");
+    }
+
+    /// A hidden layer that a solo shows is drawn lit by the environment, so turning it recomposites
+    #[test]
+    fn a_turned_environment_relights_a_hidden_soloed_layer() {
+        let mut s = sphere_session();
+        let layer = execute(&mut s, "layer.add.fill", &json!({})).unwrap()["layer"].as_u64().unwrap();
+        execute(&mut s, "effect.add.filter", &json!({"target": "content", "filter": "bakedLightingEnvironment"})).unwrap();
+        execute(&mut s, "layer.visible", &json!({"layer": layer, "visible": false})).unwrap();
+        let revisions = |s: &Session| s.caches.iter().map(|cache| cache.material_revision).collect::<Vec<_>>();
+        let turn = |s: &mut Session| {
+            let (environment, rotation) = (s.doc.project.display.environment.clone(), s.doc.project.display.env_rotation);
+            s.doc.project.display.env_rotation += 30.0;
+            relight_environment(s, &environment, rotation);
+        };
+
+        let hidden = revisions(&s);
+        turn(&mut s);
+        assert_eq!(revisions(&s), hidden, "a hidden layer is not drawn, so nothing is lit");
+
+        execute(&mut s, "view.solo", &json!({"layer": layer})).unwrap();
+        let soloed = revisions(&s);
+        turn(&mut s);
+        assert!(revisions(&s).iter().zip(&soloed).all(|(after, before)| after != before), "the soloed layer is drawn and lit");
     }
 
     #[test]
@@ -501,28 +561,40 @@ mod tests {
 
     #[test]
     fn an_image_resource_can_be_shown_as_the_view() {
-        let mut s = sphere_session();
-        assert!(execute(&mut s, "viewport.view", &json!({"mode": "image"})).is_err(), "the image is required");
-        assert!(execute(&mut s, "viewport.view", &json!({"mode": "image", "image": "stone.png"})).is_err(), "unknown resources are rejected");
-        assert_eq!(s.view, ViewMode::Material);
-        assert!(s.image_view_rgba(8).is_none(), "no image is chosen");
+        let mut session = sphere_session();
+        assert!(execute(&mut session, "viewport.view", &json!({"mode": "image"})).is_err(), "the image is required");
+        assert!(execute(&mut session, "viewport.view", &json!({"mode": "image", "image": "stone.png"})).is_err(), "unknown resources are rejected");
+        assert_eq!(session.view, ViewMode::Material);
+        assert!(session.image_view_rgba((8, 8)).is_none(), "no image is chosen");
 
         let mut png = Vec::new();
-        let img = image::RgbaImage::from_fn(2, 2, |x, y| image::Rgba([if x == 0 { 255 } else { 0 }, if y == 0 { 255 } else { 0 }, 0, 255]));
-        image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
-        let name = s.import_resource_bytes("stone.png", png).unwrap();
-        execute(&mut s, "viewport.view", &json!({"mode": "image", "image": name})).unwrap();
-        assert_eq!((s.view, s.view_image.as_deref()), (ViewMode::Image, Some(name.as_str())));
+        let image = image::RgbaImage::from_fn(2, 2, |x, y| image::Rgba([if x == 0 { 255 } else { 0 }, if y == 0 { 255 } else { 0 }, 0, 255]));
+        image::DynamicImage::ImageRgba8(image).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let name = session.import_resource_bytes("stone.png", png).unwrap();
+        execute(&mut session, "viewport.view", &json!({"mode": "image", "image": name})).unwrap();
 
-        // The 2x2 image is stretched over the UV square: each quadrant keeps its texel's color
-        let rgba = s.image_view_rgba(8).unwrap();
+        assert_eq!((session.view, session.view_image.as_deref()), (ViewMode::Image, Some(name.as_str())));
+
+        // The 2x2 image is stretched over the UV square: each quadrant keeps its texel'session color
+        let rgba = session.image_view_rgba((8, 8)).unwrap();
         assert_eq!(rgba.len(), 8 * 8 * 4);
-        let at = |x: usize, y: usize| rgba[(y * 8 + x) * 4..(y * 8 + x) * 4 + 3].to_vec();
-        assert_eq!(at(0, 0), [255, 255, 0], "top left: red and green");
-        assert_eq!(at(7, 0), [0, 255, 0], "top right: green");
-        assert_eq!(at(0, 7), [255, 0, 0], "bottom left: red");
-        assert_eq!(at(7, 7), [0, 0, 0], "bottom right: black");
-        assert!(s.image_view_rgba(u32::MAX).is_none(), "reject an oversized raster before allocating it");
+        let color_at = |x: usize, y: usize| rgba[(y * 8 + x) * 4..(y * 8 + x) * 4 + 3].to_vec();
+        assert_eq!(color_at(0, 0), [255, 255, 0], "top left: red and green");
+        assert_eq!(color_at(7, 0), [0, 255, 0], "top right: green");
+        assert_eq!(color_at(0, 7), [255, 0, 0], "bottom left: red");
+        assert_eq!(color_at(7, 7), [0, 0, 0], "bottom right: black");
+
+        let set = &mut session.doc.project.texture_sets[0];
+        set.set_size(texturecraft_core::MAX_RESOLUTION, 64);
+        set.uv_tiles = vec![1001, 1002];
+        let extent = set.size();
+
+        let atlas = session.image_view_rgba(extent).expect("a legal two-block atlas still has an image view");
+
+        assert_eq!(atlas.len(), extent.0 as usize * extent.1 as usize * 4);
+        assert_eq!(&atlas[..4], &rgba[..4]);
+        assert_eq!(&atlas[atlas.len() - 4..], &rgba[rgba.len() - 4..]);
+        assert!(session.image_view_rgba((u32::MAX, 1)).is_none(), "reject an oversized raster before allocating it");
     }
 
     #[test]
