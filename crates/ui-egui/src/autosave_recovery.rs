@@ -10,6 +10,8 @@ use texturecraft_engine::session_marker::SessionMarker;
 
 use crate::autosave_name::project_stem;
 use crate::i18n::{tr, trf};
+use crate::recovery_opening::RecoveryOpening;
+use crate::recovery_request::RecoveryRequest;
 use crate::widgets::primary_button;
 use crate::{TextureCraftApp, user_dir};
 
@@ -29,23 +31,7 @@ pub(crate) struct AutosaveRecovery {
     /// Move the keyboard to the dialog's first answer on its next frame
     take_focus: bool,
     /// The copy being opened: the dialog says so for a frame before the app stops to read it
-    opening: Option<Opening>,
-}
-
-/// A copy Recover was pressed for
-struct Opening {
-    path: String,
-    /// The dialog has been drawn saying so, so the opening may begin
-    announced: bool,
-}
-
-/// What a button of the dialog asks for, by the copy's place in the list
-enum Request {
-    Recover(usize),
-    Show(usize),
-    AskToDiscard(usize),
-    Discard(usize),
-    Keep,
+    opening: Option<RecoveryOpening>,
 }
 
 impl TextureCraftApp {
@@ -196,7 +182,7 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
     // Escape answers the delete question first, then closes the dialog
     if escape {
         if asking {
-            request = Some(Request::Keep);
+            request = Some(RecoveryRequest::Keep);
         } else {
             not_now = true;
         }
@@ -212,7 +198,7 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
 }
 
 /// One copy and its buttons; `focus` moves the keyboard to its safest answer
-fn row(ui: &mut Ui, index: usize, copy: &AutosaveCopy, deleting: bool, focus: bool, request: &mut Option<Request>) {
+fn row(ui: &mut Ui, index: usize, copy: &AutosaveCopy, deleting: bool, focus: bool, request: &mut Option<RecoveryRequest>) {
     let name = project_stem(&copy.name);
     ui.strong(name);
     ui.label(trf("Autosaved {time}", &[("time", &local_time(&copy.modified))]));
@@ -225,14 +211,14 @@ fn row(ui: &mut Ui, index: usize, copy: &AutosaveCopy, deleting: bool, focus: bo
         if deleting {
             ui.label(tr("Delete this copy? This cannot be undone."));
             if named_button(ui, egui::Button::new(tr("Delete copy")), tr("Delete copy"), name).clicked() {
-                *request = Some(Request::Discard(index));
+                *request = Some(RecoveryRequest::Discard(index));
             }
             let keep = named_button(ui, egui::Button::new(tr("Cancel")), tr("Cancel"), name);
             if focus {
                 keep.request_focus();
             }
             if keep.clicked() {
-                *request = Some(Request::Keep);
+                *request = Some(RecoveryRequest::Keep);
             }
             return;
         }
@@ -243,13 +229,13 @@ fn row(ui: &mut Ui, index: usize, copy: &AutosaveCopy, deleting: bool, focus: bo
             recover.request_focus();
         }
         if recover.clicked() {
-            *request = Some(Request::Recover(index));
+            *request = Some(RecoveryRequest::Recover(index));
         }
         if named_button(ui, egui::Button::new(tr("Show in folder")), tr("Show in folder"), name).clicked() {
-            *request = Some(Request::Show(index));
+            *request = Some(RecoveryRequest::Show(index));
         }
         if named_button(ui, egui::Button::new(tr("Discard")), tr("Discard"), name).clicked() {
-            *request = Some(Request::AskToDiscard(index));
+            *request = Some(RecoveryRequest::AskToDiscard(index));
         }
     });
 }
@@ -266,22 +252,22 @@ fn name_button(response: &egui::Response, label: &str, copy: &str) {
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, &name));
 }
 
-fn answer(app: &mut TextureCraftApp, request: Request) {
+fn answer(app: &mut TextureCraftApp, request: RecoveryRequest) {
     let Some(recovery) = &mut app.autosave_recovery else { return };
     let index = match request {
-        Request::Keep => {
+        RecoveryRequest::Keep => {
             recovery.deleting = None;
             recovery.take_focus = true;
             return;
         }
-        Request::Recover(index) | Request::Show(index) | Request::AskToDiscard(index) | Request::Discard(index) => index,
+        RecoveryRequest::Recover(index) | RecoveryRequest::Show(index) | RecoveryRequest::AskToDiscard(index) | RecoveryRequest::Discard(index) => index,
     };
     let Some(copy) = recovery.copies.get(index).cloned() else { return };
 
-    if matches!(request, Request::Recover(_)) {
+    if matches!(request, RecoveryRequest::Recover(_)) {
         // Opening a project stops the app until it is read, so the dialog says what is happening first
         let name = project_stem(&copy.name).to_owned();
-        recovery.opening = Some(Opening { path: copy.path, announced: false });
+        recovery.opening = Some(RecoveryOpening { path: copy.path, announced: false });
         app.toast(trf("Recovering {name}...", &[("name", &name)]), false);
         app.announce_latest_toast();
         return;
@@ -293,19 +279,19 @@ fn answer(app: &mut TextureCraftApp, request: Request) {
     }
 
     match request {
-        Request::Recover(_) => {}
-        Request::Show(_) => {
+        RecoveryRequest::Recover(_) => {}
+        RecoveryRequest::Show(_) => {
             let folder = Path::new(&copy.path).parent().map(Path::to_path_buf).unwrap_or_default();
             if let Err(error) = app.file_dialogs.show_folder(&folder) {
                 app.toast(trf("Could not show {folder}: {error}", &[("folder", &folder.display()), ("error", &error)]), true);
                 app.announce_latest_toast();
             }
         }
-        Request::AskToDiscard(_) => {
+        RecoveryRequest::AskToDiscard(_) => {
             recovery.deleting = Some(copy.path);
             recovery.take_focus = true;
         }
-        Request::Discard(_) => {
+        RecoveryRequest::Discard(_) => {
             if app.run("project.autosave.discard", json!({ "path": copy.path })).is_some() {
                 app.answer_recovery(Path::new(&copy.path));
                 if let Some(recovery) = &mut app.autosave_recovery {
@@ -314,7 +300,7 @@ fn answer(app: &mut TextureCraftApp, request: Request) {
                 }
             }
         }
-        Request::Keep => {}
+        RecoveryRequest::Keep => {}
     }
 }
 

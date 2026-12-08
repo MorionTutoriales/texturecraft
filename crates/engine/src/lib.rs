@@ -11,6 +11,10 @@
 pub mod add_mask_cmds;
 mod anchored_micro_edit;
 pub mod autosave_cmds;
+#[cfg(not(target_arch = "wasm32"))]
+mod autosave_copy;
+#[cfg(not(target_arch = "wasm32"))]
+mod autosave_record;
 pub mod bake;
 pub mod bake_log_cmds;
 pub mod bake_preview;

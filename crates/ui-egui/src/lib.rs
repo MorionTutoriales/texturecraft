@@ -154,6 +154,10 @@ pub mod properties_popup;
 mod property_sheet;
 mod query_field;
 mod rail_popup;
+#[cfg(not(target_arch = "wasm32"))]
+mod recovery_opening;
+#[cfg(not(target_arch = "wasm32"))]
+mod recovery_request;
 mod reference;
 pub mod render_mode;
 mod resolution_band;

@@ -68,7 +68,9 @@ fn folder_of(session: &Session, params: &Value, command: &str) -> Result<std::pa
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{AutosaveCopy, copies, held_by_another_run, record_origin};
+pub use crate::autosave_copy::AutosaveCopy;
+#[cfg(not(target_arch = "wasm32"))]
+pub use native::{copies, held_by_another_run, record_origin};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
@@ -77,9 +79,10 @@ mod native {
     use std::time::SystemTime;
 
     use chrono::{DateTime, SecondsFormat, Utc};
-    use serde::{Deserialize, Serialize};
     use texturecraft_core::PROJECT_EXT;
 
+    use crate::autosave_copy::AutosaveCopy;
+    use crate::autosave_record::AutosaveRecord;
     use crate::session_marker::SessionMarker;
     use crate::{EngineError, Result};
 
@@ -90,36 +93,13 @@ mod native {
     /// The most copies listed
     const MAX_COPIES: usize = 10_000;
 
-    #[derive(Serialize, Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Record {
-        saved_project: Option<String>,
-        #[serde(default)]
-        session: Option<String>,
-    }
-
-    /// One autosave copy of a folder, as `project.autosaves` lists it
-    #[derive(Clone, Debug, Serialize)]
-    #[serde(rename_all = "camelCase")]
-    pub struct AutosaveCopy {
-        pub path: String,
-        pub name: String,
-        /// RFC 3339, UTC
-        pub modified: String,
-        pub saved_project: Option<String>,
-        /// True while the copy may hold work the saved project lacks
-        pub newer: bool,
-        /// The app run that wrote it ([`crate::session_marker::SessionMarker::id`])
-        pub session: Option<String>,
-    }
-
     /// Record beside the autosave `copy` the project file `saved_project` it was made from (None: never saved) and the
     /// app run `session` that wrote it
     pub fn record_origin(copy: &Path, saved_project: Option<&Path>, session: Option<&str>) -> Result<()> {
         let saved_project = saved_project.map(absolute);
 
         // A path that is not Unicode cannot be kept in the record: the copy then reads as unsaved, and stays offered
-        let record = Record { saved_project: saved_project.and_then(|path| path.to_str().map(str::to_owned)), session: session.map(str::to_owned) };
+        let record = AutosaveRecord { saved_project: saved_project.and_then(|path| path.to_str().map(str::to_owned)), session: session.map(str::to_owned) };
         let bytes = serde_json::to_vec(&record).map_err(|error| EngineError::Other(error.to_string()))?;
         texturecraft_formats::write_atomic(&copy.with_extension(RECORD_EXT), &bytes).map_err(|error| EngineError::Other(error.to_string()))
     }
@@ -207,7 +187,7 @@ mod native {
         if metadata.is_file() { metadata.modified().ok() } else { None }
     }
 
-    fn read_record(path: &Path) -> Option<Record> {
+    fn read_record(path: &Path) -> Option<AutosaveRecord> {
         file_time(path)?;
         let mut bytes = Vec::new();
         std::fs::File::open(path).ok()?.take(MAX_RECORD_BYTES).read_to_end(&mut bytes).ok()?;
