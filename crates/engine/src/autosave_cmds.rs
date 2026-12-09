@@ -107,9 +107,12 @@ mod native {
     /// Whether `copy` belongs to a run other than `own` that is still running or ended unexpectedly: writing over it
     /// could lose work nobody has answered for
     pub fn held_by_another_run(copy: &Path, own: Option<&str>) -> bool {
-        let Some(run) = read_record(&copy.with_extension(RECORD_EXT)).and_then(|record| record.session) else {
-            return false;
+        let run = match read_record(&copy.with_extension(RECORD_EXT)) {
+            Ok(record) => record.and_then(|record| record.session),
+            // Nobody can tell whose copy this is, so it is left alone
+            Err(_) => return file_time(copy).is_some(),
         };
+        let Some(run) = run else { return false };
 
         let Some(folder) = copy.parent() else { return false };
         own != Some(run.as_str()) && file_time(copy).is_some() && SessionMarker::remains(folder, &run)
@@ -126,7 +129,7 @@ mod native {
         for entry in entries {
             let path = entry?.path();
             if path.extension().is_some_and(|extension| extension == PROJECT_EXT)
-                && let Some(time) = file_time(&path)
+                && let Some(time) = written(&path)?
             {
                 found.push((time, path));
             }
@@ -138,24 +141,24 @@ mod native {
         }
         found.sort_by(|(first_time, first), (second_time, second)| second_time.cmp(first_time).then_with(|| first.cmp(second)));
 
-        Ok(found
+        found
             .into_iter()
             .map(|(time, path)| {
                 let (saved_project, session) =
-                    read_record(&path.with_extension(RECORD_EXT)).map_or((None, None), |record| (record.saved_project, record.session));
+                    read_record(&path.with_extension(RECORD_EXT))?.map_or((None, None), |record| (record.saved_project, record.session));
 
                 // Only a saved project written after the copy was made is known to hold its work
                 let newer = saved_project.as_deref().and_then(|saved| file_time(Path::new(saved))).is_none_or(|saved_time| time >= saved_time);
-                AutosaveCopy {
+                Ok(AutosaveCopy {
                     name: path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default(),
                     path: path.display().to_string(),
                     modified: DateTime::<Utc>::from(time).to_rfc3339_opts(SecondsFormat::Secs, true),
                     saved_project,
                     newer,
                     session,
-                }
+                })
             })
-            .collect())
+            .collect()
     }
 
     /// Delete the autosave copy at `path` and its record. Only a project file directly inside `folder` is deleted
@@ -181,17 +184,30 @@ mod native {
         }
     }
 
-    /// When the regular file at `path` was last written; None for anything else, links included
-    fn file_time(path: &Path) -> Option<SystemTime> {
-        let metadata = std::fs::symlink_metadata(path).ok()?;
-        if metadata.is_file() { metadata.modified().ok() } else { None }
+    /// When the regular file at `path` was last written; None when there is none, as for a link or a folder
+    fn written(path: &Path) -> std::io::Result<Option<SystemTime>> {
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() => metadata.modified().map(Some),
+            Ok(_) => Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
-    fn read_record(path: &Path) -> Option<AutosaveRecord> {
-        file_time(path)?;
+    /// [`written`], with a file that cannot be looked at read as none
+    fn file_time(path: &Path) -> Option<SystemTime> {
+        written(path).ok().flatten()
+    }
+
+    /// The record at `path`; None when there is none or its content is damaged, an error when it cannot be read
+    fn read_record(path: &Path) -> std::io::Result<Option<AutosaveRecord>> {
+        if written(path)?.is_none() {
+            return Ok(None);
+        }
+
         let mut bytes = Vec::new();
-        std::fs::File::open(path).ok()?.take(MAX_RECORD_BYTES).read_to_end(&mut bytes).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        std::fs::File::open(path)?.take(MAX_RECORD_BYTES).read_to_end(&mut bytes)?;
+        Ok(serde_json::from_slice(&bytes).ok())
     }
 
     fn absolute(path: &Path) -> PathBuf {

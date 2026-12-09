@@ -25,6 +25,8 @@ pub mod color_selection_cmds;
 pub mod commands;
 pub mod composite_device;
 mod copied_mask;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod copy_claim;
 pub mod decal_cmds;
 pub mod depth_device;
 pub mod distance_params;

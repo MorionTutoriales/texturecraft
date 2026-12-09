@@ -10,8 +10,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const MARKER_EXT: &str = "running";
 /// What a marker holds once its owner has locked it
 const MARKER_TEXT: &[u8] = b"running\n";
-/// The most folder entries looked at
-const MAX_ENTRIES: usize = 10_000;
 
 /// One run's marker, locked for as long as this value lives. Dropping it leaves the file, as an unexpected exit would
 pub struct SessionMarker {
@@ -42,7 +40,8 @@ impl SessionMarker {
     /// second app starting now leaves it alone
     pub fn claim_interrupted(folder: &Path) -> Vec<Self> {
         let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
-        entries.take(MAX_ENTRIES).flatten().filter_map(|entry| Self::claim(entry.path())).collect()
+        // Every entry: a limit would pass over markers behind a long run of copies
+        entries.flatten().filter_map(|entry| Self::claim(entry.path())).collect()
     }
 
     fn claim(path: PathBuf) -> Option<Self> {

@@ -859,7 +859,9 @@ and Discard. Copies left unanswered are offered again at the next start. Runs st
 `--control` do none of this.
 
 An autosave never writes over a copy of another run whose marker is still there: a saved project's
-copy then takes another name, until that run quits or what it left has been answered.
+copy then takes another name, until that run quits or what it left has been answered. While an app
+writes a saved project's copy it holds a lock on `<copy>.claim`, so a second app with the same
+project open takes another name too.
 
 ## Camera views and projection
 

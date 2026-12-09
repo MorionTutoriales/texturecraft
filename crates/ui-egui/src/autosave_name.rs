@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use texturecraft_engine::autosave_cmds::held_by_another_run;
+use texturecraft_engine::copy_claim::CopyClaim;
 use texturecraft_engine::core::PROJECT_EXT;
 use texturecraft_engine::formats::export::sanitize_library_stem;
 
@@ -54,7 +55,8 @@ impl TextureCraftApp {
     }
 
     /// The open project's autosave file in `folder`. A saved project's copy is named after its file and stays the
-    /// same across restarts, unless another run holds it ([`held_by_another_run`]): then the next free name is taken.
+    /// same across restarts, unless another run holds it ([`held_by_another_run`]) or another running app is writing it
+    /// ([`CopyClaim`]): then the next free name is taken.
     /// An unsaved project's copy keeps its first autosave name until the project is saved
     pub(crate) fn autosave_path(&mut self, folder: &Path) -> PathBuf {
         let Some(saved) = self.session.path.as_deref() else {
@@ -76,10 +78,29 @@ impl TextureCraftApp {
         let key = saved.as_os_str().as_encoded_bytes();
         let own = self.session_marker.as_ref().map(|marker| marker.id());
 
-        (0..MAX_COPY_NAMES)
-            .map(|attempt| folder.join(file_name(&stem, copy_suffix(key, attempt))))
-            .find(|copy| !held_by_another_run(copy, own))
-            .unwrap_or_else(|| folder.join(file_name(&stem, new_suffix(self.session.project_id))))
+        for attempt in 0..MAX_COPY_NAMES {
+            let copy = folder.join(file_name(&stem, copy_suffix(key, attempt)));
+            if self.autosave_claim.as_ref().is_some_and(|claim| claim.is_for(&copy)) {
+                return copy;
+            }
+
+            // Claimed before it is checked, so no other app can take it in between
+            let claim = match CopyClaim::take(&copy) {
+                Ok(Some(claim)) => Some(claim),
+                Ok(None) => continue,
+                Err(error) => {
+                    log::warn!("could not claim {}: {error}", copy.display());
+                    None
+                }
+            };
+
+            if !held_by_another_run(&copy, own) {
+                self.autosave_claim = claim;
+                return copy;
+            }
+        }
+
+        folder.join(file_name(&stem, new_suffix(self.session.project_id)))
     }
 }
 
@@ -257,7 +278,8 @@ mod tests {
 
     #[test]
     fn a_saved_project_names_its_copy_after_its_file_and_keeps_it_across_restarts() {
-        let folder = Path::new("autosave");
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path();
         let copy_of = |saved: &str| {
             let mut app = app(project("hero"));
             app.session.path = Some(saved.to_string());
@@ -272,6 +294,28 @@ mod tests {
         assert_ne!(first, second);
         assert_ne!(first, same_name_elsewhere, "files of one name in two folders keep two copies");
         assert_eq!(copy_of("work/Hero_v1.tcraft"), first, "a later run finds the same copy");
+    }
+
+    #[test]
+    fn two_running_apps_never_pick_one_copy_for_the_same_project() {
+        let folder = tempfile::tempdir().unwrap();
+        let saved_app = || {
+            let mut app = app(project("hero"));
+            app.session.path = Some("work/hero.tcraft".to_string());
+            app
+        };
+        let mut first = saved_app();
+        let mut second = saved_app();
+
+        // Neither has written yet, so no record tells them apart
+        let one = first.autosave_path(folder.path());
+        let other = second.autosave_path(folder.path());
+        assert_ne!(one, other);
+        assert_eq!(first.autosave_path(folder.path()), one);
+        assert_eq!(second.autosave_path(folder.path()), other);
+
+        drop(first);
+        assert_eq!(saved_app().autosave_path(folder.path()), one, "the name is free once its app is gone");
     }
 
     #[test]

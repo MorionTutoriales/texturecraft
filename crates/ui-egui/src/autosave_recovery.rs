@@ -108,7 +108,7 @@ pub(crate) fn visible(app: &TextureCraftApp) -> bool {
 }
 
 /// Escape answers the delete question first, then closes the dialog; it goes no further, so it doesn't cancel a stroke.
-/// Read in `menus::shortcuts` while no widget has the keyboard, as the other dialogs' keys are
+/// Read in `menus::shortcuts` before the shortcuts run, while no widget has the keyboard
 pub(crate) fn keys_in(app: &mut TextureCraftApp, input: &mut egui::InputState, popup_open: bool) {
     if popup_open || app.ui.windows.unsaved.is_some() || !input.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
         return;
@@ -126,10 +126,25 @@ pub(crate) fn keys_in(app: &mut TextureCraftApp, input: &mut egui::InputState, p
     }
 }
 
-/// Whether the copy at `index` is still the one listed: this run's autosave may have replaced it since
-fn still_listed(copy: &AutosaveCopy) -> bool {
-    let Some(folder) = Path::new(&copy.path).parent() else { return false };
-    copies(folder).is_ok_and(|listed| listed.iter().any(|now| now.path == copy.path && now.session == copy.session))
+/// Whether `copy` is still the one listed: this run's autosave may have replaced it since. An error says nothing
+/// about the copy, so the caller keeps it
+fn still_listed(copy: &AutosaveCopy) -> std::io::Result<bool> {
+    let Some(folder) = Path::new(&copy.path).parent() else { return Ok(false) };
+    Ok(copies(folder)?.iter().any(|now| now.path == copy.path && now.session == copy.session))
+}
+
+/// Whether `copy` can be acted on; otherwise says why not
+fn check(app: &mut TextureCraftApp, copy: &AutosaveCopy) -> bool {
+    match still_listed(copy) {
+        Ok(true) => return true,
+        Ok(false) => stale(app, copy),
+        Err(error) => {
+            app.toast(trf("Could not read the autosave folder: {error}", &[("error", &error)]), true);
+            app.announce_latest_toast();
+        }
+    }
+
+    false
 }
 
 pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
@@ -273,11 +288,11 @@ fn answer(app: &mut TextureCraftApp, request: RecoveryRequest) {
         return;
     }
 
-    if !still_listed(&copy) {
-        stale(app, &copy);
+    if !check(app, &copy) {
         return;
     }
 
+    let Some(recovery) = &mut app.autosave_recovery else { return };
     match request {
         RecoveryRequest::Recover(_) => {}
         RecoveryRequest::Show(_) => {
@@ -317,10 +332,8 @@ fn open_copy(app: &mut TextureCraftApp) {
     let Some(opening) = recovery.opening.take() else { return };
     let Some(copy) = recovery.copies.iter().find(|copy| copy.path == opening.path).cloned() else { return };
 
-    if still_listed(&copy) {
+    if check(app, &copy) {
         crate::windows::open_path(app, &copy.path);
-    } else {
-        stale(app, &copy);
     }
 }
 

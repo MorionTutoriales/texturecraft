@@ -452,6 +452,9 @@ pub struct TextureCraftApp {
     /// This run's marker in the autosave folder; None until [`TextureCraftApp::watch_sessions`]
     #[cfg(not(target_arch = "wasm32"))]
     session_marker: Option<texturecraft_engine::session_marker::SessionMarker>,
+    /// Keeps other running apps off the copy name this one writes a saved project's autosave to
+    #[cfg(not(target_arch = "wasm32"))]
+    autosave_claim: Option<texturecraft_engine::copy_claim::CopyClaim>,
     /// What interrupted runs left to recover
     #[cfg(not(target_arch = "wasm32"))]
     autosave_recovery: Option<autosave_recovery::AutosaveRecovery>,
@@ -640,6 +643,8 @@ impl TextureCraftApp {
             autosave_notice: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             session_marker: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            autosave_claim: None,
             #[cfg(not(target_arch = "wasm32"))]
             autosave_recovery: None,
             styled: None,
@@ -1373,15 +1378,15 @@ impl TextureCraftApp {
         let spawn_reporter = self.autosave_notice.reporter(ctx);
         let target = path.clone();
         let spawned = std::thread::Builder::new().name("texturecraft-autosave".into()).spawn(move || {
-            let result =
-                std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|_| reservation.save(&path, &snapshot).map_err(|error| error.to_string()));
-            drop(snapshot);
+            let result = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|_| {
+                // The record goes first: a run that ends between the two writes still finds its copy under its name
+                let recorded = texturecraft_engine::autosave_cmds::record_origin(&path, saved_project.as_deref(), run.as_deref());
 
-            if result.is_ok()
-                && let Err(e) = texturecraft_engine::autosave_cmds::record_origin(&path, saved_project.as_deref(), run.as_deref())
-            {
-                log::warn!("could not record which project {} was made from: {e}", path.display());
-            }
+                // The work is saved even without a record
+                reservation.save(&path, &snapshot).map_err(|error| error.to_string())?;
+                recorded.map_err(|error| i18n::trf("the copy was written, but it may not be offered for recovery: {error}", &[("error", &error)]))
+            });
+            drop(snapshot);
 
             // Report while the reservation still holds off the next autosave, so results arrive in the order of the attempts
             reporter.report(path, result);

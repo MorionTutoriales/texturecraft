@@ -551,6 +551,13 @@ pub fn shortcuts(app: &mut TextureCraftApp, ctx: &egui::Context) {
             crate::windows::reset_ui_keys(app, input, nothing_focused);
         }
 
+        // Escape answers the recovery dialog first too, unless a dialog drawn over it takes the key
+        let recovering = recovery_dialog_open(app);
+        #[cfg(not(target_arch = "wasm32"))]
+        if recovering && !confirming_reset && app.ui.windows.project_config.is_none() && app.ui.windows.import_resources.is_none() {
+            crate::autosave_recovery::keys_in(app, input, popup_open);
+        }
+
         // F2 renames the selected template on Output templates, before its 3D view binding
         if app.ui.windows.export && app.ui.export.tab == 1 && app.ui.export.ask.is_none() && input.consume_key(Modifiers::NONE, Key::F2) {
             app.ui.export.rename_key = true;
@@ -595,9 +602,8 @@ pub fn shortcuts(app: &mut TextureCraftApp, ctx: &egui::Context) {
         } else if app.ui.windows.import_resources.is_some() {
             #[cfg(not(target_arch = "wasm32"))]
             crate::import_resources::keys_in(app, input, nothing_focused, popup_open);
-        } else if recovery_dialog_open(app) {
-            #[cfg(not(target_arch = "wasm32"))]
-            crate::autosave_recovery::keys_in(app, input, popup_open);
+        } else if recovering {
+            // Its keys were handled before the shortcuts ran
         } else if popup_open || modal_open || export_input_active {
             // The open list, dialog or export input handles the key
         } else if escape_is_free && app.layer_pick_list.is_some() && input.consume_key(Modifiers::NONE, Key::Escape) {

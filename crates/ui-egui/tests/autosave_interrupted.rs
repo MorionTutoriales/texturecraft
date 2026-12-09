@@ -65,13 +65,16 @@ fn an_interrupted_runs_copies_are_offered_until_answered() {
     let mut first = start();
     assert!(offers(&first, "kept") && offers(&first, "unwanted"));
     assert!(!offers(&first, "quit"), "a run that quit normally left nothing to recover");
-    // With no widget holding the keyboard, Escape still closes the dialog
+    // With no widget holding the keyboard, Escape still closes the dialog, even when a shortcut binds it
+    first.state_mut().ui.keymap.insert("ui.hideUi".into(), "Escape".into());
+    first.run_steps(2);
     let focused = first.ctx.memory(|memory| memory.focused());
     first.ctx.memory_mut(|memory| memory.surrender_focus(focused.expect("the dialog took the keyboard")));
     first.run_steps(2);
     first.key_press(egui::Key::Escape);
     first.run_steps(3);
     assert!(!offers(&first, "kept"), "Escape closes the dialog");
+    assert!(!first.state().ui.hide_ui, "and does not run the command bound to it");
     first.state_mut().finish_session();
     drop(first);
 
