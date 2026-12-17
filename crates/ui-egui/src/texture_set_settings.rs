@@ -48,17 +48,57 @@ pub(crate) fn show(app: &mut TextureCraftApp, ui: &mut Ui) {
     let Some(set) = app.session.doc.project.texture_sets.get(set_index).cloned() else { return };
     let list = crate::texture_set_list::ListState::load(ui.ctx(), (app.session.project_id, app.session.mesh_id));
     let tile = list.tile.filter(|(picked_set, udim)| *picked_set == set_index && set.uv_tiles.contains(udim)).map(|(_, udim)| udim);
+    let tiles = tile.map(|udim| list.picked.tiles(udim, &set.uv_tiles)).unwrap_or_default();
+    let sets = list.picked.sets(set_index, app.session.doc.project.texture_sets.len());
     egui::ScrollArea::vertical().id_salt("tss").show(ui, |ui| {
         PropertySheet::show(ui, ("texture_set_settings", set_index), |sheet| {
-            general(app, sheet, set_index, &set, tile);
+            // Several sets picked: they share a size, and the rest of the panel waits for a single one
+            if sets.len() > 1 {
+                several_sets(app, sheet, &sets);
+                return;
+            }
+
+            general(app, sheet, set_index, &set, (tile, &tiles));
             channels(app, sheet, set_index, &set);
             mesh_maps(app, sheet, set_index, &set);
         });
     });
 }
 
-/// Name, description, size (of the UV tile picked in the list, else of the set), UV tiles and shader
-fn general(app: &mut TextureCraftApp, sheet: &mut PropertySheet<'_>, ts: usize, set: &TextureSet, tile: Option<u32>) {
+/// Several texture sets picked in the list: how many, one size for all of them, and where the other settings went
+fn several_sets(app: &mut TextureCraftApp, sheet: &mut PropertySheet<'_>, sets: &[usize]) {
+    sheet.section(tr("General Properties"), false);
+    sheet.attribute(tr("Selected"), &trf("{count} texture sets", &[("count", &sets.len())]));
+
+    let sizes: Vec<(u32, u32)> =
+        sets.iter().filter_map(|index| app.session.doc.project.texture_sets.get(*index)).map(|set| (set.resolution, set.height())).collect();
+    let Some(&(width, height)) = sizes.first() else { return };
+    let mixed = [sizes.iter().any(|size| size.0 != width), sizes.iter().any(|size| size.1 != height)];
+    let lock_id = sheet.ui.scope_id().with("tss_size_lock_several");
+    let mut locked = sheet.ui.data(|data| data.get_temp::<bool>(lock_id)).unwrap_or(width == height && mixed == [false, false]);
+    let picked =
+        sheet.dropdown_pair_above(tr("Size"), [(width, mixed[0]), (height, mixed[1])], &resolutions(), |size| size.to_string(), &mut locked, tr("Lock Size"));
+    sheet.ui.data_mut(|data| data.insert_temp(lock_id, locked));
+    if let Some((axis, value)) = picked {
+        // Each set keeps the side that was not picked, unless the sides are locked together
+        let targets: Vec<(usize, u32, u32)> = sets
+            .iter()
+            .zip(&sizes)
+            .map(|(index, (set_width, set_height))| match axis {
+                0 if locked => (*index, value, value),
+                0 => (*index, value, *set_height),
+                _ => (*index, *set_width, value),
+            })
+            .filter(|(index, target_width, target_height)| sizes[sets.iter().position(|set| set == index).unwrap_or(0)] != (*target_width, *target_height))
+            .collect();
+        app.start_resizes(&targets);
+    }
+
+    sheet.caption(tr("Pick a single texture set to edit its other settings"));
+}
+
+/// Name, description, size (of the UV tiles picked in the list, else of the set), UV tiles and shader
+fn general(app: &mut TextureCraftApp, sheet: &mut PropertySheet<'_>, ts: usize, set: &TextureSet, (tile, tiles): (Option<u32>, &[u32])) {
     sheet.section(tr("General Properties"), false);
     sheet.attribute(tr("Name"), &set.name);
 
@@ -80,9 +120,17 @@ fn general(app: &mut TextureCraftApp, sheet: &mut PropertySheet<'_>, ts: usize, 
     let sizes = resolutions();
     let size_name = |size: u32| size.to_string();
     if let Some(udim) = tile {
-        let label = trf("Size of UV tile {udim}", &[("udim", &udim)]);
-        if let Some(size) = sheet.dropdown_above(&label, set.tile_resolution(udim), &sizes, size_name, false) {
-            app.run("textureSet.tile.resolution", json!({"ts": ts, "tile": udim, "resolution": size}));
+        let several = tiles.len() > 1;
+        let label = if several { trf("Size of {count} UV tiles", &[("count", &tiles.len())]) } else { trf("Size of UV tile {udim}", &[("udim", &udim)]) };
+        let mixed = tiles.iter().any(|picked| set.tile_resolution(*picked) != set.tile_resolution(udim));
+        if let Some(size) = sheet.dropdown_above(&label, set.tile_resolution(udim), &sizes, size_name, mixed) {
+            // Every picked tile that is not at the size yet, as one undo step
+            let changing: Vec<u32> = if several { tiles.iter().copied().filter(|picked| set.tile_resolution(*picked) != size).collect() } else { vec![udim] };
+            for (n, tile) in changing.into_iter().enumerate() {
+                if app.run("textureSet.tile.resolution", json!({"ts": ts, "tile": tile, "resolution": size, "merge": n > 0})).is_none() {
+                    break;
+                }
+            }
         }
     } else {
         let lock_id = sheet.ui.scope_id().with(("tss_size_lock", ts));

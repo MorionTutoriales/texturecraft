@@ -1026,9 +1026,9 @@ impl Session {
         Ok(())
     }
 
-    /// [`Session::try_record`] for a finished change that is not made in an edit (a resized set)
-    pub(crate) fn try_push_history(&mut self, label: &str, before: Document) -> Result<()> {
-        self.try_record(label, before, false)
+    /// [`Session::try_record`] for a finished change that is not made in an edit (a resized set); `merge` continues the previous step of the same label
+    pub(crate) fn try_push_history(&mut self, label: &str, before: Document, merge: bool) -> Result<()> {
+        self.try_record(label, before, merge)
     }
 
     /// [`Session::record`] after the caches followed the change

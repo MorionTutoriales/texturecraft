@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use super::selection::Picked;
 use super::{DescriptionMode, RowEdit};
 
 /// The list's UI state: the row being edited, which descriptions show, folded UV tile sets and the selected tile
@@ -14,6 +15,8 @@ pub(crate) struct ListState {
     pub(crate) folded: BTreeSet<usize>,
     /// Set and UDIM of the selected UV tile row
     pub(crate) tile: Option<(usize, u32)>,
+    /// Several sets or tiles picked together with Ctrl or Shift
+    pub(crate) picked: Picked,
     /// The last pass that drew the list with the pointer over it
     pub(crate) hovered: Option<u64>,
     /// F2 or the menu key came while the pointer was over the list: the selected row takes it in this pass

@@ -346,7 +346,13 @@ impl Session {
 
     /// Apply a finished resize to its original project as one undo step. Edits made while the
     /// resize ran are preserved by recomputing from the current document.
-    pub fn apply_resize(&mut self, mut out: ResizeOutput) -> Result<Value> {
+    pub fn apply_resize(&mut self, out: ResizeOutput) -> Result<Value> {
+        self.apply_resize_merging(out, false)
+    }
+
+    /// [`Session::apply_resize`] that, with `merge`, continues the undo step of the resize before it, so
+    /// resizing several texture sets in a row undoes in one go
+    pub fn apply_resize_merging(&mut self, mut out: ResizeOutput, merge: bool) -> Result<Value> {
         if out.project_id != self.project_id {
             return Err(bad("textureSet.resolution", "the project changed while the texture set was resizing"));
         }
@@ -374,7 +380,7 @@ impl Session {
             drop(old);
         }
         self.log.append(log);
-        self.try_push_history("Texture set size", before)?;
+        self.try_push_history("Texture set size", before, merge)?;
 
         Ok(json!({ "ts": ts, "resolution": resolution, "height": height }))
     }

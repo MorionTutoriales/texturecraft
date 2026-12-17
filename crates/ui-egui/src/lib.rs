@@ -375,6 +375,10 @@ pub struct TextureCraftApp {
     /// The Import PBR textures dialog while it is open.
     pub pbr_import: Option<pbr_import::PbrDialog>,
     pub resize: Option<ResizeJob>,
+    /// Texture sets still to resize after the running one, last first
+    resize_queue: Vec<(usize, u32, u32)>,
+    /// Whether the running resize continues a batch, so its undo step joins the one before
+    resize_chained: bool,
     /// High poly files being loaded for the bake
     #[cfg(not(target_arch = "wasm32"))]
     pub high_poly_job: Option<HighPolyJob>,
@@ -622,6 +626,8 @@ impl TextureCraftApp {
             auto_rebake: Default::default(),
             pbr_import: None,
             resize: None,
+            resize_queue: Vec::new(),
+            resize_chained: false,
             #[cfg(not(target_arch = "wasm32"))]
             high_poly_job: None,
             link_cooks: Vec::new(),
@@ -1279,6 +1285,18 @@ impl TextureCraftApp {
         self.start_resize_to(ts, width, height);
     }
 
+    /// Resize several texture sets, `(set, width, height)` each, one after another: one undo step for all of them
+    pub fn start_resizes(&mut self, targets: &[(usize, u32, u32)]) {
+        if self.resize.is_some() {
+            return;
+        }
+
+        let Some((&(ts, width, height), rest)) = targets.split_first() else { return };
+        self.resize_queue = rest.iter().rev().copied().collect();
+        self.resize_chained = false;
+        self.start_resize_to(ts, width, height);
+    }
+
     /// [`Self::start_resize`] to `width` by `height`
     pub fn start_resize_to(&mut self, ts: usize, width: u32, height: u32) {
         if self.resize.is_some() {
@@ -1308,7 +1326,10 @@ impl TextureCraftApp {
                 });
                 self.resize = Some(ResizeJob { progress, rx, project: self.session.project_id });
             }
-            Err(e) => self.toast(e.to_string(), true),
+            Err(e) => {
+                self.resize_queue.clear();
+                self.toast(e.to_string(), true);
+            }
         }
     }
 
@@ -1319,6 +1340,7 @@ impl TextureCraftApp {
         // Nothing to resize without a project (a result that arrives after Close is dropped)
         if !self.session.project_open || self.session.project_id != job.project {
             self.resize = None;
+            self.resize_queue.clear();
             return;
         }
 
@@ -1342,8 +1364,20 @@ impl TextureCraftApp {
             return;
         }
 
-        if let Err(e) = result.and_then(|out| self.session.apply_resize(out)) {
-            self.toast(e.to_string(), true);
+        let merge = self.resize_chained;
+        match result.and_then(|out| self.session.apply_resize_merging(out, merge)) {
+            Ok(_) => match self.resize_queue.pop() {
+                Some((ts, width, height)) => {
+                    self.resize_chained = true;
+                    self.start_resize_to(ts, width, height);
+                }
+                None => self.resize_chained = false,
+            },
+            Err(e) => {
+                self.resize_queue.clear();
+                self.resize_chained = false;
+                self.toast(e.to_string(), true);
+            }
         }
     }
 

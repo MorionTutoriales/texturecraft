@@ -17,6 +17,7 @@ mod description_mode;
 mod list_state;
 mod row_action;
 mod row_edit;
+mod selection;
 mod set_row;
 mod tile_action;
 
@@ -24,6 +25,7 @@ use description_mode::DescriptionMode;
 pub(crate) use list_state::ListState;
 use row_action::RowAction;
 use row_edit::RowEdit;
+use selection::Click;
 use set_row::SetRow;
 use tile_action::TileAction;
 
@@ -109,6 +111,9 @@ pub(crate) fn show(app: &mut TextureCraftApp, ui: &mut Ui) {
     if state.tile.is_some_and(|(set, tile)| set != active || !rows.get(set).is_some_and(|row| row.tiles.iter().any(|(udim, _)| *udim == tile))) {
         state.tile = None;
     }
+    let active_tiles: Vec<u32> = rows.get(active).map(|row| row.tiles.iter().map(|(udim, _)| *udim).collect()).unwrap_or_default();
+    state.picked.retain(active, rows.len(), &active_tiles, state.tile.is_some());
+    let click = ui.input(|input| Click { toggle: input.modifiers.command, range: input.modifiers.shift });
 
     toolbar(app, ui, &mut state, &rows, active, &tokens);
     egui::ScrollArea::vertical().id_salt("ts_scroll").show(ui, |ui| {
@@ -117,11 +122,13 @@ pub(crate) fn show(app: &mut TextureCraftApp, ui: &mut Ui) {
             let action = set_row(app, ui, &mut state, index, row, index == active, &tokens);
             if !row.tiles.is_empty() && !state.folded.contains(&index) {
                 for (udim, resolution) in &row.tiles {
-                    let selected = state.tile == Some((index, *udim));
+                    let selected = state.tile == Some((index, *udim)) || (index == active && state.picked.has_tile(*udim));
                     match tile_row(ui, index, *udim, *resolution, row.width, selected, &tokens) {
                         Some(TileAction::Select) => {
+                            let tiles: Vec<u32> = row.tiles.iter().map(|(tile, _)| *tile).collect();
+                            let tile = state.picked.click_tile(index, active, &tiles, state.tile, *udim, click);
                             app.run("textureSet.select", json!({"ts": index}));
-                            state.tile = Some((index, *udim));
+                            state.tile = Some((index, tile));
                         }
                         Some(TileAction::Resize(size)) => {
                             app.run("textureSet.tile.resolution", json!({"ts": index, "tile": udim, "resolution": size}));
@@ -132,7 +139,8 @@ pub(crate) fn show(app: &mut TextureCraftApp, ui: &mut Ui) {
             }
             match action {
                 Some(RowAction::Select) => {
-                    app.run("textureSet.select", json!({"ts": index}));
+                    let current = state.picked.click_set(index, active, click);
+                    app.run("textureSet.select", json!({"ts": current}));
                     state.tile = None;
                 }
                 Some(RowAction::ToggleVisible) => {
@@ -248,13 +256,15 @@ fn set_row(app: &mut TextureCraftApp, ui: &mut Ui, state: &mut ListState, index:
     let editing_description = matches!(state.edit, Some((set, RowEdit::Description, ..)) if set == index);
     let description_line = editing_description || state.descriptions.shows(&row.description);
     let height = if description_line { ROW_HEIGHT + DESCRIPTION_HEIGHT } else { ROW_HEIGHT };
+    // One of several picked sets looks selected too; only the current one takes the rename and menu keys
+    let highlighted = selected || state.picked.has_set(index);
     let (full, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ListItem, ui.is_enabled(), &row.name));
-    ui.ctx().accesskit_node_builder(response.id, |node| node.set_selected(selected));
+    ui.ctx().accesskit_node_builder(response.id, |node| node.set_selected(highlighted));
     let rect = Rect::from_min_size(full.min, vec2(full.width(), ROW_HEIGHT));
 
     let painter = ui.painter();
-    if selected {
+    if highlighted {
         painter.rect(full, CornerRadius::same(ROW_ROUNDING), tokens.row_selected, Stroke::new(1.0, tokens.accent), StrokeKind::Inside);
     } else if response.hovered() {
         painter.rect_filled(full, CornerRadius::same(ROW_ROUNDING), tokens.row_hover);
@@ -289,7 +299,7 @@ fn set_row(app: &mut TextureCraftApp, ui: &mut Ui, state: &mut ListState, index:
     let mut right = rect.right() - ROW_INSET;
     let name_color = if !row.visible {
         tokens.text_dim
-    } else if selected {
+    } else if highlighted {
         tokens.text_strong
     } else {
         tokens.text
@@ -324,7 +334,7 @@ fn set_row(app: &mut TextureCraftApp, ui: &mut Ui, state: &mut ListState, index:
             app.run("textureSet.rename", json!({"ts": index, "name": name}));
         }
     } else {
-        let font = if selected { semibold(NAME_SIZE) } else { FontId::proportional(NAME_SIZE) };
+        let font = if highlighted { semibold(NAME_SIZE) } else { FontId::proportional(NAME_SIZE) };
         let mut job = egui::text::LayoutJob::simple_singleline(row.name.clone(), font, name_color);
         job.wrap = egui::text::TextWrapping::truncate_at_width((right - name_x).max(0.0));
         let galley = ui.painter().layout_job(job);
@@ -355,7 +365,7 @@ fn set_row(app: &mut TextureCraftApp, ui: &mut Ui, state: &mut ListState, index:
         || (response.has_focus() && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F2)));
     if response.double_clicked() || rename_key {
         action = Some(RowAction::Edit(RowEdit::Name));
-    } else if action.is_none() && (response.clicked() || response.secondary_clicked()) {
+    } else if action.is_none() && (response.clicked() || (response.secondary_clicked() && !state.picked.has_set(index))) {
         action = Some(RowAction::Select);
     }
     let menu_key = selected && std::mem::take(&mut state.menu_key);
