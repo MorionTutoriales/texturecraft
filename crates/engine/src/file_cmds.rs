@@ -69,7 +69,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New project from a mesh file",
             [],
             None,
-            "{mesh: path to .glb/.gltf/.fbx/.dae/.usd/.usda/.usdc/.usdz/.abc/.obj/.ply/.stl, resolution?: 2048, name?, uvTiles?: bool (UDIM; default: when the UVs leave tile 1001), rebuildUvs?: bool (default false: auto-unwrap where needed), template?: project template name, importCameras?: bool (default true: keep the cameras stored in the file)}",
+            "{mesh: path to .glb/.gltf/.fbx/.dae/.usd/.usda/.usdc/.usdz/.abc/.obj/.ply/.stl, resolution?: 2048, name?, uvTiles?: bool (UDIM; default: when the UVs leave tile 1001), rebuildUvs?: bool (default false: auto-unwrap where needed), setPerUvTile?: bool (default false: a texture set for each UV tile of each material, named <material>.<udim>; needs UV tiles, not with rebuildUvs), template?: project template name, importCameras?: bool (default true: keep the cameras stored in the file)}",
             always,
             new_from_mesh
         ),
@@ -160,6 +160,15 @@ fn read_stored_mesh(project: &Project, ext: &str, bytes: &[u8], saved_layout: Op
     let file_name = format!("{stem}.{ext}");
 
     import_mesh_geometry(&file_name, bytes, saved_layout.map_or(MeshUvSource::FromFile, MeshUvSource::Saved)).map_err(fe)
+}
+
+/// A mesh read for `project`, with its materials split per UV tile when the project was created
+/// with a texture set for each tile, so the sets find their materials again.
+fn project_mesh(project: &Project, mut mesh: Mesh) -> Mesh {
+    if project.mesh_split_uv_tiles {
+        mesh.split_materials_by_uv_tile();
+    }
+    mesh
 }
 
 impl Session {
@@ -262,12 +271,33 @@ impl Session {
 
     /// Create a project with an explicit choice to rebuild the imported mesh's UVs.
     pub fn from_mesh_bytes_with_uvs(file_name: &str, bytes: &[u8], resolution: u32, name: &str, uv_tiles: Option<bool>, rebuild_uvs: bool) -> Result<Session> {
-        Self::from_mesh_source(file_name, Cow::Borrowed(bytes), resolution, name, uv_tiles, rebuild_uvs)
+        Self::from_mesh_source(file_name, Cow::Borrowed(bytes), resolution, name, uv_tiles, rebuild_uvs, false)
     }
 
-    fn from_mesh_source(file_name: &str, bytes: Cow<'_, [u8]>, resolution: u32, name: &str, uv_tiles: Option<bool>, rebuild_uvs: bool) -> Result<Session> {
-        let imported = texturecraft_formats::mesh_import::import_mesh_bytes_with_uvs(file_name, &bytes, rebuild_uvs).map_err(fe)?;
+    /// Create a project with a texture set for each UV tile of each mesh material, named after the
+    /// material and the tile (`Body.1001`), each painting its one tile.
+    pub fn from_mesh_bytes_set_per_uv_tile(file_name: &str, bytes: &[u8], resolution: u32, name: &str) -> Result<Session> {
+        Self::from_mesh_source(file_name, Cow::Borrowed(bytes), resolution, name, Some(true), false, true)
+    }
+
+    /// A project from mesh file `bytes`; with `set_per_uv_tile`, each UV tile of a material becomes
+    /// a material and UV-tiled texture set of its own (the mesh's UVs stay as they are).
+    fn from_mesh_source(
+        file_name: &str,
+        bytes: Cow<'_, [u8]>,
+        resolution: u32,
+        name: &str,
+        uv_tiles: Option<bool>,
+        rebuild_uvs: bool,
+        set_per_uv_tile: bool,
+    ) -> Result<Session> {
+        let mut imported = texturecraft_formats::mesh_import::import_mesh_bytes_with_uvs(file_name, &bytes, rebuild_uvs).map_err(fe)?;
+        if set_per_uv_tile {
+            imported.mesh.split_materials_by_uv_tile();
+        }
+
         let extension = ext_of(file_name);
+        let uv_tiles = if set_per_uv_tile { Some(true) } else { uv_tiles };
         let mut session = Session::new_project_tiled(name, imported.mesh, &format!("mesh.{extension}"), None, resolution, uv_tiles)?;
 
         // Packed mesh files can have spare capacity that the project would otherwise retain
@@ -276,6 +306,7 @@ impl Session {
         session.mesh_source = Some((extension, Arc::new(source)));
         session.doc.project.mesh_file = leaf_of(file_name);
         session.doc.project.mesh_rebuild_uvs = rebuild_uvs;
+        session.doc.project.mesh_split_uv_tiles = set_per_uv_tile;
         session.doc.project.cameras = imported.cameras;
 
         session.log.warnings("Importer", imported.report.warnings);
@@ -313,6 +344,7 @@ impl Session {
             (Some((ext, bytes)), None) => read_stored_mesh(&project_file.project, ext, bytes, project_file.mesh_uvs.as_deref())?,
             (None, None) => return Err(EngineError::Other("the project has no mesh".into())),
         };
+        let mesh = project_mesh(&project_file.project, mesh);
 
         // Mesh construction consumed the layout data, so release it before building session caches
         drop(project_file.mesh_uvs);
@@ -805,7 +837,8 @@ mod native {
             Ok(session)
         } else {
             let mesh_file = read_mesh("file.open", path)?;
-            let mut session = Session::from_mesh_source(&mesh_file.name, Cow::Owned(mesh_file.bytes), DEFAULT_MESH_RESOLUTION_PX, &stem_of(path), None, false)?;
+            let mut session =
+                Session::from_mesh_source(&mesh_file.name, Cow::Owned(mesh_file.bytes), DEFAULT_MESH_RESOLUTION_PX, &stem_of(path), None, false, false)?;
             session.doc.project.mesh_path = absolute(path);
             session.log.warnings("Importer", mesh_file.warnings);
             Ok(session)
@@ -834,7 +867,7 @@ mod save_task;
 #[cfg(not(target_arch = "wasm32"))]
 pub use {save_output::SaveOutput, save_task::SaveTask};
 
-/// `file.new {mesh, name?, resolution?, uvTiles?, rebuildUvs?, template?, importCameras?}`: a new project from the
+/// `file.new {mesh, name?, resolution?, uvTiles?, rebuildUvs?, setPerUvTile?, template?, importCameras?}`: a new project from the
 /// mesh file `mesh`, remembering its path for Reimport mesh.
 #[cfg(not(target_arch = "wasm32"))]
 fn new_from_mesh(session: &mut Session, params: &Value) -> Result<Value> {
@@ -925,6 +958,7 @@ impl Session {
                 None => return Err(bad("file.reimportMesh", "built-in meshes can't be reimported; give `path`")),
             },
         };
+        let mesh = project_mesh(&self.doc.project, mesh);
 
         check_materials(&self.doc.project, &mesh)?;
         let mut doc = self.doc.clone();

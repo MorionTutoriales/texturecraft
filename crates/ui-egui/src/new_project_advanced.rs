@@ -158,7 +158,13 @@ pub fn create_command(new_project: &NewProject) -> Option<Value> {
         "template": new_project.template,
         "importCameras": new_project.import_cameras,
         "rebuildUvs": new_project.rebuild_uvs,
+        "setPerUvTile": set_per_uv_tile(new_project),
     }))
+}
+
+/// Whether the form makes a texture set for each UV tile: chosen, with UV tiles on and the mesh's own UVs.
+fn set_per_uv_tile(new_project: &NewProject) -> bool {
+    new_project.uv_tile_sets && new_project.uv_tiles == Some(true) && !new_project.rebuild_uvs
 }
 
 /// Start creating the project on a worker; false (with the error reported) when it did not start.
@@ -179,14 +185,19 @@ fn create_project(app: &mut TextureCraftApp) -> bool {
 
     let stem = std::path::Path::new(name).file_stem().and_then(|stem| stem.to_str()).unwrap_or("Untitled").to_string();
     let template = app.session.template(&new_project.template);
-    match texturecraft_engine::Session::from_mesh_bytes_with_uvs(
-        name,
-        bytes,
-        new_project.resolution,
-        &stem,
-        Some(new_project.uv_tiles == Some(true)),
-        new_project.rebuild_uvs,
-    ) {
+    let created = if set_per_uv_tile(new_project) {
+        texturecraft_engine::Session::from_mesh_bytes_set_per_uv_tile(name, bytes, new_project.resolution, &stem)
+    } else {
+        texturecraft_engine::Session::from_mesh_bytes_with_uvs(
+            name,
+            bytes,
+            new_project.resolution,
+            &stem,
+            Some(new_project.uv_tiles == Some(true)),
+            new_project.rebuild_uvs,
+        )
+    };
+    match created {
         Ok(mut next) => {
             if !new_project.import_cameras {
                 next.doc.project.cameras.clear();
@@ -277,7 +288,12 @@ fn advanced_settings(app: &mut TextureCraftApp, ui: &mut Ui) {
             new_project.uv_tiles = Some(uv_tiles);
         }
 
-        uv_tile_radios(ui, uv_tiles, tr("Tick Use UV Tile workflow first"));
+        let can_split = uv_tiles && !new_project.rebuild_uvs;
+        let hint = if uv_tiles { tr("Rebuilt UVs lie in one UV tile: untick Rebuild mesh UVs first") } else { tr("Tick Use UV Tile workflow first") };
+        let mut per_tile = new_project.uv_tile_sets && can_split;
+        if uv_tile_radios(ui, &mut per_tile, can_split, hint) {
+            new_project.uv_tile_sets = per_tile;
+        }
 
         ui.add_space(4.0);
         sub_title(ui, tr("Import settings"), None);

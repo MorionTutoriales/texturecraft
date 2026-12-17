@@ -38,12 +38,21 @@ impl Session {
                 let template = crate::template_cmds::template_param(self, params, cmd)?;
                 let resolution =
                     u64p(params, "resolution").or(template.as_ref().map(|template| u64::from(template.resolution))).unwrap_or(DEFAULT_RESOLUTION_PX);
+                let (uv_tiles, rebuild_uvs) = (boolp(params, "uvTiles"), boolp(params, "rebuildUvs").unwrap_or(false));
+                let set_per_uv_tile = boolp(params, "setPerUvTile").unwrap_or(false);
+                if set_per_uv_tile && uv_tiles == Some(false) {
+                    return Err(bad(cmd, "`setPerUvTile` makes UV tile texture sets: leave `uvTiles` on"));
+                }
+                if set_per_uv_tile && rebuild_uvs {
+                    return Err(bad(cmd, "`setPerUvTile` needs the mesh file's UV tiles: rebuilt UVs lie in one tile"));
+                }
                 LoadSource::New(Box::new(MeshProjectSettings {
                     path: path.to_string(),
                     name: crate::commands::strp(params, "name").map(str::to_string).unwrap_or_else(|| stem_of(path)),
                     resolution,
-                    uv_tiles: boolp(params, "uvTiles"),
-                    rebuild_uvs: boolp(params, "rebuildUvs").unwrap_or(false),
+                    uv_tiles,
+                    rebuild_uvs,
+                    set_per_uv_tile,
                     keep_cameras: boolp(params, "importCameras") != Some(false),
                     template,
                 }))
@@ -80,6 +89,7 @@ impl LoadTask {
                     &settings.name,
                     settings.uv_tiles,
                     settings.rebuild_uvs,
+                    settings.set_per_uv_tile,
                 )?;
 
                 next.doc.project.mesh_path = absolute(&settings.path);

@@ -587,6 +587,12 @@ The default keeps a complete authored layout and unwraps meshes that need UVs, i
 With `rebuildUvs: true`, the project file saves the generated layout. Reopening or calling
 `file.reimportMesh` without a path reuses it. Reimporting from a mesh file on disk rebuilds its UVs.
 
+`setPerUvTile: true` on `file.new` makes a texture set for each UV tile of each mesh material,
+named after the material and the tile (`Body.1001`), instead of one set per material. A
+triangle goes with the tile that holds its UV centroid; the mesh's UVs stay as they are. The
+project remembers it, so opening the project and `file.reimportMesh` split the mesh the same
+way, and it is saved as format 5. It is refused with `uvTiles: false` or `rebuildUvs: true`.
+
 | Tool | Params | Notes |
 |---|---|---|
 | `session_inspect` | | The whole session as JSON |

@@ -286,7 +286,7 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
                                 }
                             }
                         });
-                    uv_tile_radios(ui, false, tiles_hint);
+                    uv_tile_radios(ui, &mut { project.mesh_split_uv_tiles }, false, tiles_hint);
 
                     ui.add_space(4.0);
                     sub_title(ui, tr("Import settings"), None);

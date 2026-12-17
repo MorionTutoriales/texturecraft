@@ -200,7 +200,6 @@ fn settings_not_available_yet_are_disabled_with_a_hint() {
     let mut h = harness();
     let unavailable = [
         (Role::CheckBox, "Compute tangent space per fragment"),
-        (Role::RadioButton, "Use a separate texture set for each tile"),
         (Role::RadioButton, "Custom unit scale"),
         (Role::CheckBox, "Scale material fills in real-world units"),
     ];
@@ -378,6 +377,40 @@ fn ticking_uv_tiles_creates_a_uv_tile_project() {
             assert_eq!(reopened.doc.project.format_version, texturecraft_engine::core::project::REBUILT_MESH_UVS_VERSION);
         }
     }
+}
+
+#[test]
+fn a_separate_texture_set_for_each_tile_names_each_set_after_its_tile() {
+    const TWO_TILES: &str = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 2 0 0\nv 3 0 0\nv 3 1 0\nvt 0.1 0.1\nvt 0.9 0.1\nvt 0.5 0.9\nvt 1.1 0.1\nvt 1.9 0.1\nvt 1.5 0.9\nusemtl Body\nf 1/1 2/2 3/3\nf 4/4 5/5 6/6\n";
+    let mut h = harness();
+    let dir = TempDir::new("new-project-tile-sets");
+    h.state_mut().ui.new_project.file = Some(mesh_file(&dir, TWO_TILES));
+    h.state_mut().ui.new_project.resolution = 128;
+    h.run_steps(2);
+
+    const SEPARATE: &str = "Use a separate texture set for each tile";
+    assert!(disabled(&h, Role::RadioButton, SEPARATE), "only with UV tiles");
+    h.get_by_role_and_label(Role::CheckBox, "Use UV Tile workflow").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::RadioButton, SEPARATE).click();
+    h.run_steps(3);
+    assert_eq!(h.get_by_role_and_label(Role::RadioButton, SEPARATE).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+
+    // Rebuilt UVs lie in one tile, so the choice waits until they are off again
+    h.get_by_role_and_label(Role::CheckBox, "Rebuild mesh UVs").click();
+    h.run_steps(3);
+    assert!(disabled(&h, Role::RadioButton, SEPARATE));
+    assert_eq!(create_command(&h.state().ui.new_project).unwrap()["setPerUvTile"], false);
+    h.get_by_role_and_label(Role::CheckBox, "Rebuild mesh UVs").click();
+    h.run_steps(3);
+
+    h.get_by_role_and_label(Role::Button, "Create").click();
+    h.run_steps(3);
+    super::project_loading::settle(&mut h);
+
+    let sets = &h.state().session.doc.project.texture_sets;
+    let made: Vec<_> = sets.iter().map(|set| (set.name.as_str(), set.uv_tiles.as_slice())).collect();
+    assert_eq!(made, [("Body.1001", &[1001][..]), ("Body.1002", &[1002][..])]);
 }
 
 #[test]

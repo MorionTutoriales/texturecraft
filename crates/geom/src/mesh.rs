@@ -458,6 +458,98 @@ impl Mesh {
             .collect()
     }
 
+    /// Give every UV tile (UDIM) of a material a material of its own, named `<material>.<udim>`, so
+    /// each tile can become its own texture set. A triangle belongs to the tile holding its UV
+    /// centroid, as in [`Mesh::uv_tiles`]; one without a finite centroid goes with the material's
+    /// lowest tile. A material in one tile is only renamed. Materials with no triangles, or with
+    /// UVs outside UDIM tiles 1001..2000, stay as they are. UVs and vertices don't change; the
+    /// triangles of a split part are reordered so each tile's are contiguous. The same mesh is
+    /// always split the same way, so a stored mesh read again gets the same materials.
+    pub fn split_materials_by_uv_tile(&mut self) {
+        let names: Vec<String> = (0..self.materials.len().max(1)).map(|m| self.materials.get(m).cloned().unwrap_or_else(|| "Default".into())).collect();
+        let triangle_tiles: Vec<Option<u32>> = (0..self.triangle_count()).map(|t| self.triangle_udim(t)).collect();
+        let tile = |t: usize| triangle_tiles.get(t).copied().flatten();
+
+        // Each material's new materials: its tiles ascending, or None to keep it
+        let mut splits: Vec<Option<Vec<u32>>> = Vec::with_capacity(names.len());
+        for m in 0..names.len() {
+            let mut tiles = std::collections::BTreeSet::new();
+            let mut outside = false;
+            for t in self.triangles_of(m) {
+                match (tile(t), self.uv_centroid(t)) {
+                    (Some(udim), _) => {
+                        tiles.insert(udim);
+                    }
+                    (None, Some(centroid)) if centroid.is_finite() => outside = true,
+                    _ => {}
+                }
+            }
+            splits.push((!outside && !tiles.is_empty()).then(|| tiles.into_iter().collect()));
+        }
+
+        let mut materials = Vec::new();
+        let mut first_material = Vec::with_capacity(names.len());
+        for (name, split) in names.iter().zip(&splits) {
+            first_material.push(materials.len());
+            match split {
+                Some(tiles) => materials.extend(tiles.iter().map(|udim| format!("{name}.{udim}"))),
+                None => materials.push(name.clone()),
+            }
+        }
+
+        let mut submeshes = Vec::with_capacity(self.submeshes.len());
+        for submesh in std::mem::take(&mut self.submeshes) {
+            let first = first_material.get(submesh.material).copied().unwrap_or(submesh.material);
+            let Some(tiles) = splits.get(submesh.material).and_then(Option::as_ref) else {
+                submeshes.push(SubMesh { material: first, ..submesh });
+                continue;
+            };
+
+            let (start, count) = (submesh.start as usize, submesh.count as usize);
+            let triangles: Vec<usize> = (start / 3..(start + count) / 3).collect();
+            let lowest = tiles.first().copied();
+            let tile_of = |t: usize| tile(t).or(lowest);
+            let mut ordered = triangles.clone();
+            ordered.sort_by_key(|&t| tile_of(t));
+
+            let indices: Vec<u32> = ordered.iter().flat_map(|&t| self.indices.get(t * 3..t * 3 + 3).unwrap_or_default().iter().copied()).collect();
+            if let Some(range) = self.indices.get_mut(start..start + indices.len()) {
+                range.copy_from_slice(&indices);
+            }
+            if self.diagonals.len() == self.triangle_count() {
+                let marks: Vec<u8> = ordered.iter().map(|&t| self.diagonals.get(t).copied().unwrap_or_default()).collect();
+                if let Some(range) = self.diagonals.get_mut(start / 3..start / 3 + marks.len()) {
+                    range.copy_from_slice(&marks);
+                }
+            }
+
+            let mut offset = submesh.start;
+            for (k, udim) in tiles.iter().enumerate() {
+                let n = triangles.iter().filter(|&&t| tile_of(t) == Some(*udim)).count() as u32;
+                if n > 0 {
+                    submeshes.push(SubMesh { name: submesh.name.clone(), material: first + k, start: offset, count: n * 3 });
+                }
+                offset += n * 3;
+            }
+        }
+
+        self.submeshes = submeshes;
+        self.materials = materials;
+    }
+
+    /// The UV centroid of triangle `t`.
+    fn uv_centroid(&self, t: usize) -> Option<Vec2> {
+        let [a, b, c] = self.tri(t)?;
+        Some((*self.uvs.get(a)? + *self.uvs.get(b)? + *self.uvs.get(c)?) / 3.0)
+    }
+
+    /// The UDIM tile holding triangle `t`'s UV centroid (v down: row r is v in −r..1−r), if in 1001..2000.
+    fn triangle_udim(&self, t: usize) -> Option<u32> {
+        let uv = self.uv_centroid(t).filter(|uv| uv.is_finite())?;
+        let (u, v) = (uv.x.floor(), uv.y.floor());
+        ((0.0..=9.0).contains(&u) && (-99.0..=0.0).contains(&v)).then(|| 1001 + u as u32 + 10 * (-v) as u32)
+    }
+
     /// Mesh units one UV unit covers on material `m`'s triangles: sqrt(surface area / UV area), None without UV area
     pub fn uv_density(&self, m: usize) -> Option<f32> {
         let (mut surface_area, mut uv_area) = (0.0_f32, 0.0_f32);
@@ -709,6 +801,49 @@ mod tests {
             "Default",
         )
         .unwrap()
+    }
+
+    /// "Body": a triangle in UV tile 1002 before one in 1001; "Eyes": one in 1001; "Decal": one
+    /// outside the UDIM tiles
+    fn tiled_parts() -> Mesh {
+        let corners =
+            [[1.1, 0.1], [1.9, 0.1], [1.5, 0.9], [0.1, 0.1], [0.9, 0.1], [0.5, 0.9], [0.2, 0.2], [0.8, 0.2], [0.5, 0.8], [-0.9, 0.2], [-0.1, 0.2], [-0.5, 0.8]];
+        let positions = (0..corners.len()).map(|i| Vec3::new(i as f32, (i % 3) as f32, 0.0)).collect();
+        let uvs = corners.iter().map(|&[u, v]| Vec2::new(u, v)).collect();
+        let mut mesh = Mesh::from_parts(positions, None, uvs, (0..corners.len() as u32).collect(), "Body").unwrap();
+        mesh.materials.extend(["Eyes".to_string(), "Decal".to_string()]);
+        mesh.submeshes = vec![
+            SubMesh { name: "body".into(), material: 0, start: 0, count: 6 },
+            SubMesh { name: "eyes".into(), material: 1, start: 6, count: 3 },
+            SubMesh { name: "decal".into(), material: 2, start: 9, count: 3 },
+        ];
+        mesh.diagonals = vec![1, 2, 3, 4];
+        mesh
+    }
+
+    #[test]
+    fn each_uv_tile_of_a_material_gets_a_material_of_its_own() {
+        let original = tiled_parts();
+        let mut mesh = original.clone();
+        mesh.split_materials_by_uv_tile();
+
+        assert_eq!(mesh.materials, ["Body.1001", "Body.1002", "Eyes.1001", "Decal"]);
+        let tile_of = |name: &str| name.rsplit_once('.').and_then(|(_, udim)| udim.parse::<u32>().ok());
+        for m in 0..mesh.materials.len() {
+            for t in mesh.triangles_of(m) {
+                assert_eq!(mesh.triangle_udim(t), tile_of(&mesh.materials[m]), "triangle {t} of {}", mesh.materials[m]);
+            }
+        }
+
+        // The same triangles with the same corners and polygon marks, only in another order
+        let triangles = |mesh: &Mesh| {
+            let mut all: Vec<_> = (0..mesh.triangle_count()).map(|t| (mesh.tri(t).unwrap(), mesh.diagonals[t])).collect();
+            all.sort_unstable();
+            all
+        };
+        assert_eq!(triangles(&mesh), triangles(&original));
+        assert_eq!((&mesh.positions, &mesh.uvs), (&original.positions, &original.uvs));
+        assert_eq!(mesh.submeshes.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["body", "body", "eyes", "decal"]);
     }
 
     #[test]

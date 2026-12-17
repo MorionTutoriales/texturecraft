@@ -13,13 +13,16 @@ pub use crate::env_alignment::EnvAlignment;
 pub use crate::shadow_mode::ShadowMode;
 
 /// Latest project file format that TextureCraft can read.
-pub const FORMAT_VERSION: u32 = REBUILT_MESH_UVS_VERSION;
+pub const FORMAT_VERSION: u32 = UV_TILE_SETS_VERSION;
 
 /// First format whose baked bent normal maps are in tangent space
 pub const TANGENT_BENT_NORMAL_VERSION: u32 = 3;
 
 /// First format that can reopen a project using rebuilt mesh UVs.
 pub const REBUILT_MESH_UVS_VERSION: u32 = 4;
+
+/// First format that can reopen a project with a texture set per UV tile ([`Project::mesh_split_uv_tiles`]).
+pub const UV_TILE_SETS_VERSION: u32 = 5;
 
 /// Maximum folder nesting: adding or moving a layer deeper is refused with a message, and the
 /// layer stack shows every level
@@ -636,6 +639,10 @@ pub struct Project {
     /// reopening; reimporting the mesh from a file rebuilds them again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mesh_rebuild_uvs: bool,
+    /// Each UV tile of a mesh material became a material and texture set of its own at creation
+    /// (`Mesh::split_materials_by_uv_tile`); the mesh is split the same way whenever it is read again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mesh_split_uv_tiles: bool,
     /// Where the mesh file was imported from (the project's "3D mesh path"). Reimport mesh reads
     /// it again from there, so edits made to the file since are picked up. Empty when unknown
     /// (built-in meshes, web imports, projects saved before it was kept).
@@ -666,6 +673,7 @@ impl Project {
             mesh: mesh.into(),
             mesh_file: String::new(),
             mesh_rebuild_uvs: false,
+            mesh_split_uv_tiles: false,
             mesh_path: String::new(),
             normal_format: NormalFormat::OpenGl,
             texture_sets: Vec::new(),
@@ -678,9 +686,15 @@ impl Project {
         }
     }
 
-    /// The on-disk version that preserves the project's UV layout when read back.
+    /// The on-disk version that reads the project's mesh back the same way: older versions for
+    /// projects that need nothing newer.
     pub fn save_format_version(&self) -> u32 {
-        if self.mesh_rebuild_uvs { self.format_version.max(REBUILT_MESH_UVS_VERSION) } else { self.format_version }
+        let needed = match (self.mesh_split_uv_tiles, self.mesh_rebuild_uvs) {
+            (true, _) => UV_TILE_SETS_VERSION,
+            (false, true) => REBUILT_MESH_UVS_VERSION,
+            (false, false) => 0,
+        };
+        self.format_version.max(needed)
     }
 
     pub fn alloc_id(&mut self) -> LayerId {

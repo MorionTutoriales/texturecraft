@@ -7,6 +7,8 @@ pub(super) struct MeshProjectSettings {
     pub(super) resolution: u64,
     pub(super) uv_tiles: Option<bool>,
     pub(super) rebuild_uvs: bool,
+    /// A texture set for each UV tile of each mesh material
+    pub(super) set_per_uv_tile: bool,
     pub(super) keep_cameras: bool,
     pub(super) template: Option<ProjectTemplate>,
 }

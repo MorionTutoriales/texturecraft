@@ -362,6 +362,10 @@ pub struct NewProject {
     pub mesh_request_id: u64,
     /// Use UV Tile workflow: Some(true) makes UV tile (UDIM) texture sets; otherwise each set paints tile 1001.
     pub uv_tiles: Option<bool>,
+    /// "Use a separate texture set for each tile" under Use UV Tile workflow (when UV tiles are on
+    /// and the UVs are not rebuilt)
+    #[serde(default)]
+    pub uv_tile_sets: bool,
     /// Project template name (built-in or the user's).
     #[serde(default = "default_template")]
     pub template: String,
@@ -408,6 +412,7 @@ impl Default for NewProject {
             opening_id: 0,
             mesh_request_id: 0,
             uv_tiles: None,
+            uv_tile_sets: false,
             template: default_template(),
             normal_format: None,
             import_cameras: true,

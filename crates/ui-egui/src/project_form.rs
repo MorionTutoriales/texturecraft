@@ -136,25 +136,42 @@ pub(crate) fn tangent_space_row(ui: &mut Ui) {
     );
 }
 
-/// The UV tile workflow radios under "Use UV Tile workflow": per material (what the UV tile
-/// workflow does) or one texture set per tile (not available yet). `enabled` while the workflow
-/// can be chosen and is on.
-pub(crate) fn uv_tile_radios(ui: &mut Ui, enabled: bool, disabled_hint: &str) {
+/// The UV tile workflow radios under "Use UV Tile workflow": each material's tiles in one texture
+/// set, or a texture set for each tile (`per_tile`). `enabled` while they can be chosen, else
+/// `disabled_hint` says why. True when the choice changed.
+pub(crate) fn uv_tile_radios(ui: &mut Ui, per_tile: &mut bool, enabled: bool, disabled_hint: &str) -> bool {
     ui.indent("uv_tile_radios", |ui| {
-        let preserve = check_row(
+        let together = check_row(
             ui,
             Some(tr("Each material keeps its UV tiles in one texture set, and strokes paint across tiles")),
-            |ui| ui.add_enabled(enabled, egui::RadioButton::new(true, tr("Keep UV tiles together per material"))),
+            |ui| ui.add_enabled(enabled, egui::RadioButton::new(!*per_tile, tr("Keep UV tiles together per material"))),
             |_| {},
         );
-        preserve.on_disabled_hover_text(disabled_hint);
-        check_row(
+        let separate = check_row(
             ui,
-            Some(tr("Each UV tile becomes a texture set of its own")),
-            |ui| unavailable(ui.add_enabled(false, egui::RadioButton::new(false, tr("Use a separate texture set for each tile")))),
+            Some(tr("Each UV tile becomes a texture set of its own, named after the material and the tile number")),
+            |ui| ui.add_enabled(enabled, egui::RadioButton::new(*per_tile, tr("Use a separate texture set for each tile"))),
             |_| {},
         );
-    });
+
+        let choice = if separate.clicked() {
+            Some(true)
+        } else if together.clicked() {
+            Some(false)
+        } else {
+            None
+        };
+        together.on_disabled_hover_text(disabled_hint);
+        separate.on_disabled_hover_text(disabled_hint);
+        match choice {
+            Some(choice) if choice != *per_tile => {
+                *per_tile = choice;
+                true
+            }
+            _ => false,
+        }
+    })
+    .inner
 }
 
 /// Import settings ▸ Auto-unwrap and its options. Meshes without UVs are always unwrapped, so the
