@@ -118,7 +118,12 @@ pub(crate) fn show(app: &mut TextureCraftApp, ui: &mut Ui) {
             if !row.tiles.is_empty() && !state.folded.contains(&index) {
                 for (udim, resolution) in &row.tiles {
                     let selected = state.tile == Some((index, *udim));
-                    match tile_row(ui, index, *udim, *resolution, row.width, selected, &tokens) {
+                    let (hovered, picked) = tile_row(ui, index, *udim, *resolution, row.width, selected, &tokens);
+                    if hovered {
+                        app.next_hovered_texture_set = Some((app.session.project_id, index, Some(*udim)));
+                    }
+
+                    match picked {
                         Some(TileAction::Select) => {
                             app.run("textureSet.select", json!({"ts": index}));
                             state.tile = Some((index, *udim));
@@ -137,6 +142,9 @@ pub(crate) fn show(app: &mut TextureCraftApp, ui: &mut Ui) {
                 }
                 Some(RowAction::ToggleVisible) => {
                     app.run("textureSet.visible", json!({"ts": index}));
+                }
+                Some(RowAction::Solo) => {
+                    app.run("textureSet.visibility", json!({"mode": "solo", "ts": index}));
                 }
                 Some(RowAction::Resize(width)) => {
                     app.start_resize(index, width);
@@ -261,10 +269,11 @@ fn set_row(app: &mut TextureCraftApp, ui: &mut Ui, state: &mut ListState, index:
     let eye_label = if row.visible { tr("Hide texture set") } else { tr("Show texture set") };
     let eye_response = glyph_button(ui, ("ts_eye", index), eye, if row.visible { ic::EYE } else { ic::EYE_SLASH }, eye_label, false, tokens);
     if eye_response.clicked() {
-        action = Some(RowAction::ToggleVisible);
+        let solo = ui.input(|input| input.modifiers.alt);
+        action = Some(if solo { RowAction::Solo } else { RowAction::ToggleVisible });
     }
     if ui.is_enabled() && (response.contains_pointer() || eye_response.contains_pointer()) {
-        app.next_hovered_texture_set = Some((app.session.project_id, index));
+        app.next_hovered_texture_set = Some((app.session.project_id, index, None));
     }
 
     let mut name_x = eye.right() + NAME_GAP;
@@ -410,11 +419,12 @@ fn context_menu(ui: &Ui, response: &Response, row: &SetRow, menu_key: bool, toke
 }
 
 /// A UV tile under its set: a branch from the set's fold caret, its UDIM and its own size dropdown
-fn tile_row(ui: &mut Ui, set: usize, udim: u32, resolution: u32, set_width: u32, selected: bool, tokens: &Tokens) -> Option<TileAction> {
+fn tile_row(ui: &mut Ui, set: usize, udim: u32, resolution: u32, set_width: u32, selected: bool, tokens: &Tokens) -> (bool, Option<TileAction>) {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), TILE_ROW_HEIGHT), Sense::click());
     let label = trf("UV tile {udim}", &[("udim", &udim)]);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ListItem, ui.is_enabled(), &label));
     ui.ctx().accesskit_node_builder(response.id, |node| node.set_selected(selected));
+    let hovered = ui.is_enabled() && response.contains_pointer();
     let face = rect.with_min_x(rect.left() + TILE_INDENT - ROW_INSET);
     let painter = ui.painter();
     if selected {
@@ -442,10 +452,10 @@ fn tile_row(ui: &mut Ui, set: usize, udim: u32, resolution: u32, set_width: u32,
         picked = size_list(ui, resolution);
     });
     if let Some(size) = picked {
-        return Some(TileAction::Resize(size));
+        return (hovered, Some(TileAction::Resize(size)));
     }
 
-    (response.clicked() || response.secondary_clicked()).then_some(TileAction::Select)
+    (hovered, (response.clicked() || response.secondary_clicked()).then_some(TileAction::Select))
 }
 
 /// The shader dropdown's width on set rows, so tile sizes line up under set sizes
@@ -769,6 +779,41 @@ mod tests {
         harness.run_steps(3);
 
         assert_eq!(harness.state().session.doc.project.texture_sets[1].name, original, "the new project's set keeps its name");
+    }
+
+    #[test]
+    fn alt_click_on_an_eye_shows_only_that_set_and_again_shows_all() {
+        let mut harness = harness("material_ball");
+        let visible =
+            |harness: &Harness<'static, TextureCraftApp>| harness.state().session.doc.project.texture_sets.iter().map(|set| set.visible).collect::<Vec<_>>();
+        let eye = harness.get_all_by_label("Hide texture set").nth(1).unwrap().rect().center();
+        let alt_click = |harness: &mut Harness<'static, TextureCraftApp>| {
+            let modifiers = egui::Modifiers::ALT;
+            harness.event(egui::Event::ModifiersChanged(modifiers));
+            harness.event(egui::Event::PointerMoved(eye));
+            harness.event(egui::Event::PointerButton { pos: eye, button: egui::PointerButton::Primary, pressed: true, modifiers });
+            harness.run_steps(1);
+            harness.event(egui::Event::PointerButton { pos: eye, button: egui::PointerButton::Primary, pressed: false, modifiers });
+            harness.run_steps(2);
+        };
+
+        alt_click(&mut harness);
+        let solo = visible(&harness);
+        assert!(solo[1] && solo.iter().filter(|shown| **shown).count() == 1, "{solo:?}");
+
+        alt_click(&mut harness);
+        assert!(visible(&harness).iter().all(|shown| *shown), "a second Alt+click shows every set again");
+    }
+
+    #[test]
+    fn pointing_at_a_uv_tile_row_keeps_the_highlight_to_that_tile() {
+        let mut harness = harness("udim_plane");
+        let tiles = harness.state().session.doc.project.texture_sets[0].uv_tiles.clone();
+
+        harness.get_by_role_and_label(egui::Role::ListItem, &format!("UV tile {}", tiles[1])).hover();
+        harness.run_steps(3);
+
+        assert_eq!(harness.state().hovered_texture_set.and_then(|(_, _, tile)| tile), Some(tiles[1]));
     }
 
     #[test]

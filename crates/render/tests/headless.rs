@@ -860,7 +860,7 @@ fn bake_low_poly_visibility_also_filters_its_wireframe_but_not_by_selected_set()
     let hidden = shaded(&frame, |shade| {
         shade.bake = Some(bake);
         shade.wireframe_3d = true;
-        shade.highlight = Some(texturecraft_render::SetHighlight { set: 0, color: [1.0, 0.5, 0.0] });
+        shade.highlight = Some(texturecraft_render::SetHighlight { set: 0, color: [1.0, 0.5, 0.0], region: None });
     });
     let background = render(&mut headless, &Frame { visible: vec![false, false], ..frame.clone() }, "bake_wire_background");
     let hidden_wire = render(&mut headless, &hidden, "bake_wire_hidden");
@@ -869,7 +869,7 @@ fn bake_low_poly_visibility_also_filters_its_wireframe_but_not_by_selected_set()
     for texture_set in [0, 1] {
         let selected = shaded(&hidden, |shade| {
             shade.bake = Some(BakeVisualization { low_poly: shown(bake.low_poly), only_set: Some(texture_set), ..bake });
-            shade.highlight = Some(texturecraft_render::SetHighlight { set: 1 - texture_set, color: [1.0, 0.5, 0.0] });
+            shade.highlight = Some(texturecraft_render::SetHighlight { set: 1 - texture_set, color: [1.0, 0.5, 0.0], region: None });
         });
         let expected = shaded(&selected, |shade| shade.bake = Some(BakeVisualization { only_set: None, ..shade.bake.unwrap_or(bake) }));
         let actual = render(&mut headless, &selected, &format!("bake_wire_selected_{texture_set}"));
@@ -1412,6 +1412,31 @@ fn subsurface_blur_spreads_only_scattering_light() {
 }
 
 #[test]
+fn a_hover_region_keeps_the_tint_to_part_of_the_set() {
+    let Some((mut h, frame)) = setup() else { return };
+    let base_color_view = shaded(&frame, |shade| shade.view_mode = 1);
+    let mask = mesh_mask(&mut h, &base_color_view, &[0]);
+    fill(&mut h, &[0, 1], DisplayKind::BaseColor, &[150, 150, 150, 255]);
+    let hover = |region| shaded(&base_color_view, |s| s.set_hover = Some(texturecraft_render::SetHighlight { set: 0, color: [1.0, 0.5, 0.0], region }));
+    let changed = |plain: &Img, tinted: &Img| {
+        let mut count = 0;
+        for y in 0..plain.px.len() as u32 / 4 / plain.w {
+            for x in 0..plain.w {
+                count += usize::from(mask[(y * plain.w + x) as usize] && plain.luma(x, y) != tinted.luma(x, y));
+            }
+        }
+        count
+    };
+
+    let plain = render(&mut h, &base_color_view, "hover_region_plain");
+    let whole = render(&mut h, &hover(None), "hover_region_whole");
+    let half = render(&mut h, &hover(Some([0.0, 0.0, 0.5, 1.0])), "hover_region_half");
+
+    let (whole, half) = (changed(&plain, &whole), changed(&plain, &half));
+    assert!(half > 0 && half < whole, "half the UV range tints part of the set: {half} of {whole}");
+}
+
+#[test]
 fn the_hover_tint_covers_the_blurred_scattering_light_too() {
     let Some((mut h, frame)) = setup() else { return };
 
@@ -1424,7 +1449,7 @@ fn the_hover_tint_covers_the_blurred_scattering_light_too() {
     fill(&mut h, &[0, 1], DisplayKind::Emissive, &[0, 0, 0, 255]);
 
     let blur = shaded(&lit, |s| s.sss_blur = Some([0.06, 0.024, 0.015]));
-    let hover = |frame: &Frame| shaded(frame, |s| s.set_hover = Some(texturecraft_render::SetHighlight { set: 0, color: [1.0, 0.5, 0.0] }));
+    let hover = |frame: &Frame| shaded(frame, |s| s.set_hover = Some(texturecraft_render::SetHighlight { set: 0, color: [1.0, 0.5, 0.0], region: None }));
     let mean = |img: &Img| region_mean(&hovered_set_mask, |x, y| img.luma(x, y));
     let plain = mean(&render(&mut h, &lit, "hover_sss_plain"));
     let blurred = mean(&render(&mut h, &blur, "hover_sss_blur"));

@@ -158,7 +158,7 @@ pub(crate) fn overlay(app: &TextureCraftApp, ui: &Ui, rect: Rect, cursor: Option
         for map in symmetry.transforms().iter().skip(1) {
             let copy = origin + *map * (position - origin);
             if on_visible_surface(app, rect, copy, tolerance) {
-                crate::viewport::brush_cursor(app, ui, rect, copy, (*map * normal).normalize_or_zero(), brush_radius);
+                crate::viewport::brush_cursor(app, ui, rect, copy, (*map * normal).normalize_or_zero(), brush_radius, false);
             }
         }
     }

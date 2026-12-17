@@ -5,6 +5,8 @@ use super::RowEdit;
 pub(super) enum RowAction {
     Select,
     ToggleVisible,
+    /// Alt+click on the eye: only this set shows, or every set again
+    Solo,
     Resize(u32),
     Edit(RowEdit),
     ResetName,

@@ -138,7 +138,7 @@ pub fn texture_sets(app: &mut TextureCraftApp, ui: &mut Ui) {
                 });
 
                 if ui.is_enabled() && ui.rect_contains_pointer(row.response.rect) {
-                    app.next_hovered_texture_set = Some((app.session.project_id, set_index));
+                    app.next_hovered_texture_set = Some((app.session.project_id, set_index, None));
                 }
 
                 if !tiles.is_empty() {

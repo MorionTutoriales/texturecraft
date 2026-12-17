@@ -27,6 +27,7 @@ struct Globals {
     highlight: vec4<f32>, // rgb highlighted set's edge color in the scene (before exposure and tone mapping), a opacity
     highlight_shift: vec4<f32>, // xy sideways shift of each highlight line copy (clip units), zw -
     set_hover: vec4<f32>, // rgb hovered set's scene color, a opacity
+    set_hover_region: vec4<f32>, // atlas UV rectangle the hover tint keeps to: xy min, zw max
     bake_high: vec4<f32>, // bake mode: rgb high poly color, a -
     bake_matching_error: vec4<f32>, // rgb color where the bake's rays miss the high poly, a its strength (0 hidden)
     bake_cage: vec4<f32>, // rgb cage surface color, a opacity
@@ -375,11 +376,16 @@ fn mesh_color(i: VOut, front: bool) -> vec4<f32> {
 
 const HOVERED_SET_INSTANCE: u32 = 1u;
 
+// Whether this fragment of the hovered set is inside the part being pointed at
+fn hovered(i: VOut) -> bool {
+    return i.hover == HOVERED_SET_INSTANCE && all(i.uv >= g.set_hover_region.xy) && all(i.uv <= g.set_hover_region.zw);
+}
+
 @fragment
 fn fs_mesh(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let color = mesh_color(i, front);
 
-    if (i.hover == HOVERED_SET_INSTANCE) {
+    if (hovered(i)) {
         return vec4<f32>(mix(color.rgb, g.set_hover.rgb * color.a, g.set_hover.a), color.a);
     }
 
@@ -407,7 +413,7 @@ fn fs_gbuf(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32
 
     if (g.scatter.w > 0.5) {
         sss = shade_mesh(i, front).sss;
-        if (i.hover == HOVERED_SET_INSTANCE) {
+        if (hovered(i)) {
             z = -z;
         }
     } else if (textureSample(t_base, samp, i.uv).a < hash12(i.clip.xy)) {

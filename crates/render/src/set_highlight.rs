@@ -12,6 +12,8 @@ pub struct SetHighlight {
     pub set: usize,
     /// The highlight color on screen, linear RGB.
     pub color: [f32; 3],
+    /// The atlas UV rectangle `[min u, min v, max u, max v]` the hover tint keeps to (one UV tile); `None` tints the whole set.
+    pub region: Option<[f32; 4]>,
 }
 
 impl SetHighlight {
@@ -53,7 +55,7 @@ mod tests {
 
     #[test]
     fn the_scene_color_shows_the_highlight_color_on_screen() {
-        let highlight = SetHighlight { set: 0, color: [0.9, 0.3, 0.05] };
+        let highlight = SetHighlight { set: 0, color: [0.9, 0.3, 0.05], region: None };
         for exposure_ev in [-2.0, 0.0, 1.5] {
             let scene = highlight.scene_color(exposure_ev, true);
             for (scene, screen) in scene.iter().zip(highlight.color) {

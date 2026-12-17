@@ -387,10 +387,10 @@ pub struct TextureCraftApp {
     pub(crate) live_preview: bake_mode::LivePreview,
     /// Last frame's viewport rect (logical points), for scripted input.
     pub viewport_rect: egui::Rect,
-    /// Project and texture-set index from the last completed UI pass.
-    hovered_texture_set: Option<(u64, usize)>,
+    /// Project, texture-set index and, over a UV tile row, its UDIM from the last completed UI pass.
+    hovered_texture_set: Option<(u64, usize, Option<u32>)>,
     /// The set under the pointer in this pass, independent of dock drawing order.
-    next_hovered_texture_set: Option<(u64, usize)>,
+    next_hovered_texture_set: Option<(u64, usize, Option<u32>)>,
     /// Project identity of the current inline rename buffer.
     rename_project_id: u64,
     pub fps: f32,

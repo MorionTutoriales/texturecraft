@@ -448,7 +448,16 @@ fn drop_highlight(app: &TextureCraftApp, ui: &Ui, response: &egui::Response) -> 
 fn set_highlight(ui: &Ui, texture_set: usize) -> SetHighlight {
     let accent = egui::Rgba::from(Tokens::get(ui.ctx()).viewport_accent);
 
-    SetHighlight { set: texture_set, color: [accent.r(), accent.g(), accent.b()] }
+    SetHighlight { set: texture_set, color: [accent.r(), accent.g(), accent.b()], region: None }
+}
+
+/// The atlas UV rectangle of tile `udim` of set `texture_set`
+fn tile_region(app: &TextureCraftApp, texture_set: usize, udim: u32) -> Option<[f32; 4]> {
+    let grid = app.session.doc.project.texture_sets.get(texture_set)?.tile_grid()?;
+    let (column, row) = grid.block(udim)?;
+    let (columns, rows) = (grid.cols as f32, grid.rows as f32);
+
+    Some([column as f32 / columns, row as f32 / rows, (column as f32 + 1.0) / columns, (row as f32 + 1.0) / rows])
 }
 
 /// Show what the GPU side reported (each message once while its toast is up).
@@ -611,6 +620,9 @@ fn frame_size_in_pixels(ui: &Ui, rect: Rect) -> [u32; 2] {
     let pixels = |from: f32, to: f32| ((to * pixels_per_point).round() - (from * pixels_per_point).round()).max(1.0) as u32;
     [pixels(rect.left(), rect.right()), pixels(rect.top(), rect.bottom())]
 }
+
+/// The outline of the set or tile pointed at in the Texture Sets list
+const UV_HOVER_OUTLINE_WIDTH: f32 = 2.0;
 
 #[cfg(test)]
 const TEST_SCENE_SET_HOVER: &str = "scene_frame_set_hover";
@@ -1291,8 +1303,8 @@ fn view_3d(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, sync: &mut Pendin
 
     let set_hover = app
         .hovered_texture_set
-        .filter(|&(project_id, _)| project_id == app.session.project_id && !app.ui.hide_ui && !crate::docking::input_blocked(app, ui.ctx()))
-        .map(|(_, texture_set)| set_highlight(ui, texture_set));
+        .filter(|&(project_id, ..)| project_id == app.session.project_id && !app.ui.hide_ui && !crate::docking::input_blocked(app, ui.ctx()))
+        .map(|(_, texture_set, tile)| SetHighlight { region: tile.and_then(|udim| tile_region(app, texture_set, udim)), ..set_highlight(ui, texture_set) });
     let frame = Frame {
         view_id: crate::viewport::VIEW_3D,
         size: frame_size_in_pixels(ui, rect),
@@ -1340,7 +1352,10 @@ fn view_3d(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, sync: &mut Pendin
         ui.ctx().set_cursor_icon(egui::CursorIcon::None);
         let (bounds_min, bounds_max) = app.viewport_mesh_bounds.get(&app.session.mesh);
         let radius = app.session.tool.brush.size * (bounds_max - bounds_min).length();
-        brush_cursor(app, ui, rect, hit.pos, hit.nrm, radius);
+        // Only the active set takes paint: warn before the stroke starts
+        let blocked =
+            crate::inactive_set_hint::paints_active_set(app.session.tool.tool) && app.session.texture_set_of_material(hit.material) != Some(app.session.ts());
+        brush_cursor(app, ui, rect, hit.pos, hit.nrm, radius, blocked);
         symmetry_cursor = Some((hit.pos, hit.nrm));
         if app.session.tool.tool == Tool::Clone
             && let Some(source) = app.session.clone_source_point(Some(hit.uv))
@@ -2290,7 +2305,7 @@ fn cursor_outline(brush: &texturecraft_engine::paint::BrushSettings, scale: f32)
         .collect()
 }
 
-pub(crate) fn brush_cursor(app: &TextureCraftApp, ui: &Ui, rect: Rect, position: Vec3, normal: Vec3, radius: f32) {
+pub(crate) fn brush_cursor(app: &TextureCraftApp, ui: &Ui, rect: Rect, position: Vec3, normal: Vec3, radius: f32, blocked: bool) {
     let brush = &app.session.tool.brush;
 
     // The stamp's frame as the stroke builds it: the camera's up direction seen along the surface
@@ -2307,7 +2322,8 @@ pub(crate) fn brush_cursor(app: &TextureCraftApp, ui: &Ui, rect: Rect, position:
 
     let painter = ui.painter_at(rect);
     painter.add(egui::Shape::line(outline.clone(), Stroke::new(2.5, Color32::from_black_alpha(140))));
-    painter.add(egui::Shape::line(outline, Stroke::new(1.2, Color32::from_white_alpha(230))));
+    let color = if blocked { Tokens::get(ui.ctx()).danger } else { Color32::from_white_alpha(230) };
+    painter.add(egui::Shape::line(outline, Stroke::new(if blocked { BLOCKED_CURSOR_WIDTH } else { 1.2 }, color)));
 
     let hardness = brush.hardness;
     if hardness > 0.05 {
@@ -2315,9 +2331,23 @@ pub(crate) fn brush_cursor(app: &TextureCraftApp, ui: &Ui, rect: Rect, position:
     }
 
     if let Some(center) = to_screen(position) {
-        painter.circle_filled(center, 1.5, Color32::WHITE);
+        if blocked {
+            // A cross, so the warning does not rest on color alone
+            for arm in [vec2(1.0, 1.0), vec2(1.0, -1.0)] {
+                let arm = arm * BLOCKED_CROSS_ARM;
+                painter.line_segment([center - arm, center + arm], Stroke::new(BLOCKED_CURSOR_WIDTH, color));
+            }
+        } else {
+            painter.circle_filled(center, 1.5, Color32::WHITE);
+        }
     }
 }
+
+/// Stroke width of the brush outline and cross over a texture set that takes no paint
+const BLOCKED_CURSOR_WIDTH: f32 = 2.0;
+
+/// Half width of that cross
+const BLOCKED_CROSS_ARM: f32 = 4.0;
 
 /// This frame's pen pressure (0..1), or 1 without a pen. Pressure arrives as touch force (in the
 /// browser, for pens that send touch events) or, on the desktop, as the pen force craft-tablet's
@@ -2642,6 +2672,19 @@ fn view_2d(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, sync: &mut Pendin
         }
         None => {
             outline(quad(0.0, 0.0, 1.0, 1.0));
+        }
+    }
+
+    // Pointing at the shown set's row, or one of its UV tile rows, outlines it here
+    let pointed = app.hovered_texture_set.filter(|&(project_id, hovered, _)| project_id == app.session.project_id && hovered == texture_set_index);
+    if let Some((_, _, tile)) = pointed.filter(|_| !app.ui.hide_ui && !crate::docking::input_blocked(app, ui.ctx())) {
+        let regions: Vec<[f32; 4]> = match (tile_grid, tile) {
+            (Some((texture_set, _)), None) => texture_set.uv_tiles.iter().filter_map(|udim| tile_region(app, texture_set_index, *udim)).collect(),
+            (Some(_), Some(udim)) => tile_region(app, texture_set_index, udim).into_iter().collect(),
+            (None, _) => vec![[0.0, 0.0, 1.0, 1.0]],
+        };
+        for [u0, v0, u1, v1] in regions {
+            painter.add(egui::Shape::closed_line(quad(u0, v0, u1, v1).to_vec(), Stroke::new(UV_HOVER_OUTLINE_WIDTH, tokens.viewport_accent)));
         }
     }
     if tool_acts(app) && path_tool {

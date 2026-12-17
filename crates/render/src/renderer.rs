@@ -121,6 +121,7 @@ struct GlobalsRaw {
     highlight: [f32; 4],
     highlight_shift: [f32; 4],
     set_hover: [f32; 4],
+    set_hover_region: [f32; 4],
     bake_high: [f32; 4],
     bake_matching_error: [f32; 4],
     bake_cage: [f32; 4],
@@ -4043,6 +4044,7 @@ impl Renderer {
             highlight: highlight_globals(s.highlight, HIGHLIGHT_OPACITY, s, data),
             highlight_shift: highlight_shift(frame.size),
             set_hover: highlight_globals(s.set_hover, SET_HOVER_OPACITY, s, data),
+            set_hover_region: s.set_hover.and_then(|hover| hover.region).unwrap_or(WHOLE_SET_REGION),
             ..bake_globals(s.bake)
         };
         let flag = |b: bool| if b { 1.0 } else { 0.0 };
@@ -4471,6 +4473,9 @@ fn upload_overlay(device: &wgpu::Device, queue: &wgpu::Queue, view: &mut ViewTar
         view.overlay_vertices = vertex_count;
     }
 }
+
+/// A hover region no UV falls outside of
+const WHOLE_SET_REGION: [f32; 4] = [f32::MIN, f32::MIN, f32::MAX, f32::MAX];
 
 /// The highlight's color and opacity. Data views take the color as it is.
 fn highlight_globals(highlight: Option<SetHighlight>, opacity: f32, shade: &Shade, data: bool) -> [f32; 4] {
@@ -5121,7 +5126,7 @@ mod tests {
     #[test]
     fn a_data_view_takes_the_highlight_color_as_it_is() {
         let color = [0.8, 0.25, 0.08];
-        let shade = Shade { highlight: Some(SetHighlight { set: 0, color }), exposure_ev: 1.0, ..Shade::default() };
+        let shade = Shade { highlight: Some(SetHighlight { set: 0, color, region: None }), exposure_ev: 1.0, ..Shade::default() };
 
         assert_eq!(highlight_globals(shade.highlight, HIGHLIGHT_OPACITY, &shade, true), [0.8, 0.25, 0.08, HIGHLIGHT_OPACITY]);
         assert_ne!(highlight_globals(shade.highlight, HIGHLIGHT_OPACITY, &shade, false)[..3], color, "the material view undoes exposure and tone mapping");

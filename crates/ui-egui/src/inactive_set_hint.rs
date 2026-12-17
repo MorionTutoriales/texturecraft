@@ -7,7 +7,7 @@ use crate::TextureCraftApp;
 use crate::i18n::trf;
 
 /// Tools that paint into the active texture set with the brush
-fn paints_active_set(tool: Tool) -> bool {
+pub(crate) fn paints_active_set(tool: Tool) -> bool {
     matches!(tool, Tool::Paint | Tool::Eraser | Tool::Projection | Tool::Smudge | Tool::Clone)
 }
 
