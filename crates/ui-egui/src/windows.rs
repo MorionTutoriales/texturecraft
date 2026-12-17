@@ -15,6 +15,12 @@ use crate::widgets::primary_button;
 pub fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
     let prior_focus = ctx.memory(|memory| memory.focused());
 
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.loading() {
+        crate::held_dialogs::HeldDialogs::stack(ctx, prior_focus, app.session.project_id);
+        return;
+    }
+
     crate::new_project_advanced::show(app, ctx);
     about(app, ctx);
     crate::settings_window::show(app, ctx);
@@ -31,6 +37,8 @@ pub fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
     #[cfg(target_arch = "wasm32")]
     export_mesh(app, ctx);
     crate::pbr_import::window(app, ctx);
+    discard_replaced_prompt(app);
+    crate::bake_running::show(app, ctx);
     unsaved(app, ctx);
     reset_ui(app, ctx);
     crate::named_layouts::show(app, ctx);
@@ -86,6 +94,7 @@ fn discard_replaced_prompt(app: &mut TextureCraftApp) {
 
     app.prompt_project_id = app.session.project_id;
     app.ui.windows.unsaved = None;
+    app.ui.windows.bake_running = None;
     #[cfg(not(target_arch = "wasm32"))]
     {
         app.saving_for_prompt = false;
@@ -93,10 +102,13 @@ fn discard_replaced_prompt(app: &mut TextureCraftApp) {
     }
 }
 
-/// Hold `then` (quitting, opening or closing a project) behind the unsaved-changes dialog when
-/// the project has unsaved changes; false when it can go ahead now.
+/// Hold `then` (quitting, opening, creating or closing a project) behind the bake-running question, then the unsaved-changes one; false when it can go ahead now
 pub(crate) fn ask_to_save(app: &mut TextureCraftApp, then: crate::state::Unsaved) -> bool {
     discard_replaced_prompt(app);
+    if crate::bake_running::ask_to_stop(app, &then) {
+        return true;
+    }
+
     if app.session.modified {
         app.ui.windows.unsaved = Some(then);
     }
@@ -122,6 +134,9 @@ pub(crate) fn close_requested(app: &mut TextureCraftApp) -> bool {
         app.toast(error.to_string(), true);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    app.cancel_load();
+
     let prompted = ask_to_save(app, crate::state::Unsaved::Quit);
     #[cfg(not(target_arch = "wasm32"))]
     if app.hold_close_for_save() {
@@ -131,8 +146,7 @@ pub(crate) fn close_requested(app: &mut TextureCraftApp) -> bool {
     prompted
 }
 
-/// Quitting, opening or closing a project with unsaved changes asks whether to save them first
-/// (in the browser, Save downloads the project).
+/// Quitting, opening, creating or closing a project with unsaved changes asks whether to save them first (in the browser, Save downloads)
 fn unsaved(app: &mut TextureCraftApp, ctx: &egui::Context) {
     use crate::state::Unsaved;
 
@@ -155,7 +169,7 @@ fn unsaved(app: &mut TextureCraftApp, ctx: &egui::Context) {
     };
     dialog(ctx, UNSAVED_DIALOG_ID, tr("Unsaved Changes"), &mut open).show(ctx, |ui| {
         ui.label(question);
-        ui.add_space(8.0);
+        ui.add_space(DIALOG_BUTTON_GAP);
 
         // One row keeps the window to its contents; a bare right-to-left layout fills the screen height
         ui.horizontal(|ui| {
@@ -200,17 +214,27 @@ fn unsaved(app: &mut TextureCraftApp, ctx: &egui::Context) {
             file_action(app, ctx, "file.save");
         }
         Some(false) => {
-            // Keep the current document dirty until its replacement opens successfully
+            // Keep the current document dirty until its background replacement succeeds
             #[cfg(not(target_arch = "wasm32"))]
             match pending {
-                Unsaved::Open(ref path) => {
+                Unsaved::Open(path) => {
                     app.ui.windows.unsaved = None;
-                    open_project(app, path);
+                    open_project(app, &path, Default::default());
                     return;
                 }
-                Unsaved::Recover { ref copy, version } => {
+                Unsaved::OpenDropped { path, remaining } => {
                     app.ui.windows.unsaved = None;
-                    finish_recovery_open(app, copy, version);
+                    open_project(app, &path, std::sync::Arc::unwrap_or_clone(remaining));
+                    return;
+                }
+                Unsaved::Recover { copy, version } => {
+                    app.ui.windows.unsaved = None;
+                    finish_recovery_open(app, &copy, version);
+                    return;
+                }
+                Unsaved::CreateProject(opening_id) => {
+                    app.ui.windows.unsaved = None;
+                    crate::new_project_advanced::finish_create(app, opening_id);
                     return;
                 }
                 _ => {}
@@ -228,6 +252,13 @@ fn unsaved(app: &mut TextureCraftApp, ctx: &egui::Context) {
     }
 
     app.ui.windows.unsaved = None;
+    go_ahead(app, ctx, pending, discard_after_create);
+}
+
+/// Quit, open, create or close; `discard_after_create` re-marks the project modified if creating fails
+pub(crate) fn go_ahead(app: &mut TextureCraftApp, ctx: &egui::Context, pending: crate::state::Unsaved, discard_after_create: bool) {
+    use crate::state::Unsaved;
+
     match pending {
         Unsaved::Quit => app.close_after_quit_prompt(ctx),
         Unsaved::Command(id) => crate::menus::invoke(app, ctx, &id),
@@ -237,7 +268,9 @@ fn unsaved(app: &mut TextureCraftApp, ctx: &egui::Context) {
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
-        Unsaved::Open(path) => open_project(app, &path),
+        Unsaved::Open(path) => open_project(app, &path, Default::default()),
+        #[cfg(not(target_arch = "wasm32"))]
+        Unsaved::OpenDropped { path, remaining } => open_project(app, &path, std::sync::Arc::unwrap_or_clone(remaining)),
         #[cfg(not(target_arch = "wasm32"))]
         Unsaved::Recover { copy, version } => finish_recovery_open(app, &copy, version),
         Unsaved::Load(name, bytes) => crate::web_files::load(app, &name, std::sync::Arc::unwrap_or_clone(bytes)),
@@ -646,6 +679,10 @@ pub(crate) const ABOUT_DIALOG_ID: &str = "about";
 pub(crate) const RESET_UI_DIALOG_ID: &str = "reset_ui";
 /// The Unsaved Changes dialog, including the frame after it accepts Quit.
 pub(crate) const UNSAVED_DIALOG_ID: &str = "unsaved";
+
+/// Gap between a question dialog's text and its buttons
+pub(crate) const DIALOG_BUTTON_GAP: f32 = 8.0;
+
 /// Project Configuration's dialog id, whose Escape and Enter `menus::shortcuts` handles
 pub(crate) const PROJECT_CONFIG_DIALOG_ID: &str = "project_config";
 /// Import Resources' dialog id, whose Escape and Enter `menus::shortcuts` handles
@@ -809,11 +846,31 @@ fn reimport_mesh(app: &mut TextureCraftApp, path: String) {
 /// Open a project or mesh by path (menus, Recent projects, drag and drop).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_path(app: &mut TextureCraftApp, path: &str) {
+    if app.loading() {
+        app.toast(tr("A project is already loading"), true);
+        return;
+    }
+
     if ask_to_save(app, crate::state::Unsaved::Open(path.into())) {
         return;
     }
 
-    open_project(app, path);
+    open_project(app, path, Default::default());
+}
+
+/// Open a path from a drop, keeping the rest of that drop with its request.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn open_dropped_path(app: &mut TextureCraftApp, path: String, remaining: std::collections::VecDeque<std::path::PathBuf>) {
+    if remaining.is_empty() {
+        open_path(app, &path);
+        return;
+    }
+
+    let remaining = std::sync::Arc::new(remaining);
+    let pending = crate::state::Unsaved::OpenDropped { path: path.clone(), remaining: remaining.clone() };
+    if !ask_to_save(app, pending) {
+        open_project(app, &path, std::sync::Arc::unwrap_or_clone(remaining));
+    }
 }
 
 /// Open a checked recovery selection, or keep it for revalidation after the save prompt
@@ -824,22 +881,34 @@ pub(crate) fn recover_path(app: &mut TextureCraftApp, copy: texturecraft_engine:
         return;
     }
 
-    open_project(app, &copy.path);
+    finish_recovery_open(app, &copy, version);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn finish_recovery_open(app: &mut TextureCraftApp, copy: &texturecraft_engine::autosave_cmds::AutosaveCopy, version: u64) {
-    if crate::autosave_recovery::checked_version(app, copy, Some(version)).is_some() {
-        open_project(app, &copy.path);
+    let claim = match texturecraft_engine::copy_claim::CopyClaim::take(std::path::Path::new(&copy.path)) {
+        Ok(Some(claim)) => claim,
+        Ok(None) => {
+            app.toast(tr("The autosave copy is in use. Try again."), true);
+            app.recovery_failed(&copy.path);
+            return;
+        }
+        Err(error) => {
+            app.toast(trf("Could not read the autosave copy: {error}", &[("error", &error)]), true);
+            app.recovery_failed(&copy.path);
+            return;
+        }
+    };
+
+    if crate::autosave_recovery::checked_version(app, copy, Some(version)).is_some() && !app.start_recovery_load(&copy.path, claim) {
+        app.recovery_failed(&copy.path);
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn open_project(app: &mut TextureCraftApp, path: &str) {
-    if app.run("file.open", json!({"path": path})).is_some() {
-        remember(app, path);
-        app.ui.mode = Mode::Painting;
-    } else {
+fn open_project(app: &mut TextureCraftApp, path: &str, remaining: std::collections::VecDeque<std::path::PathBuf>) {
+    let after = crate::background_load::AfterLoad::Open { path: path.into() };
+    if !app.start_load(json!({"path": path}), after, remaining) {
         app.recovery_failed(path);
     }
 }

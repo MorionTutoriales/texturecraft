@@ -70,9 +70,12 @@ fn err(e: impl std::fmt::Display) -> Value {
 }
 
 pub fn poll(app: &mut TextureCraftApp, ctx: &egui::Context) {
-    // The `--control` channel and the agent link's server (the ArtCraft Launcher's switch) feed the
-    // same method table.
-    let own: Vec<ControlRequest> = app.control.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
+    // Keep native control requests in order behind desktop project replacement
+    #[cfg(not(target_arch = "wasm32"))]
+    let wait_for_load = app.loading();
+    #[cfg(target_arch = "wasm32")]
+    let wait_for_load = false;
+    let own: Vec<ControlRequest> = if wait_for_load { Vec::new() } else { app.control.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default() };
     let reqs: Vec<ControlRequest> = own.into_iter().chain(agent_requests(app, ctx)).collect();
     for r in reqs {
         #[cfg(not(target_arch = "wasm32"))]
@@ -141,7 +144,10 @@ const AGENT_FILE_METHODS: [&str; 10] = [
     "textures.export",
 ];
 
-/// Commands that replace or close the open project.
+/// Every command that replaces or closes the open project, on any platform
+const REPLACING_IDS: [&str; 5] = ["file.open", "file.new", "file.close", "project.new", "project.sample"];
+
+/// The [`REPLACING_IDS`] an agent may run: `command.run` already refuses `file.open` and `file.new` (`authorize_command`)
 #[cfg(not(target_arch = "wasm32"))]
 const REPLACES_PROJECT: [&str; 3] = ["file.close", "project.new", "project.sample"];
 
@@ -165,11 +171,20 @@ fn library_refusal(id: &str) -> Value {
 #[cfg(not(target_arch = "wasm32"))]
 const UNSAVED: &str = "the open project has unsaved changes, which this would discard: save it first (project_save), or ask the person to save or close it";
 
-/// An agent's request: the agent folders' file tools, and the methods every caller has with what
-/// could reach files outside the agent folders refused. The person's own `--control` channel is
-/// [`handle`].
+/// Why the open project may not be replaced now: a bake the person started, else unsaved changes
+#[cfg(not(target_arch = "wasm32"))]
+fn replace_refusal(app: &TextureCraftApp) -> Option<&'static str> {
+    if crate::bake_running::holds_project(app) { Some(crate::bake_running::BAKE_RUNNING) } else { app.session.modified.then_some(UNSAVED) }
+}
+
+/// An agent's request: agent-folder file tools plus the common methods, refusing files outside the agent folders ([`handle`] is the person's own channel)
 #[cfg(not(target_arch = "wasm32"))]
 pub fn handle_agent(app: &mut TextureCraftApp, ctx: &egui::Context, method: &str, params: &Value, scope: &crate::agents::AgentScope) -> Value {
+    texturecraft_engine::bake::without_prepared_cache(|| handle_agent_request(app, ctx, method, params, scope))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn handle_agent_request(app: &mut TextureCraftApp, ctx: &egui::Context, method: &str, params: &Value, scope: &crate::agents::AgentScope) -> Value {
     let id = params.get("id").and_then(Value::as_str).unwrap_or_default();
     match method {
         texturecraft_automation::agents::FOLDERS_METHOD => ok(texturecraft_automation::agents::folders_answer(&scope.workspace)),
@@ -183,14 +198,17 @@ pub fn handle_agent(app: &mut TextureCraftApp, ctx: &egui::Context, method: &str
                 return library_refusal(id);
             }
 
-            if REPLACES_PROJECT.contains(&id) && app.session.modified {
-                return err(UNSAVED);
+            if let Some(refusal) = REPLACES_PROJECT.contains(&id).then(|| replace_refusal(app)).flatten() {
+                return err(refusal);
             }
 
             handle(app, ctx, method, params)
         }
         "ui.menu.invoke" if WRITES_LIBRARY.contains(&id) => library_refusal(id),
-        "ui.menu.invoke" if REPLACES_PROJECT.contains(&id) && app.session.modified => err(UNSAVED),
+        "ui.menu.invoke" if REPLACES_PROJECT.contains(&id) => match replace_refusal(app) {
+            Some(refusal) => err(refusal),
+            None => handle(app, ctx, method, params),
+        },
         "ui.menu.invoke" if WRITES_OWN_FILE.contains(&id) => {
             err(format!("`{id}` writes the project's own file, which may be outside the agent folders: use project_save (agent_folders names the folders)"))
         }
@@ -206,14 +224,20 @@ pub fn handle_agent(app: &mut TextureCraftApp, ctx: &egui::Context, method: &str
     }
 }
 
-/// A file tool's method on the window's project, with file access only below the agent folders:
-/// the headless session's own code ([`texturecraft_automation::Headless`]) runs on the window's
-/// session for this one request.
+/// A file tool's method on the window's project, files only below the agent folders: [`texturecraft_automation::Headless`] runs on the window's session for this request
 #[cfg(not(target_arch = "wasm32"))]
 fn agent_files(app: &mut TextureCraftApp, method: &str, params: &Value, scope: &crate::agents::AgentScope) -> Result<Value, String> {
+    if app.loading() {
+        return Err("A project is loading; try again when it is open".into());
+    }
+
     let replaces = matches!(method, "project.open" | "mesh.import");
-    if replaces && app.session.modified {
-        return Err(UNSAVED.into());
+    if let Some(refusal) = replaces.then(|| replace_refusal(app)).flatten() {
+        return Err(refusal.into());
+    }
+
+    if replaces {
+        crate::auto_rebake::stop(app);
     }
 
     if app.save_job.is_some() && method == "project.save" {
@@ -222,30 +246,34 @@ fn agent_files(app: &mut TextureCraftApp, method: &str, params: &Value, scope: &
 
     let workspace = &scope.workspace;
     let mut params = params.clone();
-    // The project's own file, when it is in the write folder.
+
+    // Implicit Save is allowed only inside the write folder
     if method == "project.save" && params.get("path").is_none_or(Value::is_null) {
         let own = app.session.path.clone().ok_or("the project has no file yet: give `path`, relative to the write folder (agent_folders)")?;
         let rel = relative_in(workspace.write_folder(), std::path::Path::new(&own))
             .ok_or("the project's own file is outside the folder agents can save to: give `path`, relative to the write folder (agent_folders)")?;
         params["path"] = json!(rel);
     }
+
     let path_before = app.session.path.clone();
     let closed = texturecraft_engine::Session::closed().map_err(|e| e.to_string())?;
     let session = std::mem::replace(&mut app.session, closed);
     let mut headless = texturecraft_automation::Headless::confined(session, workspace.clone());
     let result = headless.handle(method, &params);
     app.session = headless.into_session();
-    // Workspace paths are relative; the window keeps the file's real path, so Save and the title
-    // name the file the agent opened or saved, even when it has the name the old path had.
+
+    // Save and the window title need the absolute path even if the old file had the same name
     if (app.session.path != path_before || (result.is_ok() && matches!(method, "project.open" | "project.save")))
         && let Some(rel) = app.session.path.clone().filter(|p| std::path::Path::new(p).is_relative())
     {
         let folder = if method == "project.save" { workspace.write_folder() } else { workspace.read_folder() };
         app.session.path = folder.map(|f| f.join(&rel).display().to_string());
     }
+
     if replaces && result.is_ok() {
-        project_replaced(app);
+        app.project_replaced();
     }
+
     result.map_err(|e| e.to_string())
 }
 
@@ -255,15 +283,6 @@ fn relative_in(folder: Option<&std::path::Path>, path: &std::path::Path) -> Opti
     let rel = path.strip_prefix(folder?).ok()?;
     let parts: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
     (!parts.is_empty()).then(|| parts.join("/"))
-}
-
-/// Work from the old project must not reach its replacement.
-fn project_replaced(app: &mut TextureCraftApp) {
-    // A glide still running would carry the old project's camera into the new one
-    app.camera_glide = None;
-    app.resize = None;
-    app.pbr_import = None;
-    app.layer_panel = Default::default();
 }
 
 pub(crate) fn encode_png(w: u32, h: u32, rgba: Vec<u8>) -> Option<(u32, u32, Vec<u8>)> {
@@ -329,6 +348,11 @@ fn refresh_draft_preferences(draft: &mut Prefs, previous: &Prefs, current: &Pref
 pub fn handle(app: &mut TextureCraftApp, ctx: &egui::Context, method: &str, params: &Value) -> Value {
     app.ui.prefs.apply_resource_limits();
 
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.loading() && matches!(method, "command.run" | "ui.bake.start" | "debug.paintTest" | "ui.menu.invoke") {
+        return err("A project is loading; try again when it is open");
+    }
+
     // These direct control jobs bypass the engine command availability check
     if !app.session.project_open && matches!(method, "ui.bake.start" | "debug.paintTest") {
         return err("no project is open");
@@ -360,6 +384,14 @@ pub fn handle(app: &mut TextureCraftApp, ctx: &egui::Context, method: &str, para
                 return err("A manual project save is already running");
             }
 
+            if REPLACING_IDS.contains(&id) {
+                if crate::bake_running::holds_project(app) {
+                    return err(crate::bake_running::BAKE_RUNNING);
+                }
+
+                crate::auto_rebake::stop(app);
+            }
+
             let command_params = params.get("params").unwrap_or(&Value::Null);
             let before = app.session.camera;
             match texturecraft_engine::execute(&mut app.session, id, command_params) {
@@ -368,9 +400,8 @@ pub fn handle(app: &mut TextureCraftApp, ctx: &egui::Context, method: &str, para
                         app.thumbs.forget_saved_files();
                     }
 
-                    // Work from the old project must not reach its replacement
-                    if matches!(id, "file.open" | "file.new" | "file.close" | "project.new" | "project.sample") {
-                        project_replaced(app);
+                    if REPLACING_IDS.contains(&id) {
+                        app.project_replaced();
                     }
 
                     // The Export dialog cannot operate after Close
@@ -408,6 +439,10 @@ pub fn handle(app: &mut TextureCraftApp, ctx: &egui::Context, method: &str, para
             }))
         }
         "ui.bake.start" => {
+            if crate::bake_running::exit_pending(app) {
+                return err(crate::bake_running::EXIT_PENDING);
+            }
+
             // Bake in the background like the Bake button: the 3D view shows the maps as they finish
             let count = app.session.doc.project.texture_sets.len();
             let sets: Vec<usize> = match params.get("ts") {

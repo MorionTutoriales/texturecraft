@@ -117,6 +117,9 @@ pub struct Windows {
     /// What waits on the unsaved-changes dialog: save, don't save or cancel.
     #[serde(skip)]
     pub unsaved: Option<Unsaved>,
+    /// What waits on the bake-running question: stop the bake or keep baking
+    #[serde(skip)]
+    pub bake_running: Option<Unsaved>,
     /// Window ▸ Reset UI is waiting for its answer.
     #[serde(skip)]
     pub confirm_reset_ui: bool,
@@ -136,13 +139,19 @@ impl Windows {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Unsaved {
     Quit,
-    /// A menu command (Open, Close, Open sample project).
+    /// Close, or Open in the browser before a path is available.
     Command(String),
     /// Create from the New project form that requested confirmation.
     CreateProject(u64),
     /// Open this project or mesh file.
     #[cfg(not(target_arch = "wasm32"))]
     Open(String),
+    /// Open a dropped project before continuing the same drop.
+    #[cfg(not(target_arch = "wasm32"))]
+    OpenDropped {
+        path: String,
+        remaining: std::sync::Arc<std::collections::VecDeque<std::path::PathBuf>>,
+    },
     /// Recheck the recovery selection after the prompt before opening its archive
     #[cfg(not(target_arch = "wasm32"))]
     Recover {
@@ -223,8 +232,7 @@ pub struct Prefs {
     /// Settings > General > Only display the selected material when painting. Stored only: the
     /// views always show every texture set.
     pub only_selected_material_when_painting: bool,
-    /// Settings > Baking options > Save preprocessed scene files. Stored only: bakes keep no
-    /// preprocessed scene files.
+    /// Settings > Baking options > Save preprocessed scene files: keep prepared high polys in the cache's `prepared` folder (desktop)
     pub save_preprocessed_scene_files: bool,
     /// Settings > Baking options > Enable live preview baking process.
     pub live_preview_baking: bool,
@@ -285,13 +293,16 @@ fn camera_speed(value: f32, default: f32) -> f32 {
 }
 
 impl Prefs {
-    /// Apply resource preferences before commands or file workers can start.
+    /// Apply resource preferences before commands or file workers can start
     pub fn apply_resource_limits(&self) {
         texturecraft_engine::formats::set_project_open_limit_gib(self.project_open_limit_gib);
         #[cfg(not(target_arch = "wasm32"))]
         {
             texturecraft_engine::formats::set_save_resources(self.reserved_cores as usize, self.save_ram_percent);
             texturecraft_engine::work_folder::set_work_folder(crate::work_cache_folder(&self.local_cache_directory));
+            texturecraft_engine::bake::set_prepared_cache(
+                self.save_preprocessed_scene_files.then(|| crate::prepared_cache_folder(&self.local_cache_directory)),
+            );
         }
         texturecraft_engine::bake::set_gpu_raytracing(self.gpu_raytracing);
         texturecraft_engine::history_limit::set_history_steps(self.undo_history_steps);
